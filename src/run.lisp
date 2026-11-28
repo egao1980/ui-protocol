@@ -10,8 +10,12 @@
 ;;;
 ;;; (run-ui program &key backend on-main-thread) -> the final model.
 ;;;   BACKEND defaults to *UI-BACKEND*; none: UI-NO-BACKEND with USE-VALUE
-;;;   (a backend). The calling thread is the UI thread (ON-MAIN-THREAD and
-;;;   UI-NOT-MAIN-THREAD: backends that need thread 0; not exercised in U0).
+;;;   (a backend). The calling thread is the UI thread, except off thread 0
+;;;   (UI-MAIN-THREAD-P false) when ON-MAIN-THREAD is true or the backend's
+;;;   BACKEND-REQUIRES-MAIN-THREAD-P is: ON-MAIN-THREAD true submits the run
+;;;   to thread 0 (src/threads.lisp) and returns its model; otherwise
+;;;   UI-NOT-MAIN-THREAD (OPERATION RUN-UI, EXPECTED thread 0) is signalled
+;;;   with the restart RUN-ON-MAIN-THREAD, which does the same.
 ;;;   Steps: BACKEND-START; UI-INIT and its command; the first mount (view,
 ;;;   reconcile, ops, BACKEND-COMMIT, post-commit commands, subscriptions);
 ;;;   BACKEND-RUN-LOOP until :quit, UI-STOP or ABORT-RUN. BACKEND-STOP runs on
@@ -484,6 +488,17 @@ NIL)); ABORT-RUN is the step's."
 
 ;;; ---- The run API ----
 
+(defun %run-ui (program backend)
+  "The run itself, on the calling thread (the UI thread)."
+  (let ((run (%make-run program backend)))
+    (unwind-protect
+        (progn
+          (%run-start run)
+          (when (%run-live-p run)
+            (backend-run-loop backend run))
+          (if (eq (%run-state run) :aborted) nil (%run-model run)))
+      (backend-stop backend))))
+
 (defun run-ui (program &key backend on-main-thread)
   (let ((backend (or backend *ui-backend*
                      (restart-case (error 'ui-no-backend)
@@ -494,19 +509,18 @@ NIL)); ABORT-RUN is the step's."
                                         (force-output *query-io*)
                                         (list (eval (read *query-io*))))
                          other)))))
-    (when (and (or on-main-thread (backend-requires-main-thread-p backend))
-               (not (ui-main-thread-p)))
-      ;; RUN-ON-MAIN-THREAD needs trivial-main-thread (a follow-up import).
-      (error 'ui-not-main-thread :operation 'run-ui :thread (bt:current-thread)
-                                 :expected (%main-thread)))
-    (let ((run (%make-run program backend)))
-      (unwind-protect
-           (progn
-             (%run-start run)
-             (when (%run-live-p run)
-               (backend-run-loop backend run))
-             (if (eq (%run-state run) :aborted) nil (%run-model run)))
-        (backend-stop backend)))))
+    (flet ((here () (%run-ui program backend))
+           (on-main () (%call-on-main-thread (lambda () (%run-ui program backend)))))
+      (cond ((ui-main-thread-p) (here))
+            (on-main-thread (on-main))
+            ((backend-requires-main-thread-p backend)
+             (restart-case (error 'ui-not-main-thread :operation 'run-ui
+                                                      :thread (bt:current-thread)
+                                                      :expected (%main-thread))
+               (run-on-main-thread ()
+                 :report "Hand the run to thread 0 (trivial-main-thread) and wait for its model."
+                 (on-main))))
+            (t (here))))))
 
 (defun ui-send (message &optional (run *ui*))
   (%check-run run 'ui-send)

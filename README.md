@@ -13,7 +13,9 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
 | `ui-protocol/tests` | the sealed Rove contract (U0) |
 
-Status: **U0 contract** (team-solve seal). The API is stubbed: every function signals an internal not-implemented error, and the sealed tests under `tests/` fail until the U0 run implements it. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`. Not published yet.
+Status: **U0** implemented (0.1.0), published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed U0 tests are under `tests/`.
+
+Thread 0: a backend that needs the initial thread (an in-process macOS toolkit) makes `run-ui` signal `ui-not-main-thread` off thread 0. Its `run-on-main-thread` restart, or `(run-ui program :on-main-thread t)`, hands the run to [trivial-main-thread](https://codeberg.org/shinmera/trivial-main-thread)'s task loop on thread 0 and waits for the model.
 
 Tests: `./check-feature.sh` (`cl-repo test --system ui-protocol`).
 
