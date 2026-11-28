@@ -98,11 +98,22 @@
     (declare (ignore el))
     (event-protocol:cancel eb token)))
 
-;;; Internal: the clock time a timer message carries (:tick, EVERY). Not part
-;;; of the exported protocol yet (a U1 export candidate); the headless backend
-;;; returns its virtual clock.
-(defgeneric %backend-clock (backend)
-  (:documentation "The backend's clock time in seconds.")
+;;; The engine-facing services (src/engine.lisp header): BACKEND-CLOCK, the
+;;; time a timer message carries, and BACKEND-WAKE, the queue's hook.
+(defgeneric backend-clock (backend)
+  (:documentation "The backend's clock time in seconds: what a :TICK or EVERY message
+carries. Default: real time (GET-INTERNAL-REAL-TIME in seconds). The headless
+backend returns its virtual clock.")
   (:method (backend)
     (declare (ignore backend))
     (/ (get-internal-real-time) internal-time-units-per-second)))
+
+(defgeneric backend-wake (backend run)
+  (:documentation "Any thread, called after something was queued on RUN (UI-SEND,
+UI-RUN-ENQUEUE-CALL): a toolkit backend asks its UI thread to call UI-RUN-STEP
+soon (webview_dispatch, IupPostMessage). Default: nothing, for a loop that
+blocks in UI-RUN-WAIT, which the queue wakes by itself. Never called with the
+run's lock held.")
+  (:method (backend run)
+    (declare (ignore backend run))
+    nil))

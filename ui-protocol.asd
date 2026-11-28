@@ -1,5 +1,5 @@
 (defsystem "ui-protocol"
-  :version "0.1.1"
+  :version "0.2.0"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends (U0)"
   :author "egao1980"
   :license "MIT"
@@ -17,6 +17,7 @@
                (:file "backend")
                (:file "reconcile")
                (:file "run")
+               (:file "engine")
                (:file "threads")
                (:file "a11y"))
   :in-order-to ((test-op (test-op "ui-protocol/tests"))))
@@ -51,6 +52,7 @@
                (:file "subscription-test")
                (:file "thread-test")
                (:file "main-thread-test")
+               (:file "engine-test")
                (:file "conditions-test")
                (:file "a11y-test")
                (:file "gallery-test"))
