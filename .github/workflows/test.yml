@@ -1,0 +1,42 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # SBCL gate: linux amd64, darwin arm64, windows amd64 (canned matrix).
+  test:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+    with:
+      system: ui-protocol
+
+  # SBCL gate: linux arm64. ci-base is amd64 only, so this job installs on the VM.
+  test-linux-arm64:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+    with:
+      system: ui-protocol
+      os-json: '["ubuntu-24.04-arm"]'
+      ci-image: ""
+
+  # Smoke runs (not a gate): CCL and ECL on linux amd64.
+  test-ccl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: ccl-bin
+      system: ui-protocol
+
+  test-ecl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: ecl
+      system: ui-protocol
