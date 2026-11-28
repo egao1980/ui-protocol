@@ -1,0 +1,119 @@
+(in-package #:ui-protocol)
+
+;;; Program GFs, commands and subscriptions (brief: "The model").
+;;;
+;;; GIVEN: the generic functions. STUBBED: their default methods and every
+;;; constructor.
+;;;
+;;; ---- Program ----
+;;; (ui-init program) -> (values model command); default (values nil nil).
+;;; (ui-update program model message) -> (values model command); default
+;;;   (values model nil).
+;;; (ui-view program model) -> a WINDOW, a TRAY, or a list of them (the
+;;;   roots); no default (a program without a method: NO-APPLICABLE-METHOD,
+;;;   wrapped like any other view failure in UI-VIEW-ERROR).
+;;; (ui-subscriptions program model) -> a list of subscriptions; default NIL.
+;;; UI-VIEW and UI-SUBSCRIPTIONS run once after each batch of messages.
+;;;
+;;; ---- Commands: values; the constructors return these lists ----
+;;; :quit
+;;; (tick seconds &key (message :tick))      -> (:tick seconds :message message)
+;;;     SECONDS a non-negative real, else TYPE-ERROR.
+;;; (batch &rest commands)                    -> (:batch . commands-without-nils)
+;;; (task function &key message error-message)
+;;;     -> (:task function [:message m] [:error-message e]): a key is present
+;;;        only when its value is non-NIL, so (task f) is (:task f), the shape
+;;;        tui-protocol's TASK has. FUNCTION a function, else TYPE-ERROR.
+;;; (effect function)                         -> (:effect function)
+;;; (focus key-path)                          -> (:focus key-path)
+;;; (clipboard-write text)                    -> (:clipboard-write text)
+;;; (clipboard-read handler)                  -> (:clipboard-read handler)
+;;; A command is NIL (nothing), :QUIT, or one of these lists, also written
+;;; literally (a NIL inside a literal :BATCH is skipped). Anything else is
+;;; signalled as a TYPE-ERROR when the run executes it.
+;;;
+;;; ---- Executing commands (on the UI thread, in the order returned) ----
+;;; :quit            ends the run: no further message of the queue is processed,
+;;;                  every root is removed and destroyed (ops (:remove 0 h)
+;;;                  (:destroy h), roots in order), the backend commits and
+;;;                  BACKEND-QUIT is called. RUN-UI returns the model.
+;;; :tick            BACKEND-SCHEDULE seconds; when it fires, the message
+;;;                  (append (ensure-list message) (list clock-time)) is queued.
+;;; :batch           each command in order.
+;;; :task            FUNCTION runs off the UI thread: through
+;;;                  EVENT-PROTOCOL:SUBMIT when EVENT-PROTOCOL:*EVENT-BACKEND* and
+;;;                  *EVENT-LOOP* are bound, else on a fresh thread. Its result
+;;;                  comes back through UI-CALL: a non-NIL result R is queued as
+;;;                  (append (ensure-list message) (list R)) when MESSAGE, else
+;;;                  as R; NIL queues nothing. A condition C is queued as
+;;;                  (append (ensure-list error-message) (list C)) when
+;;;                  ERROR-MESSAGE, else signalled again (ERROR C) on the UI
+;;;                  thread.
+;;; :effect          FUNCTION (no arguments) runs on the UI thread after the
+;;;                  current reconcile and commit, with *UI* and *UI-BACKEND*
+;;;                  bound to the run and its backend; a non-NIL result is queued
+;;;                  as a message.
+;;; :focus           after the commit, BACKEND-FOCUS with the handle at KEY-PATH
+;;;                  (no node there: nothing).
+;;; :clipboard-write BACKEND-CLIPBOARD-WRITE text.
+;;; :clipboard-read  queues (append (ensure-list handler) (list text)), TEXT
+;;;                  from BACKEND-CLIPBOARD-READ (a string or NIL).
+;;; Messages queued while a batch is processed belong to the same batch.
+;;;
+;;; ---- Subscriptions: values ----
+;;; (every seconds message)       -> (:every seconds message); SECONDS a positive
+;;;     real, else TYPE-ERROR. Delivers (append (ensure-list message)
+;;;     (list clock-time)) every SECONDS, through BACKEND-SCHEDULE.
+;;; (app-event kind message)      -> (:app-event kind message); KIND one of
+;;;     :appearance :scale :activate :deactivate :reopen :open-files, else
+;;;     TYPE-ERROR. Through BACKEND-SUBSCRIBE.
+;;; (shortcut chord message)      -> (:shortcut canonical-chord message); CHORD
+;;;     canonicalised by CANVAS:KEY-CHORD (an invalid chord signals
+;;;     CANVAS:CANVAS-ERROR). Through BACKEND-SUBSCRIBE.
+;;; After each batch (and after the first mount) the run calls
+;;; UI-SUBSCRIPTIONS and diffs the list against the active one with EQUAL:
+;;; subscriptions gone are stopped first (old order: BACKEND-CANCEL-SCHEDULED
+;;; or BACKEND-UNSUBSCRIBE), then new ones started (new order). An unchanged
+;;; subscription keeps running (an EVERY keeps its phase). Anything else in
+;;; the list -> TYPE-ERROR.
+;;; Delivery of app events and shortcuts: the backend calls
+;;; (ui-dispatch run 0 kind &rest payload) for an app event (handle 0 is the
+;;; app) and every active (:app-event KIND m) gets (append (ensure-list m)
+;;; payload); (ui-dispatch run 0 :shortcut chord) delivers m of every active
+;;; (:shortcut CHORD m) as it is.
+
+(defgeneric ui-init (program)
+  (:documentation "-> (values model command)."))
+
+(defgeneric ui-update (program model message)
+  (:documentation "-> (values model command)."))
+
+(defgeneric ui-view (program model)
+  (:documentation "-> a WINDOW, a TRAY or a list of them. Pure."))
+
+(defgeneric ui-subscriptions (program model)
+  (:documentation "-> a list of subscriptions. Pure."))
+
+(defmethod ui-init (program)
+  (declare (ignore program))
+  (%todo 'ui-init))
+
+(defmethod ui-update (program model message)
+  (declare (ignore program model message))
+  (%todo 'ui-update))
+
+(defmethod ui-subscriptions (program model)
+  (declare (ignore program model))
+  (%todo 'ui-subscriptions))
+
+(%defstub tick (seconds &key (message :tick)))
+(%defstub batch (&rest commands))
+(%defstub task (function &key message error-message))
+(%defstub effect (function))
+(%defstub focus (key-path))
+(%defstub clipboard-write (text))
+(%defstub clipboard-read (handler))
+
+(%defstub every (seconds message))
+(%defstub app-event (kind message))
+(%defstub shortcut (chord message))

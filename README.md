@@ -13,8 +13,8 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
 | `ui-protocol/tests` | the sealed Rove contract (U0) |
 
-Status: **U0 contract** (team-solve). Not published yet.
+Status: **U0 contract** (team-solve seal). The API is stubbed: every function signals an internal not-implemented error, and the sealed tests under `tests/` fail until the U0 run implements it. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`. Not published yet.
 
-Tests: `cl-repo test --system ui-protocol`.
+Tests: `./check-feature.sh` (`cl-repo test --system ui-protocol`).
 
 MIT licence.

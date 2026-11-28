@@ -2,4 +2,56 @@
   :version "0.1.0"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends (U0)"
   :author "egao1980"
-  :license "MIT")
+  :license "MIT"
+  :depends-on ((:version "canvas-protocol" "0.4.0")
+               (:version "event-protocol" "0.2.2")
+               "bordeaux-threads"
+               "float-features")
+  :pathname "src"
+  :serial t
+  :components ((:file "package")
+               (:file "conditions")
+               (:file "nodes")
+               (:file "commands")
+               (:file "backend")
+               (:file "reconcile")
+               (:file "run")
+               (:file "threads")
+               (:file "a11y"))
+  :in-order-to ((test-op (test-op "ui-protocol/tests"))))
+
+(defsystem "ui-protocol/headless"
+  :description "ui-protocol backend that records ops on a Lisp tree, with a virtual clock"
+  :depends-on ("ui-protocol")
+  :pathname "headless"
+  :serial t
+  :components ((:file "package")
+               (:file "headless")))
+
+(defsystem "ui-protocol/gallery"
+  :description "ui-protocol programs with scripts and checks, run by every backend probe"
+  :depends-on ("ui-protocol")
+  :pathname "gallery"
+  :serial t
+  :components ((:file "package")
+               (:file "gallery")))
+
+(defsystem "ui-protocol/tests"
+  :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
+               (:version "rove" "0.11.1") "bordeaux-threads")
+  :pathname "tests"
+  :serial t
+  :components ((:file "package")
+               (:file "support")
+               (:file "program-test")
+               (:file "tree-test")
+               (:file "reconcile-test")
+               (:file "events-test")
+               (:file "subscription-test")
+               (:file "thread-test")
+               (:file "conditions-test")
+               (:file "a11y-test")
+               (:file "gallery-test"))
+  :perform (test-op (o c)
+                    (unless (symbol-call :rove :run c)
+                      (error "tests failed for ~A" (component-name c)))))
