@@ -98,31 +98,3 @@
   (:report (lambda (c s)
              (declare (ignore c))
              (format s "ui-protocol: no backend (pass :backend or bind *UI-BACKEND*)"))))
-
-;;; Contract stubs. UI-NOT-IMPLEMENTED is internal and deliberately not a
-;;; UI-ERROR (nor a TYPE-ERROR), so no sealed test passes on a stub by
-;;; accident. Every stub calls %TODO; an implementation leaves none behind.
-
-(define-condition ui-not-implemented (error)
-  ((name :initarg :name :reader ui-not-implemented-name))
-  (:report (lambda (c s)
-             (format s "ui-protocol U0: ~S is not implemented yet" (ui-not-implemented-name c)))))
-
-(defun %todo (name)
-  (error 'ui-not-implemented :name name))
-
-(defun %lambda-list-variables (lambda-list)
-  "The variables an ordinary lambda list binds (for IGNORE declarations)."
-  (loop for item in lambda-list
-        unless (member item lambda-list-keywords)
-          append (cond ((symbolp item) (list item))
-                       ((consp (first item))
-                        (cons (second (first item)) (and (third item) (list (third item)))))
-                       (t (cons (first item) (and (third item) (list (third item))))))))
-
-(defmacro %defstub (name lambda-list &optional documentation)
-  "A contract stub: NAME takes LAMBDA-LIST and signals UI-NOT-IMPLEMENTED."
-  `(defun ,name ,lambda-list
-     ,@(when documentation (list documentation))
-     (declare (ignore ,@(%lambda-list-variables lambda-list)))
-     (%todo ',name)))

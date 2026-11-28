@@ -2,7 +2,7 @@
 
 ;;; Program GFs, commands and subscriptions (brief: "The model").
 ;;;
-;;; GIVEN: the generic functions. STUBBED: their default methods and every
+;;; GIVEN: the generic functions. Implemented: their default methods and every
 ;;; constructor.
 ;;;
 ;;; ---- Program ----
@@ -96,24 +96,56 @@
 
 (defmethod ui-init (program)
   (declare (ignore program))
-  (%todo 'ui-init))
+  (values nil nil))
 
 (defmethod ui-update (program model message)
-  (declare (ignore program model message))
-  (%todo 'ui-update))
+  (declare (ignore program message))
+  (values model nil))
 
 (defmethod ui-subscriptions (program model)
   (declare (ignore program model))
-  (%todo 'ui-subscriptions))
+  nil)
 
-(%defstub tick (seconds &key (message :tick)))
-(%defstub batch (&rest commands))
-(%defstub task (function &key message error-message))
-(%defstub effect (function))
-(%defstub focus (key-path))
-(%defstub clipboard-write (text))
-(%defstub clipboard-read (handler))
+;;; ---- Command constructors ----
 
-(%defstub every (seconds message))
-(%defstub app-event (kind message))
-(%defstub shortcut (chord message))
+(defun tick (seconds &key (message :tick))
+  (check-type seconds (real 0))
+  (list :tick seconds :message message))
+
+(defun batch (&rest commands)
+  (cons :batch (remove nil commands)))
+
+(defun task (function &key message error-message)
+  (check-type function function)
+  (append (list :task function)
+          (when message (list :message message))
+          (when error-message (list :error-message error-message))))
+
+(defun effect (function)
+  (list :effect function))
+
+(defun focus (key-path)
+  (list :focus key-path))
+
+(defun clipboard-write (text)
+  (list :clipboard-write text))
+
+(defun clipboard-read (handler)
+  (list :clipboard-read handler))
+
+;;; ---- Subscription constructors ----
+
+(defparameter +app-event-kinds+
+  '(:appearance :scale :activate :deactivate :reopen :open-files))
+
+(defun every (seconds message)
+  (check-type seconds (real (0)))
+  (list :every seconds message))
+
+(defun app-event (kind message)
+  (unless (member kind +app-event-kinds+)
+    (error 'type-error :datum kind :expected-type (cons 'member +app-event-kinds+)))
+  (list :app-event kind message))
+
+(defun shortcut (chord message)
+  (list :shortcut (canvas:key-chord chord) message))

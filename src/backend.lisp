@@ -2,7 +2,7 @@
 
 ;;; Backend protocol (brief: "Backend protocol").
 ;;;
-;;; GIVEN: the class, the variable and the generic functions. STUBBED: the
+;;; GIVEN: the class, the variable and the generic functions. Implemented: the
 ;;; default methods (BACKEND-SUPPORTS-P -> NIL, BACKEND-CAPABILITIES -> NIL,
 ;;; BACKEND-SCHEDULE / BACKEND-CANCEL-SCHEDULED through event-protocol's
 ;;; SLEEP* / CANCEL on *EVENT-LOOP*).
@@ -72,15 +72,37 @@
 
 (defmethod backend-supports-p ((backend ui-backend) class)
   (declare (ignore class))
-  (%todo 'backend-supports-p))
+  nil)
 
 (defmethod backend-capabilities ((backend ui-backend))
-  (%todo 'backend-capabilities))
+  nil)
+
+(defmethod backend-requires-main-thread-p ((backend ui-backend))
+  nil)
+
+(defun %event-specials (operation)
+  (unless (and event-protocol:*event-backend* event-protocol:*event-loop*)
+    (error 'ui-error
+           :message (format nil "~S needs EVENT-PROTOCOL:*EVENT-BACKEND* and *EVENT-LOOP* bound"
+                            operation)))
+  (values event-protocol:*event-backend* event-protocol:*event-loop*))
 
 (defmethod backend-schedule ((backend ui-backend) seconds thunk)
-  (declare (ignore seconds thunk))
-  (%todo 'backend-schedule))
+  (multiple-value-bind (eb el) (%event-specials 'backend-schedule)
+    ;; The timer fires on the event loop's thread; BACKEND-CALL brings THUNK
+    ;; to the UI thread.
+    (event-protocol:sleep* eb el seconds :callback (lambda () (backend-call backend thunk)))))
 
 (defmethod backend-cancel-scheduled ((backend ui-backend) token)
-  (declare (ignore token))
-  (%todo 'backend-cancel-scheduled))
+  (multiple-value-bind (eb el) (%event-specials 'backend-cancel-scheduled)
+    (declare (ignore el))
+    (event-protocol:cancel eb token)))
+
+;;; Internal: the clock time a timer message carries (:tick, EVERY). Not part
+;;; of the exported protocol yet (a U1 export candidate); the headless backend
+;;; returns its virtual clock.
+(defgeneric %backend-clock (backend)
+  (:documentation "The backend's clock time in seconds.")
+  (:method (backend)
+    (declare (ignore backend))
+    (/ (get-internal-real-time) internal-time-units-per-second)))

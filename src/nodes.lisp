@@ -2,7 +2,7 @@
 
 ;;; Nodes (brief: "The tree").
 ;;;
-;;; GIVEN by the contract: the classes and their slots. STUBBED: every
+;;; GIVEN by the contract: the classes and their slots. Implemented: every
 ;;; constructor, NODE-PROPS, NODE-CHILDREN, NODE-HANDLER and the validation.
 ;;;
 ;;; ---- Node kinds ----
@@ -266,73 +266,579 @@
 (defclass drawing-view (ui-node) ()
   (:documentation "Reserved for U4: a GPU drawing surface, one a11y node."))
 
-;;; ---- Protocol (stubbed) ----
+;;; ---- Checks ----
 
-(defgeneric node-props (node)
-  (:documentation "NODE's props: a fresh alist in its class's fixed order (header)."))
+(defun %tree-error (node reason)
+  (error 'ui-tree-error :node node :reason reason))
 
-(defgeneric node-children (node)
-  (:documentation "NODE's children: NIL dropped, lists flattened, strings -> TEXT nodes."))
+(defun %proper-list-p (object)
+  (and (listp object) (handler-case (list-length object) (type-error () nil)) t))
 
-(defgeneric node-handler (node event)
-  (:documentation "NODE's handler for the event keyword EVENT, or NIL."))
+(defun %check-label (value)
+  "VALUE is a label-like slot: a string or NIL."
+  (unless (or (null value) (stringp value))
+    (%tree-error value :label))
+  value)
 
-(defmethod node-props (node)
-  (declare (ignore node))
-  (%todo 'node-props))
+(defun %handler-data-p (object)
+  (typecase object
+    ((or symbol number string character) t)
+    (cons (and (%proper-list-p object) (cl:every #'%handler-data-p object)))
+    (t nil)))
+
+(defun %check-handler (handler)
+  (unless (%handler-data-p handler)
+    (%tree-error handler :handler))
+  handler)
+
+(defun %check-handlers (&rest handlers)
+  (dolist (h handlers) (%check-handler h)))
+
+(defun %check-a11y (a11y)
+  (flet ((bad () (%tree-error a11y :a11y)))
+    (unless (and (%proper-list-p a11y) (evenp (length a11y)))
+      (bad))
+    (loop for (key value) on a11y by #'cddr
+          do (case key
+               ((:label :description) (unless (or (null value) (stringp value)) (bad)))
+               (:live (unless (member value '(nil :polite :assertive)) (bad)))
+               (:hidden (unless (member value '(nil t)) (bad)))
+               (t (bad))))
+    a11y))
+
+(defun %canvas-node (class &rest initargs)
+  "Make a CLASS instance (a canvas subclass) and run canvas's own checks."
+  (canvas:validate-component (apply #'make-instance class initargs)))
+
+;;; ---- Children ----
+
+(defun %flatten (children)
+  "CHILDREN (a node, a string, NIL or a nested list) -> a fresh flat list of nodes."
+  (cond ((null children) '())
+        ((stringp children) (list (text children)))
+        ((consp children) (loop for c in children nconc (%flatten c)))
+        (t (list children))))
 
 (defmethod node-children (node)
   (declare (ignore node))
-  (%todo 'node-children))
+  '())
+
+(defmethod node-children ((node ui-container))
+  (%flatten (%ui-children node)))
+
+(defmethod node-children ((node canvas:container-component))
+  (%flatten (canvas:component-children node)))
+
+(defmethod node-children ((node canvas:tabs))
+  (%flatten (canvas:tabs-content node)))
+
+;;; ---- Handlers ----
+
+(defparameter +event-slots+
+  '((:click . on-click) (:change . on-change) (:submit . on-submit) (:toggle . on-toggle)
+    (:select . on-select) (:sort . on-sort) (:page . on-page) (:activate . on-activate)
+    (:choose . on-choose) (:cancel . on-cancel) (:close . on-close) (:resize . on-resize)
+    (:focus . on-focus) (:drop . on-drop))
+  "Event keyword -> the handler slot it uses (protocol data, src/nodes.lisp header).")
+
+(defun %slot-or-nil (node slot)
+  (and (typep node 'standard-object)
+       (slot-exists-p node slot)
+       (slot-boundp node slot)
+       (slot-value node slot)))
 
 (defmethod node-handler (node event)
-  (declare (ignore node event))
-  (%todo 'node-handler))
+  (let ((slot (cdr (assoc event +event-slots+))))
+    (and slot (%slot-or-nil node slot))))
 
-;;; ---- Constructors (stubbed) ----
+;;; ---- Props ----
 
-(%defstub text (string &key key (enabled t) (visible t) a11y))
-(%defstub button (label &key key on-click (enabled t) (visible t) a11y))
+(defun %tail (node)
+  (if (typep node 'ui-node)
+      (list (cons :enabled (node-enabled-p node))
+            (cons :visible (node-visible-p node))
+            (cons :a11y (node-a11y node)))
+      (list (cons :enabled t) (cons :visible t) (cons :a11y nil))))
 
-(%defstub stack (children &key (gap :m) (direction :vertical) id attrs key
-                          (enabled t) (visible t) a11y))
-(%defstub grid (children &key (columns 2) (gap :m) id attrs key (enabled t) (visible t) a11y))
-(%defstub card (children &key title footer id attrs key (enabled t) (visible t) a11y))
-(%defstub details (summary children &key open id attrs key on-toggle
-                           (enabled t) (visible t) a11y))
-(%defstub fieldset (children &key legend id attrs key (enabled t) (visible t) a11y))
-(%defstub tabs (tabs &key id active content attrs key on-select (enabled t) (visible t) a11y))
-(%defstub code-block (text &key language id attrs key (enabled t) (visible t) a11y))
-(%defstub kv-list (pairs &key id attrs key (enabled t) (visible t) a11y))
-(%defstub badge (text &key (status :neutral) id attrs key (enabled t) (visible t) a11y))
-(%defstub table (rows columns &key id sort page page-size caption (empty "No rows") attrs
-                      key on-sort on-page on-activate (enabled t) (visible t) a11y))
-(%defstub form (children &key id attrs key on-submit (enabled t) (visible t) a11y))
-(%defstub text-input (name &key label value placeholder required error id attrs
-                           key on-change on-submit (enabled t) (visible t) a11y))
-(%defstub textarea (name &key label value rows placeholder required error id attrs
-                         key on-change on-submit (enabled t) (visible t) a11y))
-(%defstub number-input (name &key label value min max step required error id attrs
-                             key on-change (enabled t) (visible t) a11y))
-(%defstub date-input (name &key label value min max required error id attrs
-                           key on-change (enabled t) (visible t) a11y))
-(%defstub checkbox (name &key label checked (value "on") error id attrs
-                         key on-change (enabled t) (visible t) a11y))
-(%defstub select-input (name options &key label value required error id attrs
-                             key on-change (enabled t) (visible t) a11y))
-(%defstub submit-button (label &key name value id attrs key on-click (enabled t) (visible t) a11y))
-(%defstub chart (kind &key series x-axis y-axis title description (legend :auto)
-                      (width 640) (height 360) (bins 10) key (enabled t) (visible t) a11y))
+(defun %props (node &rest plist)
+  "A fresh alist of PLIST's pairs, in order, then NODE's common tail."
+  (nconc (loop for (key value) on plist by #'cddr collect (cons key value))
+         (%tail node)))
 
-(%defstub window (children &key key title width height min-width min-height (resizable t)
-                           on-close on-resize on-focus on-drop (enabled t) (visible t) a11y))
-(%defstub menu-bar (menus &key key (enabled t) (visible t) a11y))
-(%defstub menu (label items &key key (enabled t) (visible t) a11y))
-(%defstub menu-item (label &key key shortcut checked on-click (enabled t) (visible t) a11y))
-(%defstub menu-separator (&key key))
-(%defstub dialog (children &key key title (modal t) on-close (enabled t) (visible t) a11y))
-(%defstub alert (text &key key title (kind :info) buttons on-close (enabled t) (visible t) a11y))
-(%defstub file-chooser (&key key (mode :open) title filters multiple directory on-choose
-                             on-cancel (enabled t) (visible t) a11y))
-(%defstub tray (&key key icon tooltip menu on-click (enabled t) (visible t) a11y))
-(%defstub drawing-view (&key key (enabled t) (visible t) a11y))
+(defun %h (node slot) (%slot-or-nil node slot))
+
+(defun %input-error (node)
+  (let ((e (canvas:input-error node)))
+    (and e (canvas:coercion-error-text e))))
+
+(defmethod node-props (node)
+  (%tree-error node :node))
+
+(defmethod node-props ((n stack-html:html-node))
+  (list (cons :html (canvas:to-html n))))
+
+(defmethod node-props ((n text))
+  (%props n :string (text-string n)))
+
+(defmethod node-props ((n button))
+  (%props n :label (button-label n) :on-click (%h n 'on-click)))
+
+(defmethod node-props ((n canvas:stack))
+  (%props n :gap (canvas:layout-gap n) :direction (canvas:stack-direction n)))
+
+(defmethod node-props ((n canvas:grid))
+  (%props n :columns (canvas:grid-columns n) :gap (canvas:layout-gap n)))
+
+(defmethod node-props ((n canvas:card))
+  (%props n :title (canvas:card-title n) :footer (canvas:card-footer n)))
+
+(defmethod node-props ((n canvas:details))
+  (%props n :summary (canvas:details-summary n) :open (canvas:details-open-p n)
+            :on-toggle (%h n 'on-toggle)))
+
+(defmethod node-props ((n canvas:fieldset))
+  (%props n :legend (canvas:fieldset-legend n)))
+
+(defmethod node-props ((n canvas:tabs))
+  (%props n :tabs (canvas:tabs-tabs n) :active (canvas:tabs-active n)
+            :on-select (%h n 'on-select)))
+
+(defmethod node-props ((n canvas:code-block))
+  (%props n :text (canvas:code-block-text n) :language (canvas:code-block-language n)))
+
+(defmethod node-props ((n canvas:kv-list))
+  (%props n :pairs (canvas:kv-list-pairs n)))
+
+(defmethod node-props ((n canvas:badge))
+  (%props n :text (canvas:badge-text n) :status (canvas:badge-status n)))
+
+(defmethod node-props ((n canvas:form))
+  (%props n :on-submit (%h n 'on-submit)))
+
+(defmethod node-props ((n canvas:text-input))
+  (%props n :name (canvas:input-name n) :label (canvas:input-label n)
+            :value (canvas:input-value n) :placeholder (canvas:input-placeholder n)
+            :required (canvas:input-required-p n) :error (%input-error n)
+            :on-change (%h n 'on-change) :on-submit (%h n 'on-submit)))
+
+(defmethod node-props ((n canvas:textarea))
+  (%props n :name (canvas:input-name n) :label (canvas:input-label n)
+            :value (canvas:input-value n) :rows (canvas:input-rows n)
+            :placeholder (canvas:input-placeholder n)
+            :required (canvas:input-required-p n) :error (%input-error n)
+            :on-change (%h n 'on-change) :on-submit (%h n 'on-submit)))
+
+(defmethod node-props ((n canvas:number-input))
+  (%props n :name (canvas:input-name n) :label (canvas:input-label n)
+            :value (canvas:input-value n) :min (canvas:input-min n) :max (canvas:input-max n)
+            :step (canvas:input-step n) :required (canvas:input-required-p n)
+            :error (%input-error n) :on-change (%h n 'on-change)))
+
+(defmethod node-props ((n canvas:date-input))
+  (%props n :name (canvas:input-name n) :label (canvas:input-label n)
+            :value (canvas:input-value n) :min (canvas:input-min n) :max (canvas:input-max n)
+            :required (canvas:input-required-p n) :error (%input-error n)
+            :on-change (%h n 'on-change)))
+
+(defmethod node-props ((n canvas:checkbox))
+  (%props n :name (canvas:input-name n) :label (canvas:input-label n)
+            :checked (canvas:input-checked-p n) :value (canvas:input-value n)
+            :error (%input-error n) :on-change (%h n 'on-change)))
+
+(defmethod node-props ((n canvas:select-input))
+  (%props n :name (canvas:input-name n) :options (canvas:input-options n)
+            :label (canvas:input-label n) :value (canvas:input-value n)
+            :required (canvas:input-required-p n) :error (%input-error n)
+            :on-change (%h n 'on-change)))
+
+(defmethod node-props ((n canvas:submit-button))
+  (%props n :label (canvas:submit-label n) :name (canvas:submit-name n)
+            :value (canvas:submit-value n) :on-click (%h n 'on-click)))
+
+;;; table
+
+(defun %cell-text (column row)
+  "Canvas's cell text (canvas-protocol's %CELL-CONTENT rule, which it does not
+export): the :FORMAT result, which must be a string; else \"\" for NIL, the
+string, or its PRINC text."
+  (let* ((accessor (canvas:column-accessor column))
+         (value (if (keywordp accessor) (getf row accessor) (funcall accessor row)))
+         (format (canvas:column-format column)))
+    (cond (format
+           (let ((text (funcall format value)))
+             (unless (stringp text)
+               (error 'canvas:canvas-error
+                      :message (cl:format nil "a column :format must return a string for ui-protocol, not ~S"
+                                          text)))
+             text))
+          ((null value) "")
+          ((stringp value) value)
+          (t (princ-to-string value)))))
+
+(defun %table-rows (n)
+  "-> (values shown-rows page page-count): shown rows as (index . cells)."
+  (let* ((rows (coerce (canvas:table-rows n) 'list))
+         (columns (canvas:table-columns n))
+         (sorted (canvas:sort-rows rows columns (canvas:table-sort n)))
+         (used (make-array (length rows) :initial-element nil))
+         (indexed (loop for row in sorted
+                        collect (let ((i (loop for r in rows for j from 0
+                                               when (and (eq r row) (not (aref used j)))
+                                                 return j)))
+                                  (setf (aref used i) t)
+                                  (cons i row))))
+         (size (canvas:table-page-size n)))
+    (flet ((cells (pairs)
+             (loop for (i . row) in pairs
+                   collect (cons i (loop for c in columns collect (%cell-text c row))))))
+      (if size
+          (multiple-value-bind (shown page count) (canvas:page-rows indexed (canvas:table-page n) size)
+            (values (cells shown) page count))
+          (values (cells indexed) nil nil)))))
+
+(defmethod node-props ((n canvas:table))
+  (multiple-value-bind (rows page count) (%table-rows n)
+    (%props n
+            :columns (loop for c in (canvas:table-columns n)
+                           collect (list :header (canvas:column-header c) :name (canvas:column-name c)
+                                         :sortable (canvas:column-sortable-p c)
+                                         :align (canvas:column-align c)))
+            :rows rows :sort (canvas:table-sort n) :page page
+            :page-size (canvas:table-page-size n) :page-count count
+            :caption (canvas:table-caption n) :empty (canvas:table-empty n)
+            :on-sort (%h n 'on-sort) :on-page (%h n 'on-page) :on-activate (%h n 'on-activate))))
+
+;;; chart
+
+(defun %axis-plist (axis)
+  (list :label (canvas:axis-label axis) :scale (canvas:axis-scale axis)
+        :min (canvas:axis-min axis) :max (canvas:axis-max axis) :ticks (canvas:axis-ticks axis)))
+
+(defmethod node-props ((n canvas:chart))
+  (%props n :kind (canvas:chart-kind n) :title (canvas:chart-title n)
+            :description (canvas:chart-description n) :legend (canvas:chart-legend n)
+            :width (canvas:chart-width n) :height (canvas:chart-height n)
+            :bins (canvas:chart-bins n)
+            :series (loop for s in (canvas:chart-series n)
+                          collect (list :name (canvas:series-name s)
+                                        :points (coerce (canvas:series-points s) 'list)
+                                        :color (canvas:series-color s)
+                                        :labels (and (canvas:series-labels s)
+                                                     (coerce (canvas:series-labels s) 'list))))
+            :x-axis (%axis-plist (canvas:chart-x-axis n))
+            :y-axis (%axis-plist (canvas:chart-y-axis n))))
+
+;;; ui-protocol's own
+
+(defmethod node-props ((n window))
+  (%props n :title (window-title n) :width (window-width n) :height (window-height n)
+            :min-width (window-min-width n) :min-height (window-min-height n)
+            :resizable (window-resizable-p n)
+            :on-close (%h n 'on-close) :on-resize (%h n 'on-resize)
+            :on-focus (%h n 'on-focus) :on-drop (%h n 'on-drop)))
+
+(defmethod node-props ((n menu-bar)) (%props n))
+
+(defmethod node-props ((n menu))
+  (%props n :label (menu-label n)))
+
+(defmethod node-props ((n menu-item))
+  (%props n :label (menu-item-label n) :shortcut (menu-item-shortcut n)
+            :checked (menu-item-checked-p n) :on-click (%h n 'on-click)))
+
+(defmethod node-props ((n menu-separator)) (%props n))
+
+(defmethod node-props ((n dialog))
+  (%props n :title (dialog-title n) :modal (dialog-modal-p n) :on-close (%h n 'on-close)))
+
+(defmethod node-props ((n alert))
+  (%props n :text (alert-text n) :title (alert-title n) :kind (alert-kind n)
+            :buttons (alert-buttons n) :on-close (%h n 'on-close)))
+
+(defmethod node-props ((n file-chooser))
+  (%props n :mode (file-chooser-mode n) :title (file-chooser-title n)
+            :filters (file-chooser-filters n) :multiple (file-chooser-multiple-p n)
+            :directory (file-chooser-directory n)
+            :on-choose (%h n 'on-choose) :on-cancel (%h n 'on-cancel)))
+
+(defmethod node-props ((n tray))
+  (%props n :icon (tray-icon n) :tooltip (tray-tooltip n) :on-click (%h n 'on-click)))
+
+(defmethod node-props ((n drawing-view)) (%props n))
+
+;;; ---- Constructors ----
+
+(defun text (string &key key (enabled t) (visible t) a11y)
+  (unless (stringp string) (%tree-error string :label))
+  (%check-a11y a11y)
+  (make-instance 'text :string string :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun button (label &key key on-click (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-click)
+  (%check-a11y a11y)
+  (make-instance 'button :label label :key key :on-click on-click
+                         :enabled enabled :visible visible :a11y a11y))
+
+(defun stack (children &key (gap :m) (direction :vertical) id attrs key
+                         (enabled t) (visible t) a11y)
+  (%check-a11y a11y)
+  (%canvas-node 'stack :children children :gap gap :direction direction :id id :attrs attrs
+                       :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun grid (children &key (columns 2) (gap :m) id attrs key (enabled t) (visible t) a11y)
+  (%check-a11y a11y)
+  (%canvas-node 'grid :children children :columns columns :gap gap :id id :attrs attrs
+                      :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun card (children &key title footer id attrs key (enabled t) (visible t) a11y)
+  (%check-label title)
+  (%check-label footer)
+  (%check-a11y a11y)
+  (%canvas-node 'card :children children :title title :footer footer :id id :attrs attrs
+                      :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun details (summary children &key open id attrs key on-toggle
+                                   (enabled t) (visible t) a11y)
+  (%check-label summary)
+  (%check-handlers on-toggle)
+  (%check-a11y a11y)
+  (%canvas-node 'details :summary summary :children children :open open :id id :attrs attrs
+                         :key key :on-toggle on-toggle :enabled enabled :visible visible
+                         :a11y a11y))
+
+(defun fieldset (children &key legend id attrs key (enabled t) (visible t) a11y)
+  (%check-label legend)
+  (%check-a11y a11y)
+  (%canvas-node 'fieldset :children children :legend legend :id id :attrs attrs
+                          :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun tabs (tabs &key id active content attrs key on-select (enabled t) (visible t) a11y)
+  (%check-handlers on-select)
+  (%check-a11y a11y)
+  ;; Canvas's tabs check wants an :id (its tab buttons' hx-target); ui tabs do
+  ;; not. Validate with a placeholder id, then put the real (NIL) one back, so
+  ;; every other canvas check runs and signals unchanged.
+  (let ((node (canvas:validate-component
+               (make-instance 'tabs :tabs tabs :id (or id "stack-ui-tabs") :active active
+                                    :content content :attrs attrs :key key
+                                    :on-select on-select :enabled enabled :visible visible
+                                    :a11y a11y))))
+    (if id node (reinitialize-instance node :id nil))))
+
+(defun code-block (text &key language id attrs key (enabled t) (visible t) a11y)
+  (check-type text string)
+  (%check-a11y a11y)
+  (%canvas-node 'code-block :text text :language language :id id :attrs attrs
+                            :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun kv-list (pairs &key id attrs key (enabled t) (visible t) a11y)
+  (check-type pairs list)
+  (%check-a11y a11y)
+  (%canvas-node 'kv-list :pairs pairs :id id :attrs attrs
+                         :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun badge (text &key (status :neutral) id attrs key (enabled t) (visible t) a11y)
+  (%check-a11y a11y)
+  (%canvas-node 'badge :text text :status status :id id :attrs attrs
+                       :key key :enabled enabled :visible visible :a11y a11y))
+
+(defun table (rows columns &key id sort page page-size caption (empty "No rows") attrs
+                             key on-sort on-page on-activate (enabled t) (visible t) a11y)
+  (check-type rows sequence)
+  (check-type columns list)
+  (%check-label caption)
+  (dolist (c columns)
+    (when (typep c 'canvas:table-column)
+      (%check-label (canvas:column-header c))))
+  (%check-handlers on-sort on-page on-activate)
+  (%check-a11y a11y)
+  (%canvas-node 'table :rows rows :columns columns :id id :sort sort :page page
+                       :page-size page-size :caption caption :empty empty :attrs attrs
+                       :key key :on-sort on-sort :on-page on-page :on-activate on-activate
+                       :enabled enabled :visible visible :a11y a11y))
+
+(defun form (children &key id attrs key on-submit (enabled t) (visible t) a11y)
+  (%check-handlers on-submit)
+  (%check-a11y a11y)
+  (%canvas-node 'form :children children :id id :attrs attrs :key key :on-submit on-submit
+                      :enabled enabled :visible visible :a11y a11y))
+
+(defun text-input (name &key label value placeholder required error id attrs
+                          key on-change on-submit (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-change on-submit)
+  (%check-a11y a11y)
+  (%canvas-node 'text-input :name name :label label :value value :placeholder placeholder
+                            :required required :error error :id id :attrs attrs
+                            :key key :on-change on-change :on-submit on-submit
+                            :enabled enabled :visible visible :a11y a11y))
+
+(defun textarea (name &key label value rows placeholder required error id attrs
+                        key on-change on-submit (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-change on-submit)
+  (%check-a11y a11y)
+  (%canvas-node 'textarea :name name :label label :value value :rows rows
+                          :placeholder placeholder :required required :error error
+                          :id id :attrs attrs :key key :on-change on-change
+                          :on-submit on-submit :enabled enabled :visible visible :a11y a11y))
+
+(defun number-input (name &key label value min max step required error id attrs
+                            key on-change (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-change)
+  (%check-a11y a11y)
+  (%canvas-node 'number-input :name name :label label :value value :min min :max max
+                              :step step :required required :error error :id id
+                              :attrs attrs :key key :on-change on-change
+                              :enabled enabled :visible visible :a11y a11y))
+
+(defun date-input (name &key label value min max required error id attrs
+                          key on-change (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-change)
+  (%check-a11y a11y)
+  (%canvas-node 'date-input :name name :label label :value value :min min :max max
+                            :required required :error error :id id :attrs attrs
+                            :key key :on-change on-change
+                            :enabled enabled :visible visible :a11y a11y))
+
+(defun checkbox (name &key label checked (value "on") error id attrs
+                        key on-change (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-change)
+  (%check-a11y a11y)
+  (%canvas-node 'checkbox :name name :label label :checked checked :value value
+                          :error error :id id :attrs attrs :key key :on-change on-change
+                          :enabled enabled :visible visible :a11y a11y))
+
+(defun select-input (name options &key label value required error id attrs
+                                    key on-change (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-change)
+  (%check-a11y a11y)
+  (%canvas-node 'select-input :name name :options options :label label :value value
+                              :required required :error error :id id :attrs attrs
+                              :key key :on-change on-change
+                              :enabled enabled :visible visible :a11y a11y))
+
+(defun submit-button (label &key name value id attrs key on-click (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-click)
+  (%check-a11y a11y)
+  (%canvas-node 'submit-button :label label :name name :value value :id id :attrs attrs
+                               :key key :on-click on-click
+                               :enabled enabled :visible visible :a11y a11y))
+
+(defun chart (kind &key series x-axis y-axis title description (legend :auto)
+                     (width 640) (height 360) (bins 10) key (enabled t) (visible t) a11y)
+  (%check-label title)
+  (%check-label description)
+  (%check-a11y a11y)
+  (canvas:validate-chart
+   (make-instance 'chart :kind kind :series series
+                         :x-axis (or x-axis (canvas:make-axis))
+                         :y-axis (or y-axis (canvas:make-axis))
+                         :title title :description description :legend legend
+                         :width width :height height :bins bins
+                         :key key :enabled enabled :visible visible :a11y a11y)))
+
+(defun %check-size (value)
+  (unless (or (null value) (typep value '(integer 1)))
+    (%tree-error value :size)))
+
+(defun window (children &key key title width height min-width min-height (resizable t)
+                          on-close on-resize on-focus on-drop (enabled t) (visible t) a11y)
+  (%check-label title)
+  (mapc #'%check-size (list width height min-width min-height))
+  (%check-handlers on-close on-resize on-focus on-drop)
+  (%check-a11y a11y)
+  (make-instance 'window :children children :key key :title title :width width :height height
+                         :min-width min-width :min-height min-height :resizable resizable
+                         :on-close on-close :on-resize on-resize :on-focus on-focus
+                         :on-drop on-drop :enabled enabled :visible visible :a11y a11y))
+
+(defun menu-bar (menus &key key (enabled t) (visible t) a11y)
+  (dolist (m (%flatten menus))
+    (unless (typep m 'menu) (%tree-error m :menu)))
+  (%check-a11y a11y)
+  (make-instance 'menu-bar :children menus :key key :enabled enabled :visible visible
+                           :a11y a11y))
+
+(defun menu (label items &key key (enabled t) (visible t) a11y)
+  (%check-label label)
+  (dolist (i (%flatten items))
+    (unless (typep i '(or menu-item menu-separator menu)) (%tree-error i :menu)))
+  (%check-a11y a11y)
+  (make-instance 'menu :label label :children items :key key :enabled enabled
+                       :visible visible :a11y a11y))
+
+(defun menu-item (label &key key shortcut checked on-click (enabled t) (visible t) a11y)
+  (%check-label label)
+  (%check-handlers on-click)
+  (%check-a11y a11y)
+  (make-instance 'menu-item :label label :key key
+                            :shortcut (and shortcut (canvas:key-chord shortcut))
+                            :checked checked :on-click on-click
+                            :enabled enabled :visible visible :a11y a11y))
+
+(defun menu-separator (&key key)
+  (make-instance 'menu-separator :key key))
+
+(defun dialog (children &key key title (modal t) on-close (enabled t) (visible t) a11y)
+  (%check-label title)
+  (%check-handlers on-close)
+  (%check-a11y a11y)
+  (make-instance 'dialog :children children :key key :title title :modal modal
+                         :on-close on-close :enabled enabled :visible visible :a11y a11y))
+
+(defparameter +alert-kinds+ '(:info :warning :error :question))
+
+(defun alert (text &key key title (kind :info) buttons on-close (enabled t) (visible t) a11y)
+  (unless (stringp text) (%tree-error text :label))
+  (%check-label title)
+  (unless (member kind +alert-kinds+) (%tree-error kind :kind))
+  (unless (and (%proper-list-p buttons)
+               (cl:every (lambda (b) (and (consp b) (stringp (car b)))) buttons))
+    (%tree-error buttons :buttons))
+  (dolist (b buttons) (%check-handler (cdr b)))
+  (%check-handlers on-close)
+  (%check-a11y a11y)
+  (make-instance 'alert :text text :key key :title title :kind kind :buttons buttons
+                        :on-close on-close :enabled enabled :visible visible :a11y a11y))
+
+(defparameter +file-chooser-modes+ '(:open :save :directory))
+
+(defun file-chooser (&key key (mode :open) title filters multiple directory on-choose
+                       on-cancel (enabled t) (visible t) a11y)
+  (unless (member mode +file-chooser-modes+) (%tree-error mode :mode))
+  (%check-label title)
+  (unless (and (%proper-list-p filters)
+               (cl:every (lambda (f)
+                           (and (consp f) (stringp (car f)) (%proper-list-p (cdr f))
+                                (cl:every #'stringp (cdr f))))
+                         filters))
+    (%tree-error filters :filters))
+  (unless (typep directory '(or null string pathname))
+    (%tree-error directory :directory))
+  (%check-handlers on-choose on-cancel)
+  (%check-a11y a11y)
+  (make-instance 'file-chooser :key key :mode mode :title title :filters filters
+                               :multiple multiple
+                               :directory (if (pathnamep directory) (namestring directory) directory)
+                               :on-choose on-choose :on-cancel on-cancel
+                               :enabled enabled :visible visible :a11y a11y))
+
+(defun tray (&key key icon tooltip menu on-click (enabled t) (visible t) a11y)
+  (unless (or (null icon) (stringp icon)) (%tree-error icon :icon))
+  (%check-label tooltip)
+  (unless (or (null menu) (typep menu 'menu)) (%tree-error menu :menu))
+  (%check-handlers on-click)
+  (%check-a11y a11y)
+  (make-instance 'tray :key key :icon icon :tooltip tooltip :children (and menu (list menu))
+                       :on-click on-click :enabled enabled :visible visible :a11y a11y))
+
+(defun drawing-view (&key key (enabled t) (visible t) a11y)
+  (%check-a11y a11y)
+  (make-instance 'drawing-view :key key :enabled enabled :visible visible :a11y a11y))
