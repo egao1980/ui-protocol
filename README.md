@@ -15,6 +15,8 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 
 Status: **U0** implemented (0.1.0), published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed U0 tests are under `tests/`.
 
+Writing a backend: implement the `backend-*` generic functions (`src/backend.lisp`). Drive the run through the exported run-engine interface in `src/engine.lisp`: `make-ui-run`, `ui-run-start`, `ui-run-step`, `ui-run-wait`, `ui-run-enqueue-call`, `ui-run-live-p`, `ui-run-state`, `ui-run-ui-thread`, `check-ui-thread`, `ui-handle-key`, `backend-clock` and `backend-wake`. `ui-protocol/headless` uses nothing else.
+
 Thread 0: a backend that needs the initial thread (an in-process macOS toolkit) makes `run-ui` signal `ui-not-main-thread` off thread 0. Its `run-on-main-thread` restart, or `(run-ui program :on-main-thread t)`, hands the run to [trivial-main-thread](https://codeberg.org/shinmera/trivial-main-thread)'s task loop on thread 0 and waits for the model.
 
 Tests: `./check-feature.sh` (`cl-repo test --system ui-protocol`).
