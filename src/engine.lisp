@@ -1,0 +1,99 @@
+(in-package #:ui-protocol)
+
+;;; The run engine, backend-facing (ui-protocol#3; brief: "Backend protocol",
+;;; "Threading and the loop").
+;;;
+;;; A backend implements the BACKEND-* generic functions; the protocol owns the
+;;; run: the queue, UI-UPDATE / UI-VIEW, the reconciler, the ops, commands and
+;;; subscriptions. These functions are what a backend (or a test driver such
+;;; as ui-protocol/headless) calls to drive it. Names marked "UI thread"
+;;; signal UI-WRONG-THREAD elsewhere.
+;;;
+;;; (make-ui-run program backend) -> a UI-RUN in state :NEW whose UI thread is
+;;;   the calling thread. RUN-UI makes its own; a driver that does not block
+;;;   in BACKEND-RUN-LOOP (headless MAKE-HEADLESS-UI) makes one with this.
+;;; (ui-run-start run) -> RUN. UI thread. BACKEND-START, UI-INIT and its
+;;;   command, the first mount (view, reconcile, ops, BACKEND-COMMIT,
+;;;   post-commit commands, subscriptions). Does not process the queue.
+;;; (ui-run-step run &optional (operation 'ui-run-step)) -> the number of
+;;;   messages processed. UI thread (OPERATION names the caller in
+;;;   UI-WRONG-THREAD). One batch: the queued calls and messages in order,
+;;;   then, if a message was processed, one view, reconcile, ops and commit.
+;;;   0 and nothing else once the run has ended.
+;;; (ui-run-wait run &optional timeout) -> true when something is queued or
+;;;   the run has ended, NIL after TIMEOUT seconds (NIL: no limit). UI thread,
+;;;   between batches. A Lisp-thread loop is
+;;;     (loop while (ui-run-live-p run) do (ui-run-step run) (ui-run-wait run))
+;;; (ui-run-enqueue-call run thunk) any thread: queue THUNK for RUN's next
+;;;   batch (it runs on the UI thread, in queue order with messages). A
+;;;   backend whose BACKEND-CALL has no toolkit hop uses it.
+;;; (ui-run-live-p run) -> true while RUN is :RUNNING.
+;;; (ui-run-state run) -> :NEW, :RUNNING, :DONE (quit) or :ABORTED.
+;;; (ui-run-ui-thread run) -> the run's UI thread.
+;;; (check-ui-thread run operation) -> NIL, or UI-WRONG-THREAD (OPERATION,
+;;;   THREAD the caller, EXPECTED the UI thread); UI-ERROR when RUN is not a
+;;;   UI-RUN.
+;;; (ui-handle-key run handle) -> the effective key of the node mounted at
+;;;   HANDLE, or NIL. UI thread. The inverse step of UI-HANDLE.
+;;; Backend generic functions the engine calls (src/backend.lisp):
+;;;   (backend-clock backend) -> seconds, the time a :TICK or EVERY message
+;;;   carries. (backend-wake backend run), any thread, after every enqueue:
+;;;   a toolkit loop schedules UI-RUN-STEP on its UI thread.
+;;; Ending a run: :QUIT and UI-STOP remove and destroy the roots, commit and
+;;; call BACKEND-QUIT; ABORT-RUN ends the run and calls BACKEND-QUIT too, so
+;;; a toolkit loop exits either way. RUN-UI calls BACKEND-STOP once on every
+;;; exit path.
+
+(defun make-ui-run (program backend)
+  (check-type backend ui-backend)
+  (%make-run program backend))
+
+(defun ui-run-start (run)
+  (check-ui-thread run 'ui-run-start)
+  (%run-start run))
+
+(defun ui-run-step (run &optional (operation 'ui-run-step))
+  (%run-step run operation))
+
+(defun ui-run-wait (run &optional timeout)
+  (check-ui-thread run 'ui-run-wait)
+  (check-type timeout (or null (real 0)))
+  (if (null timeout)
+      (progn (%run-wait run) t)
+      (let ((deadline (+ (get-internal-real-time)
+                         (round (* timeout internal-time-units-per-second)))))
+        (bt:with-lock-held ((%run-lock run))
+          (loop
+            (when (or (%run-queue run) (not (%run-live-p run)))
+              (return t))
+            (let ((left (/ (- deadline (get-internal-real-time))
+                           internal-time-units-per-second)))
+              (when (<= left 0)
+                (return nil))
+              (bt:condition-wait (%run-cv run) (%run-lock run) :timeout left)))))))
+
+(defun ui-run-enqueue-call (run thunk)
+  (%check-run run 'ui-run-enqueue-call)
+  (check-type thunk function)
+  (%enqueue run (list :call thunk))
+  nil)
+
+(defun ui-run-live-p (run)
+  (%check-run run 'ui-run-live-p)
+  (%run-live-p run))
+
+(defun ui-run-state (run)
+  (%check-run run 'ui-run-state)
+  (%run-state run))
+
+(defun ui-run-ui-thread (run)
+  (%check-run run 'ui-run-ui-thread)
+  (%run-ui-thread run))
+
+(defun check-ui-thread (run operation)
+  (%check-ui-thread run operation)
+  nil)
+
+(defun ui-handle-key (run handle)
+  (check-ui-thread run 'ui-handle-key)
+  (%mirror-handle-key (%run-mirror run) handle))

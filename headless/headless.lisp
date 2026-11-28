@@ -143,11 +143,11 @@ token thunk) entries."))
   (setf (%backend-run b) run))
 
 (defmethod stack-ui:backend-run-loop ((b headless-backend) run)
-  ;; Batches until the run ends; between them, wait on the run's condition
-  ;; variable for UI-CALL / UI-SEND from other threads (no spinning).
-  (loop while (%run-live-p run)
-        do (%run-step run 'stack-ui:backend-run-loop)
-           (%run-wait run)))
+  ;; Batches until the run ends; between them, wait on the run's queue for
+  ;; UI-CALL / UI-SEND from other threads (no spinning).
+  (loop while (stack-ui:ui-run-live-p run)
+        do (stack-ui:ui-run-step run 'stack-ui:backend-run-loop)
+           (stack-ui:ui-run-wait run)))
 
 (defmethod stack-ui:backend-quit ((b headless-backend))
   nil)
@@ -156,12 +156,12 @@ token thunk) entries."))
   (incf (headless-stop-count b)))
 
 (defmethod stack-ui:backend-call ((b headless-backend) thunk)
-  (%enqueue (%backend-run b) (list :call thunk))
+  (stack-ui:ui-run-enqueue-call (%backend-run b) thunk)
   nil)
 
 (defmethod stack-ui:backend-ui-thread-p ((b headless-backend))
   (let ((run (%backend-run b)))
-    (and run (eq (bt:current-thread) (%run-ui-thread run)))))
+    (and run (eq (bt:current-thread) (stack-ui:ui-run-ui-thread run)))))
 
 (defmethod stack-ui:backend-requires-main-thread-p ((b headless-backend))
   nil)
@@ -198,7 +198,7 @@ token thunk) entries."))
 (defmethod stack-ui:backend-focus ((b headless-backend) handle)
   (setf (headless-focus b) handle))
 
-(defmethod %backend-clock ((b headless-backend))
+(defmethod stack-ui:backend-clock ((b headless-backend))
   (%clock b))
 
 ;;; ---- the test driver ----
@@ -210,12 +210,12 @@ token thunk) entries."))
     b))
 
 (defun make-headless-ui (program &key backend)
-  (let ((run (%make-run program (or backend (make-instance 'headless-backend)))))
-    (%run-start run)
+  (let ((run (stack-ui:make-ui-run program (or backend (make-instance 'headless-backend)))))
+    (stack-ui:ui-run-start run)
     run))
 
 (defun ui-step (run)
-  (%run-step run 'ui-step))
+  (stack-ui:ui-run-step run 'ui-step))
 
 (defun %input-class-p (class)
   (and (find-class class nil) (subtypep class 'canvas:input-component)))
@@ -246,7 +246,7 @@ token thunk) entries."))
     (nreverse fields)))
 
 (defun ui-fire (run key-path event &rest payload)
-  (%check-ui-thread run 'ui-fire)
+  (stack-ui:check-ui-thread run 'ui-fire)
   (let* ((b (%backend-of run))
          (handle (if key-path
                      (or (stack-ui:ui-handle run key-path)
@@ -280,13 +280,12 @@ token thunk) entries."))
     ops))
 
 (defun ui-snapshot (run)
-  (%check-ui-thread run 'ui-snapshot)
+  (stack-ui:check-ui-thread run 'ui-snapshot)
   (let* ((b (%backend-of run))
-         (native (%native b))
-         (mirror (%run-mirror run)))
+         (native (%native b)))
     (labels ((snap (h)
                (let ((entry (gethash h native)))
-                 (list (first entry) (%mirror-handle-key mirror h)
+                 (list (first entry) (stack-ui:ui-handle-key run h)
                        (copy-alist (second entry))
                        (mapcar #'snap (third entry))))))
       (mapcar #'snap (third (gethash 0 native))))))
@@ -305,7 +304,7 @@ token thunk) entries."))
     best))
 
 (defun ui-advance (run seconds)
-  (%check-ui-thread run 'ui-advance)
+  (stack-ui:check-ui-thread run 'ui-advance)
   (check-type seconds (real 0))
   (let* ((b (%backend-of run))
          (target (+ (%clock b) seconds)))
@@ -313,9 +312,9 @@ token thunk) entries."))
           while timer
           do (setf (%clock b) (first timer))
              (funcall (fourth timer))
-             (%run-step run 'ui-advance))
+             (stack-ui:ui-run-step run 'ui-advance))
     (setf (%clock b) target)
     nil))
 
 (defun ui-quit-p (run)
-  (eq (%run-state run) :done))
+  (eq (stack-ui:ui-run-state run) :done))

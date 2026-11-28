@@ -51,6 +51,10 @@
    #:backend-supports-p #:backend-capabilities
    #:backend-schedule #:backend-cancel-scheduled #:backend-subscribe #:backend-unsubscribe
    #:backend-clipboard-read #:backend-clipboard-write #:backend-focus
+   #:backend-clock #:backend-wake
+   ;; the run engine, backend-facing (src/engine.lisp)
+   #:make-ui-run #:ui-run-start #:ui-run-step #:ui-run-wait #:ui-run-enqueue-call
+   #:ui-run-live-p #:ui-run-state #:ui-run-ui-thread #:check-ui-thread #:ui-handle-key
    ;; FFI and threads
    #:with-toolkit-float-traps #:ui-main-thread-p
    ;; conditions

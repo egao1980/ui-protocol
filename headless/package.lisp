@@ -1,12 +1,8 @@
 (defpackage #:stack-ui-headless
   (:use #:cl)
   (:nicknames #:ui-protocol/headless)
-  ;; The protocol-owned batch engine this backend drives (internal to
-  ;; ui-protocol; a backend SPI export is a U1 follow-up).
-  (:import-from #:ui-protocol
-                #:%make-run #:%run-start #:%run-step #:%run-wait #:%run-live-p #:%run-state
-                #:%run-mirror #:%run-ui-thread #:%check-ui-thread #:%enqueue
-                #:%mirror-handle-key #:%backend-clock)
+  ;; Only exported ui-protocol names: the backend protocol and the run engine
+  ;; (ui-protocol src/engine.lisp), as written in the code with STACK-UI:.
   (:export
    #:headless-backend
    #:make-headless-ui #:ui-step #:ui-fire #:ui-ops #:ui-snapshot #:ui-advance #:ui-quit-p

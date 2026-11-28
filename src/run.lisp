@@ -119,14 +119,16 @@ the UI thread."))
 ;;; ---- The queue ----
 
 (defun %enqueue (run item)
-  "Any thread: append ITEM to RUN's queue and wake a waiting loop."
+  "Any thread: append ITEM to RUN's queue, wake a waiting loop, then BACKEND-WAKE
+(outside the lock)."
   (bt:with-lock-held ((%run-lock run))
     (let ((cell (list item)))
       (if (%run-queue run)
           (setf (cdr (%run-queue-tail run)) cell)
           (setf (%run-queue run) cell))
       (setf (%run-queue-tail run) cell))
-    (bt:condition-notify (%run-cv run))))
+    (bt:condition-notify (%run-cv run)))
+  (backend-wake (ui-run-backend run) run))
 
 (defun %dequeue (run)
   (bt:with-lock-held ((%run-lock run))
@@ -301,7 +303,7 @@ NIL)); ABORT-RUN is the step's."
                         (%backend-op run 'backend-schedule seconds
                                      (lambda ()
                                        (ui-send (append (%ensure-list message)
-                                                        (list (%backend-clock backend)))
+                                                        (list (backend-clock backend)))
                                                 run))))))
              (:task (destructuring-bind (function &key message error-message) args
                       (check-type function function)
@@ -371,7 +373,7 @@ NIL)); ABORT-RUN is the step's."
                    (fire ()
                      (unless (second cell)
                        (arm)
-                       (ui-send (append (%ensure-list message) (list (%backend-clock backend)))
+                       (ui-send (append (%ensure-list message) (list (backend-clock backend)))
                                 run))))
             (arm)
             cell)))
@@ -443,7 +445,12 @@ NIL)); ABORT-RUN is the step's."
       (%backend-op run 'backend-quit))))
 
 (defun %abort (run)
-  (%run-end run :aborted))
+  "End RUN as ABORT-RUN does: mark it :aborted, then BACKEND-QUIT (once, if it was
+running) so a toolkit loop exits."
+  (let ((live (%run-live-p run)))
+    (%run-end run :aborted)
+    (when live
+      (%backend-op run 'backend-quit))))
 
 (defmacro %with-run ((run) &body body)
   "BODY with *UI* and *UI-BACKEND* bound and the ABORT-RUN restart."
