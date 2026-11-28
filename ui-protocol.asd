@@ -1,12 +1,13 @@
 (defsystem "ui-protocol"
-  :version "0.1.0"
+  :version "0.1.1"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends (U0)"
   :author "egao1980"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
                (:version "event-protocol" "0.2.2")
                "bordeaux-threads"
-               "float-features")
+               "float-features"
+               (:version "trivial-main-thread" "2.0.1"))
   :pathname "src"
   :serial t
   :components ((:file "package")
@@ -38,7 +39,7 @@
 
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
-               (:version "rove" "0.11.1") "bordeaux-threads")
+               (:version "rove" "0.11.1") "bordeaux-threads" "trivial-main-thread")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -49,6 +50,7 @@
                (:file "events-test")
                (:file "subscription-test")
                (:file "thread-test")
+               (:file "main-thread-test")
                (:file "conditions-test")
                (:file "a11y-test")
                (:file "gallery-test"))
