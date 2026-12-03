@@ -1,5 +1,5 @@
 (defsystem "ui-protocol"
-  :version "0.2.0"
+  :version "0.2.1"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends (U0)"
   :author "egao1980"
   :license "MIT"
@@ -57,5 +57,7 @@
                (:file "a11y-test")
                (:file "gallery-test"))
   :perform (test-op (o c)
-                    (unless (symbol-call :rove :run c)
+                    ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
+                    ;; inside this perform (#5). TEST-OP already loaded the system.
+                    (unless (symbol-call :rove :run-suite :ui-protocol/tests)
                       (error "tests failed for ~A" (component-name c)))))
