@@ -1,7 +1,7 @@
 (defsystem "ui-protocol"
   :version "0.2.2"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends (U0)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
                (:version "event-protocol" "0.2.2")
