@@ -543,6 +543,10 @@ handle -> (class props children-handles key kids), 0 the app (%ENTRY), built
 from the frames. FRAMES, OUTBOX, RESULTS: newest first. SENT: event id -> the
 event as sent."))
 
+(setf (documentation 'headless-view-root 'function)
+      "The key path of the subtree the headless VIEW was made with (:ROOT of
+MAKE-HEADLESS-VIEW), or NIL: every root of its mirror.")
+
 (defmethod print-object ((view headless-view) stream)
   (print-unreadable-object (view stream :type t)
     (format stream "~S ~S commit ~D" (headless-view-id view) (headless-view-link view)

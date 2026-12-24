@@ -356,6 +356,15 @@ DEPENDS: the program that reads what a choose depends on from the rule forms,
 made when first asked. TICKETS (the agent tickets of the batch being
 processed), VIEWS and everything else: only on the UI thread."))
 
+(setf (documentation 'ui-run-view-class 'function)
+      "The view class of RUN itself (:VIEW-CLASS): what the display, the agent
+functions and a view of a class the program does not list are shown."
+      (documentation 'ui-run-audience-rules 'function)
+      "The audience rules of RUN (:AUDIENCE-RULES), as given: who is owed a
+reported value, and which view is asked."
+      (documentation 'ui-run-view-access 'function)
+      "The :VIEW-ACCESS of RUN, as given: :NONE, :READ, :ACT or a policy.")
+
 (defun %make-run (program backend &key name (agent-access :read)
                                     (view-options (%view-options)))
   "VIEW-OPTIONS: what %VIEW-OPTIONS (src/rules.lisp) made of the UD options."

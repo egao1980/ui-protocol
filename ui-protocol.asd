@@ -111,7 +111,9 @@
                (:file "quit-frame-test")
                (:file "transport-test")
                (:file "view-access-test")
-               (:file "request-view-test"))
+               (:file "request-view-test")
+               ;; the review of slice UV (.team-solve/review.md)
+               (:file "uv-review-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

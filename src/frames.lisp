@@ -126,10 +126,17 @@ took its mirror from OLD to NEW (fresh conses, shared leaves).
 - No node at ROOT before or after: none.
 - A node came, went, or is another one: (:remove 0 H) (:destroy H) for the
   one that was there, then the mount ops of the one that is.
-- The same node: the ops about nodes at or below it. A node that moved in
-  from outside the subtree comes as the mount ops of what is below it now,
-  before its insert, and no other op of the commit names a node below it. A
-  node that moved out is destroyed for the view, after its remove.
+- The same node: the ops about nodes at or below it, in their order.
+  - A node the view has and that stays inside keeps its ops, wherever it
+    moves: it is never created again.
+  - A node that moved in from outside (an arrival) comes as the mount ops of
+    what is below it now, before its insert, without the nodes the view has:
+    those follow with their own inserts, in sibling order. No other op names
+    a node that such a mount brought.
+  - A node that moved out is destroyed for the view after the last op, in the
+    order of the removes: the reconciler takes a node out of its place before
+    it takes out what is below it, and a view's :destroy is of the whole
+    subtree, so an earlier one would take a node that stays.
 The cost is the ops, each with a walk up its parents (memoised per handle)."
   (let* ((before (%mirror-lookup old root))
          (after (%mirror-lookup new root))
@@ -145,7 +152,8 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
            (let ((was (make-hash-table))
                  (is (make-hash-table))
                  (arrivals (make-hash-table))
-                 (result '()))
+                 (result '())
+                 (left '()))
              (labels ((inside (mirror table h)
                         ;; :IN, :OUT (in the mirror, not under the root) or
                         ;; NIL (not in the mirror)
@@ -160,15 +168,17 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
                                             (t (inside mirror table (mnode-parent mnode)))))))))
                       (was-in (h) (eq :in (inside old was h)))
                       (is-in (h) (eq :in (inside new is h)))
-                      (below-arrival-p (h)
-                        ;; is H an arrival, or below one, in NEW?
+                      (mounted-p (h)
+                        ;; did the mount of an arrival bring H: is H an
+                        ;; arrival, or below one in NEW with no node between
+                        ;; that the view had?
                         (loop for mnode = (%mirror-node new h)
                                 then (%mirror-node new (mnode-parent mnode))
-                              while (and mnode (not (eql (mnode-handle mnode) r)))
+                              until (or (null mnode) (was-in (mnode-handle mnode)))
                               when (gethash (mnode-handle mnode) arrivals)
                                 return t))
                       (out (op) (push op result)))
-               ;; the arrivals first: what they bring is mounted whole
+               ;; the arrivals first: what they bring is mounted at once
                (loop for (kind p h) in ops
                      when (and (eq kind :insert) (not (eql h r)) (is-in p)
                                (%mirror-node old h) (not (was-in h)))
@@ -177,33 +187,33 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
                  (destructuring-bind (kind h &rest args) op
                    (ecase kind
                      ((:create :set)
-                      (when (and (is-in h) (not (below-arrival-p h)))
+                      (when (and (is-in h) (not (mounted-p h)))
                         (out (copy-list op))))
                      (:insert
                       (let ((child (first args)))
                         (cond ((eql child r))
                               ((not (is-in h)))
-                              ((gethash child arrivals)
-                               (unless (below-arrival-p h)
+                              ((was-in child) (out (copy-list op)))
+                              ((mounted-p h))
+                              (t
+                               (when (gethash child arrivals)
                                  ;; the mount of the arrival, without its
                                  ;; insert under 0, then this insert
-                                 (dolist (mount (butlast (%mount-ops new (%mirror-node new child))))
-                                   (out mount))
-                                 (out (copy-list op))))
-                              ((not (below-arrival-p h))
+                                 (dolist (mount (butlast (%mount-ops new (%mirror-node new child)
+                                                                     #'was-in)))
+                                   (out mount)))
                                (out (copy-list op))))))
                      (:remove
                       (let ((child (first args)))
-                        (when (and (was-in h) (was-in child) (not (eql child r))
-                                   (or (is-in h) (null (%mirror-node new h)) (is-in child)))
+                        (when (and (was-in h) (was-in child) (not (eql child r)))
                           (out (copy-list op))
                           ;; moved out of the subtree: gone, for this view
                           (when (and (%mirror-node new child) (not (is-in child)))
-                            (out (list :destroy child))))))
+                            (push (list :destroy child) left)))))
                      (:destroy
                       (when (and (was-in h) (not (eql h r)))
                         (out (copy-list op)))))))
-               (nreverse result)))))))
+               (nreconc result (nreverse left))))))))
 
 ;;; ---- What a commit keeps for its audiences ----
 

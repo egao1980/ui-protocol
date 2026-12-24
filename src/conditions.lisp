@@ -251,3 +251,6 @@ UI-ERROR-RUN, UI-ERROR-VIEW (the id asked for, or NIL) and UI-ERROR-DECISION
 error (UI-ERROR-CAUSE) for the view UI-ERROR-VIEW of UI-ERROR-RUN, on the
 transport UI-ERROR-TRANSPORT; UI-ERROR-OPERATION names the generic function.
 Restarts CONTINUE (skip that call) and DETACH-VIEW (give the view up)."))
+
+(setf (documentation 'ui-error-transport 'function)
+      "The transport whose method failed, of a UI-TRANSPORT-ERROR.")

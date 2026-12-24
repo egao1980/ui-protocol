@@ -148,22 +148,26 @@
 
 ;;; ---- Resync ----
 
-(defun %mount-ops (mirror &optional root)
+(defun %mount-ops (mirror &optional root skip)
   "The ops of a first mount of MIRROR's tree, in the reconciler's order, with
 the mirror's handles and the current props (echoed values included). ROOT
 (slice UV, an mnode of MIRROR): of the subtree under it alone, ROOT inserted
-at 0 as the one root."
+at 0 as the one root. SKIP (with ROOT; a function of a handle, or NIL): the
+nodes below ROOT it is true for are left out, each with what is below it; the
+indices are those of the children that are mounted."
   (let ((ops '()))
     (labels ((build (mnode)
-               (let ((h (mnode-handle mnode)))
+               (let ((h (mnode-handle mnode))
+                     (i 0))
                  (push (list :create h (mnode-class mnode)
                              (loop for (prop . nil) in (mnode-props mnode)
                                    collect (cons prop (%current-prop mirror mnode prop))))
                        ops)
-                 (loop for child in (mnode-children mnode)
-                       for i from 0
-                       do (build child)
-                          (push (list :insert h (mnode-handle child) i) ops)))))
+                 (dolist (child (mnode-children mnode))
+                   (unless (and skip (funcall skip (mnode-handle child)))
+                     (build child)
+                     (push (list :insert h (mnode-handle child) i) ops)
+                     (incf i))))))
       (cond (root
              (build root)
              (push (list :insert 0 (mnode-handle root) 0) ops))
@@ -462,11 +466,15 @@ is UI-VIEW-DENIED, with the restart USE-VALUE: another root, asked again."
     (and view (copy-list (%view-principal view)))))
 
 (defun ui-view-transport (run view)
+  "UI thread: the transport VIEW, a view id of RUN, was attached with, or NIL:
+none, or no such view."
   (%check-ui-thread run 'ui-view-transport)
   (let ((view (%find-view run view)))
     (and view (%view-transport view))))
 
 (defun ui-view-root (run view)
+  "UI thread: the key path of the subtree VIEW, a view id of RUN, is shown (a
+fresh list), or NIL: every root, or no such view."
   (%check-ui-thread run 'ui-view-root)
   (let ((view (%find-view run view)))
     (and view (copy-list (%view-root view)))))
