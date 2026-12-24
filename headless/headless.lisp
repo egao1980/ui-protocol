@@ -73,6 +73,12 @@
 ;;; one restoration entry for the view; (headless-view-restoration view) is
 ;;; the record the run last handed to the view's id; MAKE-HEADLESS-VIEW with
 ;;; the :ID of a live view is a reload.
+;;; Applying ops costs time linear in the ops of a commit (the backend's tree
+;;; and a view's): a child list is changed in place, never copied. An insert
+;;; at the end or the front is constant; a run of inserts at rising indices
+;;; and a run of removals in sibling order are one walk (%INSERT-CHILD,
+;;; %REMOVE-CHILD); an insert or a removal that is neither walks the
+;;; siblings in front of it once. The order every reader sees is the same.
 
 ;;; Slice UD (0.4.0): MAKE-HEADLESS-UI also takes :COMMIT-HISTORY,
 ;;; :AWAY-TIMEOUT, :OFFLINE-RULES and :EVENT-RULES, as STACK-UI:MAKE-UI-RUN
@@ -138,14 +144,86 @@
    (views :initform nil :accessor %views)
    (restorations :initform (make-hash-table :test 'equal) :reader %restorations))
   (:documentation "A backend that records ops on a Lisp tree, with a virtual clock.
-NATIVE: handle -> (class props children-handles), 0 the app. TIMERS: (due seq
-token thunk) entries. VIEWS: the scripted views (HEADLESS-VIEW) of its run that
-were not given up on, in the order made. RESTORATIONS: view designator -> the
-restoration record the run last handed to it (slice UL)."))
+NATIVE: handle -> (class props children-handles NIL kids), 0 the app (%ENTRY).
+TIMERS: (due seq token thunk) entries. VIEWS: the scripted views
+(HEADLESS-VIEW) of its run that were not given up on, in the order made.
+RESTORATIONS: view designator -> the restoration record the run last handed
+to it (slice UL)."))
+
+(defstruct (%kids (:constructor %make-kids ()))
+  "What an entry keeps beside its child list so that an op does not walk or
+copy it. COUNT: its length; TAIL: its last cons; CELL: the cons at index AT
+where the last insert or remove ended (NIL: no such note)."
+  (count 0 :type fixnum)
+  (tail nil :type list)
+  (at 0 :type fixnum)
+  (cell nil :type list))
+
+(defun %entry (class props &optional key)
+  "A fresh entry of a tree table: (class props children key kids)."
+  (list class props '() key (%make-kids)))
+
+(defun %insert-child (entry handle index)
+  "HANDLE becomes the child at INDEX of ENTRY (at the end when INDEX is the
+length or more). The list is changed in place: at the end and at the front
+in constant time; elsewhere by a walk from the place of the op before, when
+that is in front of INDEX (a run of inserts at rising indices is one walk),
+else from the head."
+  (let* ((kids (fifth entry))
+         (count (%kids-count kids))
+         (new (list handle)))
+    (cond ((>= index count)
+           (if (%kids-tail kids)
+               (setf (cdr (%kids-tail kids)) new)
+               (setf (third entry) new))
+           (setf (%kids-tail kids) new))
+          ((<= index 0)
+           (setf (cdr new) (third entry)
+                 (third entry) new
+                 (%kids-at kids) 0
+                 (%kids-cell kids) new))
+          (t
+           (let* ((cell (%kids-cell kids))
+                  (at (%kids-at kids))
+                  (before (if (and cell (< at index))
+                              (nthcdr (- index 1 at) cell)
+                              (nthcdr (1- index) (third entry)))))
+             (setf (cdr new) (cdr before)
+                   (cdr before) new
+                   (%kids-at kids) index
+                   (%kids-cell kids) new))))
+    (setf (%kids-count kids) (1+ count))
+    handle))
+
+(defun %remove-child (entry handle)
+  "HANDLE is no child of ENTRY any more (nothing when it was none). In place:
+the child after the place of the op before is found at once (a run of
+removals in sibling order), any other by one walk that stops at it."
+  (let* ((kids (fifth entry))
+         (cell (%kids-cell kids)))
+    (flet ((unlink (before at)
+             ;; BEFORE: the cons in front of HANDLE's, at index AT; NIL: the head
+             (let ((gone (if before (cdr before) (third entry))))
+               (if before
+                   (setf (cdr before) (cdr gone))
+                   (setf (third entry) (cdr gone)))
+               (when (eq gone (%kids-tail kids))
+                 (setf (%kids-tail kids) before))
+               (setf (%kids-cell kids) before
+                     (%kids-at kids) (if before at 0))
+               (decf (%kids-count kids)))))
+      (if (and cell (cdr cell) (eql handle (cadr cell)))
+          (unlink cell (%kids-at kids))
+          (loop for before = nil then here
+                for here on (third entry)
+                for at of-type fixnum from -1
+                when (eql handle (car here))
+                  do (return (unlink before at)))))
+    handle))
 
 (defun %fresh-native ()
   (let ((table (make-hash-table)))
-    (setf (gethash 0 table) (list :app nil '()))
+    (setf (gethash 0 table) (%entry :app nil))
     table))
 
 ;;; ---- ops ----
@@ -160,7 +238,7 @@ restoration record the run last handed to it (slice UL)."))
 (defmethod stack-ui:backend-create ((b headless-backend) handle node props)
   (%refuse-op b :create)
   (let ((class (class-name (class-of node))))
-    (setf (gethash handle (%native b)) (list class (copy-alist props) '()))
+    (setf (gethash handle (%native b)) (%entry class (copy-alist props)))
     (%log-op b :create handle class props)))
 
 (defmethod stack-ui:backend-set ((b headless-backend) handle prop value node)
@@ -175,17 +253,13 @@ restoration record the run last handed to it (slice UL)."))
 
 (defmethod stack-ui:backend-insert ((b headless-backend) parent handle index)
   (%refuse-op b :insert)
-  (let ((entry (gethash parent (%native b))))
-    (setf (third entry) (append (subseq (third entry) 0 (min index (length (third entry))))
-                                (list handle)
-                                (nthcdr index (third entry))))
-    (%log-op b :insert parent handle index)))
+  (%insert-child (gethash parent (%native b)) handle index)
+  (%log-op b :insert parent handle index))
 
 (defmethod stack-ui:backend-remove ((b headless-backend) parent handle)
   (%refuse-op b :remove)
-  (let ((entry (gethash parent (%native b))))
-    (setf (third entry) (remove handle (third entry)))
-    (%log-op b :remove parent handle)))
+  (%remove-child (gethash parent (%native b)) handle)
+  (%log-op b :remove parent handle))
 
 (defmethod stack-ui:backend-destroy ((b headless-backend) handle)
   (%refuse-op b :destroy)
@@ -461,8 +535,9 @@ restoration record the run last handed to it (slice UL)."))
    (sent :initform (make-hash-table) :reader %view-sent)
    (next-id :initform 0 :accessor %view-next-id))
   (:documentation "A scripted view of a headless run (MAKE-HEADLESS-VIEW). TREE:
-handle -> (class props children-handles key), 0 the app, built from the frames.
-FRAMES, OUTBOX, RESULTS: newest first. SENT: event id -> the event as sent."))
+handle -> (class props children-handles key kids), 0 the app (%ENTRY), built
+from the frames. FRAMES, OUTBOX, RESULTS: newest first. SENT: event id -> the
+event as sent."))
 
 (defmethod print-object ((view headless-view) stream)
   (print-unreadable-object (view stream :type t)
@@ -486,7 +561,7 @@ FRAMES, OUTBOX, RESULTS: newest first. SENT: event id -> the event as sent."))
                ;; the key travels with the node: the view keeps it for nodes
                ;; the run removes while the view is away
                (setf (gethash h tree)
-                     (list class (copy-alist props) '() (stack-ui:ui-handle-key run h)))))
+                     (%entry class (copy-alist props) (stack-ui:ui-handle-key run h)))))
             (:set
              (destructuring-bind (h prop value) args
                (let* ((entry (gethash h tree))
@@ -499,15 +574,12 @@ FRAMES, OUTBOX, RESULTS: newest first. SENT: event id -> the event as sent."))
              (destructuring-bind (parent h index) args
                (let ((entry (gethash parent tree)))
                  (when entry
-                   (setf (third entry)
-                         (append (subseq (third entry) 0 (min index (length (third entry))))
-                                 (list h)
-                                 (nthcdr index (third entry))))))))
+                   (%insert-child entry h index)))))
             (:remove
              (destructuring-bind (parent h) args
                (let ((entry (gethash parent tree)))
                  (when entry
-                   (setf (third entry) (remove h (third entry)))))))
+                   (%remove-child entry h)))))
             (:destroy (forget (first args)))))))))
 
 (defun %view-take-frame (view commit)

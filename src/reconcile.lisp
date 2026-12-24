@@ -176,7 +176,7 @@ the mirror OLD holds under another parent?"
   (let ((m (%mirror-node old (third op))))
     (and m (/= (mnode-parent m) (second op)))))
 
-;;; ---- Tree checks and sibling lists (shared with A11Y-VIOLATIONS) ----
+;;; ---- Tree checks and the sibling pass (shared with A11Y-VIOLATIONS) ----
 
 (deftype %canvas-vocabulary ()
   '(or canvas:stack canvas:grid canvas:card canvas:details canvas:fieldset canvas:tabs
@@ -269,12 +269,6 @@ substituted node keeps its key; POSITION is the place among NODES as written."
             for n1 = (if (typep n 'choose) (chosen n k i) n)
             for n2 = (if (and n1 filter) (funcall filter n1) n1)
             when n2 collect (list k n2 i)))))
-
-(defun %siblings (parent nodes parent-path filter)
-  "NODES (a flat list) under PARENT -> a fresh list of (key . node): the
-sibling pass of a tree without a CHOOSE (A11Y-VIOLATIONS)."
-  (loop for (k n) in (%sibling-entries parent nodes parent-path filter nil)
-        collect (cons k n)))
 
 (defstruct (nnode (:constructor %nnode (key node &optional row)))
   "One node of the normalised new tree: its effective key, the node (after

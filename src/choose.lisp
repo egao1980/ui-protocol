@@ -63,6 +63,13 @@
 ;;; fact, (RELATION) covers a relation. :BECAUSE is the base facts of the
 ;;; proof of (:chosen C I), without the :alternative facts.
 
+;;; A revalidation commit decides nothing twice: %REVALIDATE hands
+;;; %COMMIT-TREE the decisions it made and the kept choice of every choose
+;;; that does not read the changed fact, and the resolver takes them as they
+;;; are (%CHOICE-RESOLVER, DECIDED). So a choose that reads a fact a commit
+;;; wrote (:commit, :mounted) keeps its choice through a revalidation for
+;;; another fact; the next batch's commit decides every choose.
+
 ;;; ---- Rules ----
 
 (defparameter +choose-rules+
@@ -214,15 +221,20 @@ it stands, or NIL."
     (pop a)
     (pop b)))
 
-(defun %choice-resolver (run)
+(defun %choice-resolver (run &optional decided)
   "UI thread -> (values resolve choices): RESOLVE is what %RECONCILE asks for
 the node of a CHOOSE (choose key-path place -> node or NIL); CHOICES, called
 after the reconcile, gives the records of the chooses it asked for, in tree
-order."
+order. DECIDED (a revalidation, %REVALIDATE): an EQUAL table, key path string
+-> (choose . index), of decisions that stand; a choose found there is not
+decided again."
   (let ((choices '()))
     (values (lambda (choose key-path place)
               (let* ((string (ui-path-string key-path))
-                     (index (%choose-index run choose string)))
+                     (stands (and decided (gethash string decided)))
+                     (index (if (and stands (eq choose (car stands)))
+                                (cdr stands)
+                                (%choose-index run choose string))))
                 (push (%make-choice key-path string choose index place) choices)
                 (and index (alternative-node (nth index (choose-alternatives choose))))))
             (lambda ()
@@ -238,27 +250,36 @@ for a relation?"
 
 (defun %revalidate (run changed principal view)
   "UI thread, after facts changed outside a batch (CHANGED: the keys, as
-%CONCERNED-P reads them): decide again the chooses that read them; when a
-choice differs from the mounted one, reconcile the kept tree and commit, for
-PRINCIPAL through VIEW (an id, or NIL). A batch that still has to render
-decides with its own commit."
+%CONCERNED-P reads them): decide again, once, the chooses that read them;
+when a choice differs from the mounted one, reconcile the kept tree and
+commit, for PRINCIPAL through VIEW (an id, or NIL). The commit takes the
+decisions made here and keeps the choice of every choose that does not read
+CHANGED; only a choose the new choice brings into the tree is decided by it.
+A batch that still has to render decides with its own commit."
   (when (and changed
              (%run-live-p run)
              (%run-mirror run)
-             (not (%run-dirty run))
-             (loop for choice in (%run-choices run)
-                     thereis (and (%concerned-p run choice changed)
-                                  (not (eql (%choice-index choice)
-                                            (%choose-index run (%choice-choose choice)
-                                                           (%choice-string choice)))))))
-    (let ((by (%run-batch-by run))
-          (views (%run-batch-views run)))
-      (setf (%run-batch-by run) nil
-            (%run-batch-views run) nil)
-      (%batch-note run principal view)
-      (unwind-protect (%commit-tree run (%run-tree run))
-        (setf (%run-batch-by run) by
-              (%run-batch-views run) views)))))
+             (not (%run-dirty run)))
+    (let ((decided (make-hash-table :test 'equal))
+          (differs nil))
+      (dolist (choice (%run-choices run))
+        (let* ((mounted (%choice-index choice))
+               (index (if (%concerned-p run choice changed)
+                          (%choose-index run (%choice-choose choice) (%choice-string choice))
+                          mounted)))
+          (unless (eql index mounted)
+            (setf differs t))
+          (setf (gethash (%choice-string choice) decided)
+                (cons (%choice-choose choice) index))))
+      (when differs
+        (let ((by (%run-batch-by run))
+              (views (%run-batch-views run)))
+          (setf (%run-batch-by run) nil
+                (%run-batch-views run) nil)
+          (%batch-note run principal view)
+          (unwind-protect (%commit-tree run (%run-tree run) decided)
+            (setf (%run-batch-by run) by
+                  (%run-batch-views run) views)))))))
 
 ;;; ---- Facts ----
 

@@ -959,7 +959,7 @@ UI-RESYNC for one) sees them."
     (setf (%run-commit run) n)
     (%base-commit run n ops old new dropped)))
 
-(defun %commit-tree (run tree)
+(defun %commit-tree (run tree &optional decided)
   "UI thread: reconcile TREE (a view, or %PREVIOUS: keep the mounted tree)
 against RUN's mirror and commit what differs: the commit number (when there
 are ops), the fact base, the restoration entries of moved nodes, the ops,
@@ -967,11 +967,12 @@ BACKEND-COMMIT, the commit report (when someone is owed it) -> the ops. The
 batch is over with it. Called with the view of a batch (%RENDER) and, with
 no UI-VIEW call, with the kept tree when a fact changed a choice (slice UL,
 src/choose.lisp). Each CHOOSE of TREE is decided here, where the reconciler
-computes keys, on the fact base as it stands before this commit."
+computes keys, on the fact base as it stands before this commit; a
+revalidation passes DECIDED, the decisions that stand (%CHOICE-RESOLVER)."
   (let ((old (%run-mirror run))
         (committed '()))
     (unless (eq tree '%previous)
-      (multiple-value-bind (resolve choices) (%choice-resolver run)
+      (multiple-value-bind (resolve choices) (%choice-resolver run decided)
         (multiple-value-bind (ops mirror)
             (%reconcile old tree (%support-filter run) resolve)
           (setf (%run-mirror run) mirror

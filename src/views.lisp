@@ -475,7 +475,10 @@ gives for it."
 ;;; :DISPLAY once, after the first mount (%RUN-START).
 ;;; A re-parented node takes its entries with it (%RESTORATION-FOLLOW, from
 ;;; the commit): an entry at or under the old key path of a moved node gets
-;;; the new path. Entries of nodes that are removed stay.
+;;; the new path. Each entry is rewritten once, from the path it had before
+;;; the commit, by the innermost moved node at or above it: when a node
+;;; moves out of a node that moves too, its entries follow it, not the outer
+;;; one. Entries of nodes that are removed stay.
 
 (defun %restoration-state-p (state)
   "Is STATE a plist with keyword keys and values of readable data? The empty
@@ -548,22 +551,33 @@ empty."
 (defun %restoration-follow (run ops old new)
   "UI thread, with a commit: OPS took the mirror OLD to NEW. In every record
 an entry at or under the old key path of a node that moved to another parent
-gets its new path."
+gets its new path. The moves are collected first and each entry is rewritten
+once, from the path it had, by the longest old path that leads it: the entry
+of a mover below another mover follows the inner one."
   (let ((table (%run-restoration run)))
     (when (plusp (hash-table-count table))
-      (dolist (op ops)
-        (when (%moved-p old op)
-          (let* ((handle (third op))
-                 (from (%mirror-path old handle))
-                 (to (%mirror-path new handle))
-                 (depth (length from)))
-            (unless (equal from to)
-              (loop for record being the hash-values of table
-                    do (dolist (entry record)
-                         (let ((path (car entry)))
-                           (when (and (>= (length path) depth)
-                                      (equal from (subseq path 0 depth)))
-                             (setf (car entry) (append to (nthcdr depth path))))))))))))))
+      (let ((moves (loop for op in ops
+                         when (%moved-p old op)
+                           append (let ((from (%mirror-path old (third op)))
+                                        (to (%mirror-path new (third op))))
+                                    (unless (equal from to)
+                                      (list (list (length from) from to)))))))
+        (when moves
+          ;; the longest old path first: the first one that leads an entry is its move
+          (setf moves (sort moves #'> :key #'first))
+          (loop for record being the hash-values of table
+                do (dolist (entry record)
+                     (let* ((path (car entry))
+                            (move (find-if (lambda (move)
+                                             (destructuring-bind (depth from to) move
+                                               (declare (ignore to))
+                                               (let ((end (mismatch from path :test #'equal)))
+                                                 (or (null end) (= end depth)))))
+                                           moves)))
+                       (when move
+                         (destructuring-bind (depth from to) move
+                           (declare (ignore from))
+                           (setf (car entry) (append to (nthcdr depth path)))))))))))))
 
 (defun ui-report-restoration (run view entries &key replace)
   (%check-ui-thread run 'ui-report-restoration)

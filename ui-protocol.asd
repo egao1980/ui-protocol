@@ -95,6 +95,8 @@
                (:file "restoration-test")
                (:file "collection-test")
                (:file "choose-test")
+               ;; the review of slice UL (.team-solve/review.md)
+               (:file "ul-review-test")
                ;; ui-protocol#32
                (:file "act-log-test"))
   :perform (test-op (o c)
