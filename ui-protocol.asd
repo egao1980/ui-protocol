@@ -98,7 +98,14 @@
                ;; the review of slice UL (.team-solve/review.md)
                (:file "ul-review-test")
                ;; ui-protocol#32
-               (:file "act-log-test"))
+               (:file "act-log-test")
+               (:file "view-class-test")
+               (:file "subtree-view-test")
+               (:file "echo-test")
+               (:file "quit-frame-test")
+               (:file "transport-test")
+               (:file "view-access-test")
+               (:file "request-view-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
