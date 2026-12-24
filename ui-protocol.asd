@@ -1,6 +1,6 @@
 (defsystem "ui-protocol"
-  :version "0.6.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views (U0, UA, UD, UR, UL)"
+  :version "0.7.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports, access per view (U0, UA, UD, UR, UL, UV)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
@@ -26,7 +26,13 @@
                (:file "reconcile")
                (:file "run")
                (:file "rules")
+               ;; transports (slice UV)
+               (:file "transport")
                (:file "views")
+               ;; mirrors, subtrees, frames and audiences of several views
+               ;; (slice UV)
+               (:file "frames")
+               (:file "audience")
                (:file "engine")
                (:file "threads")
                (:file "a11y")

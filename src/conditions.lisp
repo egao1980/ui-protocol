@@ -212,3 +212,42 @@
 ;;; for every other reason). Restarts as for :missing; not logged.
 ;;; UI-UNKNOWN-VIEW says "gave up the view" for an id the run gave up on
 ;;; (ui-protocol#32); an id the run never saw keeps "has no view".
+
+;;; ---- Slice UV (0.7.0; src/views.lisp, src/transport.lisp) ----
+;;; UI-VIEW-DENIED: the run's :VIEW-ACCESS policy did not permit an attach
+;;; (UI-ATTACH-VIEW). Readers UI-ERROR-RUN, UI-ERROR-VIEW (the id asked for, or
+;;; NIL), UI-ERROR-DECISION (policy-protocol's). Restart USE-VALUE (another
+;;; root, asked again). Nothing is attached. A denied event of a view is not
+;;; a condition: it is a result, refused :denied.
+;;; UI-TRANSPORT-ERROR: a method of TRANSPORT-FRAME or TRANSPORT-LINK signalled
+;;; an error. Readers UI-ERROR-RUN, UI-ERROR-TRANSPORT, UI-ERROR-VIEW,
+;;; UI-ERROR-OPERATION (TRANSPORT-FRAME or TRANSPORT-LINK), UI-ERROR-CAUSE.
+;;; Restarts CONTINUE (skip that call) and DETACH-VIEW (give the view up). The
+;;; commit stands either way.
+
+(define-condition ui-view-denied (ui-error)
+  ((run :initarg :run :initform nil :reader ui-error-run)
+   (view :initarg :view :initform nil :reader ui-error-view)
+   (decision :initarg :decision :initform nil :reader ui-error-decision))
+  (:report (lambda (c s)
+             (format s "ui-protocol: the run~@[ ~S~] does not let the view~@[ ~S~] attach: its view access does not permit the read"
+                     (and (ui-error-run c) (ui-run-name (ui-error-run c)))
+                     (ui-error-view c))))
+  (:documentation "The :VIEW-ACCESS policy of a run did not permit an attach.
+UI-ERROR-RUN, UI-ERROR-VIEW (the id asked for, or NIL) and UI-ERROR-DECISION
+(the policy-protocol decision). Restart USE-VALUE: another root."))
+
+(define-condition ui-transport-error (ui-error)
+  ((run :initarg :run :initform nil :reader ui-error-run)
+   (transport :initarg :transport :initform nil :reader ui-error-transport)
+   (view :initarg :view :initform nil :reader ui-error-view)
+   (operation :initarg :operation :initform nil :reader ui-error-operation)
+   (cause :initarg :cause :initform nil :reader ui-error-cause))
+  (:report (lambda (c s)
+             (format s "ui-protocol: the transport ~S of the view ~S failed in ~S: ~A"
+                     (ui-error-transport c) (ui-error-view c) (ui-error-operation c)
+                     (ui-error-cause c))))
+  (:documentation "A method of TRANSPORT-FRAME or TRANSPORT-LINK signalled an
+error (UI-ERROR-CAUSE) for the view UI-ERROR-VIEW of UI-ERROR-RUN, on the
+transport UI-ERROR-TRANSPORT; UI-ERROR-OPERATION names the generic function.
+Restarts CONTINUE (skip that call) and DETACH-VIEW (give the view up)."))

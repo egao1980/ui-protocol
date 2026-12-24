@@ -358,9 +358,11 @@ removals in sibling order), any other by one walk that stops at it."
 (defun make-headless-ui (program &rest options
                          &key backend name agent-access
                            commit-history away-timeout offline-rules event-rules
-                           stale-rules restoration view-rules choose-rules)
+                           stale-rules restoration view-rules choose-rules
+                           view-class audience-rules view-access)
   (declare (ignore name agent-access commit-history away-timeout offline-rules event-rules
-                   stale-rules restoration view-rules choose-rules))
+                   stale-rules restoration view-rules choose-rules
+                   view-class audience-rules view-access))
   ;; everything but :BACKEND is MAKE-UI-RUN's, with its defaults and checks
   (let ((run (apply #'stack-ui:make-ui-run program
                     (or backend (make-instance 'headless-backend))
@@ -526,6 +528,8 @@ removals in sibling order), any other by one walk that stops at it."
   ((run :initarg :run :reader %view-run)
    (id :initarg :id :reader headless-view-id)
    (class :initarg :class :reader headless-view-class)
+   ;; slice UV: the key path of the subtree it is shown, or NIL
+   (root :initarg :root :initform nil :reader headless-view-root)
    (link :initform :connected :reader headless-view-link :accessor %view-link)
    (commit :initform 0 :reader headless-view-commit :accessor %view-commit)
    (tree :initform (%fresh-native) :accessor %view-tree)
@@ -584,8 +588,11 @@ event as sent."))
 
 (defun %view-take-frame (view commit)
   "VIEW says it has COMMIT (NIL: nothing) and takes what the run answers as one
-frame (kind ops commit): the ops since, or the whole tree."
-  (multiple-value-bind (kind ops current) (stack-ui:ui-resync (%view-run view) commit)
+frame (kind ops commit): the ops since, the whole tree, or the end. Slice UV:
+it asks for its own frames, so it follows the mirror of its class and its
+subtree, and is not sent the values it reported itself."
+  (multiple-value-bind (kind ops current)
+      (stack-ui:ui-resync (%view-run view) commit :view (headless-view-id view))
     (when (eq kind :tree)
       (setf (%view-tree view) (%fresh-native)))
     (%view-apply view ops)
@@ -595,22 +602,29 @@ frame (kind ops commit): the ops since, or the whole tree."
 (defmethod stack-ui:backend-view-link :after ((b headless-backend) run view link)
   ;; An :AFTER method, so a subclass with its own primary method still lets
   ;; the scripted views hear of their link (a timeout, for one).
-  (declare (ignore run))
   (dolist (v (%views b))
     (when (equal view (headless-view-id v))
+      ;; slice UV: the run ended by a quit and gives its views up: a view
+      ;; that was connected takes its last frame, (:end OPS N), first
+      (when (and (eq link :detached)
+                 (eq :connected (headless-view-link v))
+                 (ui-quit-p run))
+        (%view-take-frame v (headless-view-commit v)))
       (setf (%view-link v) link)))
   (when (eq link :detached)
     (setf (%views b) (remove view (%views b) :key #'headless-view-id :test #'equal))))
 
-(defun make-headless-view (run &key id (class :full) principal)
+(defun make-headless-view (run &key id (class :full) principal root)
   (stack-ui:check-ui-thread run 'make-headless-view)
   (let* ((b (%backend-of run))
-         (id (stack-ui:ui-attach-view run :id id :class class :principal principal))
-         ;; a live id that attaches again keeps the class it had
+         (id (stack-ui:ui-attach-view run :id id :class class :principal principal
+                                          :root root))
+         ;; a live id that attaches again keeps the class and the root it had
          (class (getf (find id (stack-ui:ui-views run)
                             :key (lambda (plist) (getf plist :id)) :test #'equal)
                       :class))
-         (view (make-instance 'headless-view :run run :id id :class class)))
+         (view (make-instance 'headless-view :run run :id id :class class
+                                             :root (stack-ui:ui-view-root run id))))
     (setf (%views b) (append (%views b) (list view)))
     (%view-take-frame view nil)
     view))
@@ -699,7 +713,11 @@ NIL when it handed none."
               (%view-record view events results)
               (first results))
             ;; away: the view applies the run's offline rule itself
-            (ecase (stack-ui:ui-offline-rule run class key-path event)
+            (ecase (stack-ui:ui-offline-rule run class
+                                             ;; the path from the window root
+                                             (append (butlast (headless-view-root view))
+                                                     key-path)
+                                             event)
               (:queue (take-value)
                       (let ((queued (make-event)))
                         (push queued (%view-outbox view))

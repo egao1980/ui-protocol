@@ -215,6 +215,60 @@ what it returns, model and command, is dropped.")
     (setf (gethash +program-principal+ table) t)
     table))
 
+;;; ---- Slice UV (0.7.0), all additions: several views per run ----
+;;; The run keeps its own mirror as before and, in CLASS-MIRRORS, one more per
+;;; view class in use that the program lists (src/frames.lisp). What the UV
+;;; slots hold:
+;;;   VIEW-CLASS      the class of the run's own mirror (:VIEW-CLASS, :FULL)
+;;;   AUDIENCE-RULES  the :AUDIENCE-RULES as given (they are in BASE)
+;;;   VIEW-ACCESS, VIEW-POLICY  the :VIEW-ACCESS as given, and its policy
+;;;   ECHO-RULED      does a rule of BASE derive :echo-to? Read once from the
+;;;                   rule forms: without one nobody is owed a reported value,
+;;;                   so nothing is recorded and nothing is asked
+;;;   NEXT-HANDLE     the one handle sequence of the run: every reconcile of
+;;;                   every mirror starts from it (%RECONCILE-NEXT)
+;;;   CLASS-MIRRORS   an alist (class . %CLASS-MIRROR), in the order made
+;;;   OWED            the values reported since the last commit, oldest first,
+;;;                   (handle prop value source class), one per node and prop
+;;;   EXTRAS          (n . %EXTRA) of the kept commits that have more than the
+;;;                   display's ops, newest first
+;;;   LAST-COMMIT     (n ops extra) of the commit just made: what the run
+;;;                   pushes to its transports, kept whatever :COMMIT-HISTORY
+;;;   END-FRAMES      (view-id . ops) while the run gives its views up at its
+;;;                   end: the :end frame each connected view is owed
+;;; All of them are the UI thread's. COMMIT-LOG keeps its shape, (n . ops):
+;;; OPS is what the display was given (the BACKEND-SET ops of the reported
+;;; values it is owed, then the reconcile's ops), and since UV every commit
+;;; has an entry, also one with no op for the display.
+;;; - %COMMIT-TREE is still the one place a tree becomes a commit. A batch is a
+;;;   commit when any mirror has ops or a reported value is owed to someone;
+;;;   every connected view is owed a frame for it (BACKEND-COMMIT for the views
+;;;   that ask, %PUSH-FRAMES for those with a transport).
+;;; - UI-DISPATCH resolves the handle in the mirror of the sending view
+;;;   (*%VIEW*); a native event and an agent's action name the run's mirror.
+;;; - %QUIT and %ABORT give every view up (%END-VIEWS, src/frames.lisp), the
+;;;   quit after the :end frames.
+;;; RUN-UI and MAKE-UI-RUN take :VIEW-CLASS, :AUDIENCE-RULES and :VIEW-ACCESS.
+;;; A run with no view, no class mirror and the default rules pays three NIL
+;;; tests per batch for all of this.
+
+(defstruct (%class-mirror (:constructor %make-class-mirror (mirror tree made-facts)))
+  "The mirror of a view class other than the run's (slice UV). TREE: the view
+it was last reconciled with. CHOICES: the records of its chooses, as
+%RUN-CHOICES has those of the run's tree. MADE-FACTS: the (:handler-set ...)
+facts of its first mount, which is no commit and so leaves with no commit:
+they go with the mirror."
+  mirror tree (choices nil) made-facts)
+
+(defstruct (%extra (:constructor %make-extra (skip mirrors subtrees echoes)))
+  "What a kept commit has beside the display's ops (slice UV). SKIP: how many
+leading ops of its log entry are reported values owed to the display. MIRRORS:
+((class . ops) ...) of the class mirrors that have ops. SUBTREES: (((class .
+root) . ops) ...), the projection of the commit for each root in use (CLASS
+NIL: the run's mirror). ECHOES: ((handle prop value audience) ...), AUDIENCE
+a list of view ids and :DISPLAY."
+  skip mirrors subtrees echoes)
+
 (defclass ui-run ()
   ((program :initarg :program :reader ui-run-program)
    (backend :initarg :backend :reader ui-run-backend)
@@ -256,6 +310,19 @@ what it returns, model and command, is dropped.")
    (choose-rules :initarg :choose-rules :initform nil :reader ui-run-choose-rules)
    (choices :initform nil :accessor %run-choices)
    (depends :initform nil :accessor %run-depends)
+   ;; several views (slice UV; src/frames.lisp, src/audience.lisp,
+   ;; src/transport.lisp)
+   (view-class :initarg :view-class :initform :full :reader ui-run-view-class)
+   (audience-rules :initarg :audience-rules :initform nil :reader ui-run-audience-rules)
+   (view-access :initarg :view-access :initform :act :reader ui-run-view-access)
+   (view-policy :initarg :view-policy :initform nil :reader %run-view-policy)
+   (echo-ruled :initarg :echo-ruled :initform nil :reader %run-echo-ruled)
+   (next-handle :initform 1 :accessor %run-next-handle)
+   (class-mirrors :initform nil :accessor %run-class-mirrors)
+   (owed :initform nil :accessor %run-owed)
+   (extras :initform nil :accessor %run-extras)
+   (last-commit :initform nil :accessor %run-last-commit)
+   (end-frames :initform nil :accessor %run-end-frames)
    ;; implementation slots
    (cv :initarg :cv :accessor %run-cv)
    (queue-tail :initform nil :accessor %run-queue-tail)
@@ -302,6 +369,51 @@ processed), VIEWS and everything else: only on the UI thread."))
 
 (defun %run-live-p (run)
   (eq (%run-state run) :running))
+
+(defun %run-ended-p (run)
+  "Has RUN ended (a quit, a stop or an abort)? A run that was never started
+has not."
+  (and (member (%run-state run) '(:done :aborted)) t))
+
+(defun %mirror-of (run class)
+  "UI thread, slice UV: the mirror of RUN for CLASS, NIL being the run's own;
+NIL for a class that has none."
+  (if class
+      (let ((entry (cdr (assoc class (%run-class-mirrors run)))))
+        (and entry (%class-mirror-mirror entry)))
+      (%run-mirror run)))
+
+(defun (setf %mirror-of) (mirror run class)
+  (if class
+      (setf (%class-mirror-mirror (cdr (assoc class (%run-class-mirrors run)))) mirror)
+      (setf (%run-mirror run) mirror)))
+
+(defun %handle-mirror (run handle)
+  "UI thread, slice UV: the mirror of RUN that holds the node HANDLE (the run's
+own first, then the class mirrors in the order made), or NIL. Handles are one
+sequence, so at most one does. The cost is a table lookup per mirror."
+  (let ((mirror (%run-mirror run)))
+    (if (%mirror-node mirror handle)
+        mirror
+        (loop for (nil . entry) in (%run-class-mirrors run)
+              for other = (%class-mirror-mirror entry)
+              when (%mirror-node other handle)
+                return other))))
+
+(defun %reconcile-next (run mirror tree filter resolve)
+  "%RECONCILE of MIRROR (NIL: nothing mounted) with TREE, taking handles from
+RUN's one sequence -> (values ops mirror). The mirror given is not modified: a
+mirror whose counter is behind (another mirror took handles since) is copied
+first, which shares its index."
+  (let* ((next (%run-next-handle run))
+         (old (cond ((null mirror) (%empty-mirror next))
+                    ((= next (mirror-next mirror)) mirror)
+                    (t (let ((copy (copy-mirror mirror)))
+                         (setf (mirror-next copy) next)
+                         copy)))))
+    (multiple-value-bind (ops new) (%reconcile old tree filter resolve)
+      (setf (%run-next-handle run) (mirror-next new))
+      (values ops new))))
 
 (defun %ensure-list (x)
   (if (listp x) x (list x)))
@@ -585,13 +697,15 @@ model as it was, as the batch will."
       (multiple-value-bind (kind value) (try message agent view principal)
         (and (eq kind :refused) value)))))
 
-(defun %call-view (run)
+(defun %call-view (run &optional (class (ui-run-view-class run)))
+  "UI-VIEW-AS of RUN's program on its model for CLASS (slice UV: the run's own
+class, or the class of another mirror) -> the tree."
   (let ((program (ui-run-program run))
         (model (%run-model run)))
     (handler-bind ((error (lambda (c)
                             (unless (typep c 'ui-view-error)
                               (error 'ui-view-error :program program :model model :cause c)))))
-      (ui-view program model))))
+      (ui-view-as program model class))))
 
 ;;; ---- Unsupported nodes ----
 
@@ -942,24 +1056,52 @@ ops) and a wake-up for the UI-WAIT-FORs of other threads."
 
 ;;; ---- Render, quit, step, start ----
 
-(defun %note-commit (run ops old new)
-  "UI thread, in %RENDER before the ops reach the backend: OPS (not empty) are
-RUN's next commit, from the mirror OLD to NEW. The number, the log and the
-fact base are the new ones from here on, so BACKEND-COMMIT (and what it calls,
-UI-RESYNC for one) sees them."
-  (let ((n (1+ (%run-commit run)))
-        (keep (%run-commit-history run))
-        (dropped '()))
+(defun %display-echo-ops (echoes)
+  "The ops of the reported values ECHOES ((handle prop value audience) ...)
+that the backend's own display is owed."
+  (loop for (handle prop value audience) in echoes
+        when (member :display audience)
+          collect (list :set handle prop value)))
+
+(defun %note-commit (run ops old new &optional parts echoes)
+  "UI thread, in %COMMIT-TREE before the ops reach the backend: RUN's next
+commit. OPS (possibly none, since slice UV) took the run's mirror from OLD to
+NEW; PARTS, (class ops old new) per class mirror, and ECHOES, the reported
+values owed ((handle prop value audience) ...), are slice UV's. The number,
+the log, the extra of the commit (%COMMIT-EXTRA) and the fact base are the new
+ones from here on, so BACKEND-COMMIT (and what it calls, UI-RESYNC for one)
+sees them."
+  (let* ((n (1+ (%run-commit run)))
+         (keep (%run-commit-history run))
+         (display (and echoes (%display-echo-ops echoes)))
+         (entry (if display (append display ops) ops))
+         (extra (and (or parts echoes (%run-views run))
+                     (%commit-extra run (length display) ops old new parts echoes)))
+         (dropped '())
+         (also-dropped '()))
     (when (plusp keep)
-      (let ((log (cons (cons n ops) (%run-commit-log run))))
+      (let ((log (cons (cons n entry) (%run-commit-log run))))
         (when (> (length log) keep)
           (setf dropped (subseq log keep)
                 log (subseq log 0 keep)))
-        (setf (%run-commit-log run) log)))
-    (setf (%run-commit run) n)
-    (%base-commit run n ops old new dropped)))
+        (setf (%run-commit-log run) log))
+      (when (or extra (%run-extras run))
+        ;; the extras leave with their commits; the class ops among them name
+        ;; the (:handler-set ...) facts that leave too
+        (let ((floor (- n keep)))
+          (setf also-dropped (loop for (m . gone) in (%run-extras run)
+                                   when (<= m floor)
+                                     append (loop for (nil . class-ops) in (%extra-mirrors gone)
+                                                  collect (cons m class-ops)))
+                (%run-extras run) (remove-if (lambda (kept) (<= (car kept) floor))
+                                             (%run-extras run)))
+          (when extra
+            (push (cons n extra) (%run-extras run))))))
+    (setf (%run-last-commit run) (list n entry extra)
+          (%run-commit run) n)
+    (%base-commit run n ops old new dropped parts also-dropped)))
 
-(defun %commit-tree (run tree &optional decided)
+(defun %commit-tree (run tree &optional decided (class-trees :kept))
   "UI thread: reconcile TREE (a view, or %PREVIOUS: keep the mounted tree)
 against RUN's mirror and commit what differs: the commit number (when there
 are ops), the fact base, the restoration entries of moved nodes, the ops,
@@ -968,23 +1110,48 @@ batch is over with it. Called with the view of a batch (%RENDER) and, with
 no UI-VIEW call, with the kept tree when a fact changed a choice (slice UL,
 src/choose.lisp). Each CHOOSE of TREE is decided here, where the reconciler
 computes keys, on the fact base as it stands before this commit; a
-revalidation passes DECIDED, the decisions that stand (%CHOICE-RESOLVER)."
-  (let ((old (%run-mirror run))
-        (committed '()))
+revalidation passes DECIDED, the decisions that stand (%CHOICE-RESOLVER).
+
+Slice UV: CLASS-TREES is (class . tree) per class mirror, or :KEPT (each is
+reconciled again with its kept tree: a revalidation). The run's mirror is
+reconciled first, then the others, all from the one handle sequence. It is a
+commit when any mirror has ops or a reported value is owed to someone: the
+display is given the values it is owed (BACKEND-SET) before the reconcile's
+ops, and after BACKEND-COMMIT every connected view with a transport is pushed
+its frame. The ops returned, the report and the watches are about the run's
+own mirror."
+  (let* ((old (%run-mirror run))
+         (new old)
+         (committed '())
+         (reconciled nil)
+         ;; who is owed the values reported since the last commit: asked on
+         ;; the mirrors as they stand, and only when somebody reported
+         (echoes (and (%run-owed run) (%owed-echoes run))))
     (unless (eq tree '%previous)
       (multiple-value-bind (resolve choices) (%choice-resolver run decided)
         (multiple-value-bind (ops mirror)
-            (%reconcile old tree (%support-filter run) resolve)
+            (%reconcile-next run old tree (%support-filter run) resolve)
           (setf (%run-mirror run) mirror
                 (%run-tree run) tree
                 (%run-choices run) (funcall choices)
-                committed ops)
-          ;; only a reconcile with ops is a commit
-          (when ops
-            (%note-commit run ops old mirror)
-            (%restoration-follow run ops old mirror))
-          (%apply-ops run ops mirror)
-          (%backend-op run 'backend-commit))))
+                new mirror
+                committed ops
+                reconciled t))))
+    (let ((parts (and (%run-class-mirrors run)
+                      (%reconcile-classes run class-trees decided))))
+      (when (or reconciled echoes
+                (cl:some (lambda (part) (not (eq (third part) (fourth part)))) parts))
+        ;; a commit: ops in some mirror, or a reported value someone is owed
+        (let ((commit (or committed echoes (cl:some #'second parts))))
+          (when commit
+            (%note-commit run committed old new parts echoes)
+            (%follow-moves run committed old new parts))
+          (when echoes
+            (%apply-ops run (%display-echo-ops echoes) old))
+          (%apply-ops run committed new)
+          (%backend-op run 'backend-commit)
+          (when (and commit (%run-views run))
+            (%push-frames run)))))
     (setf (%run-dirty run) nil
           ;; the batch is over: its principals were the commit's, if it made one
           (%run-batch-by run) nil
@@ -995,18 +1162,25 @@ revalidation passes DECIDED, the decisions that stand (%CHOICE-RESOLVER)."
         (%wake-commit-waiters run))
     committed))
 
+(defun %view-tree (run class)
+  "The view of RUN for CLASS, with the restarts of a view call -> the tree, or
+%PREVIOUS: that mirror keeps its tree in this batch."
+  (loop (restart-case (return (%call-view run class))
+          (retry-view ()
+            :report "Call UI-VIEW again."
+            nil)
+          (use-previous-view ()
+            :report "Keep the previous tree (no ops for this batch)."
+            (return '%previous)))))
+
 (defun %render (run)
-  "One view, reconcile, the commit number (when there are ops), the ops,
-commit, the commit report (when someone is owed it), post-commit commands,
-subscriptions."
-  (let ((tree (loop (restart-case (return (%call-view run))
-                      (retry-view ()
-                        :report "Call UI-VIEW again."
-                        nil)
-                      (use-previous-view ()
-                        :report "Keep the previous tree (no ops for this batch)."
-                        (return '%previous))))))
-    (%commit-tree run tree)
+  "One view per mirror (the run's first), reconcile, the commit number (when
+there are ops), the ops, commit, the commit report (when someone is owed it),
+post-commit commands, subscriptions."
+  (let ((tree (%view-tree run (ui-run-view-class run)))
+        (class-trees (loop for (class . nil) in (%run-class-mirrors run)
+                           collect (cons class (%view-tree run class)))))
+    (%commit-tree run tree nil class-trees)
     (%run-posts run)
     (%update-subscriptions run)))
 
@@ -1014,8 +1188,10 @@ subscriptions."
   "End RUN as :QUIT does: remove and destroy the roots, commit, BACKEND-QUIT.
 The quit is a commit like any other for agent access: its report counts a
 remove and a destroy per root and closes every root. It has no commit number
-of its own (UI-RUN-COMMIT stays): what a view is told when its run ends is a
-later slice's."
+of its own (UI-RUN-COMMIT stays). Slice UV: each connected view is owed one
+last frame, (:end OPS N) with the ops that empty what it shows, and then
+every view is given up, the away ones too (%END-VIEWS): no :detach message
+and no cancel form follows a quit."
   (when (%run-live-p run)
     (let* ((mirror (%run-mirror run))
            (roots (and mirror (mirror-roots mirror)))
@@ -1024,13 +1200,17 @@ later slice's."
                         (list :ops (* 2 (length roots))
                               :changed nil
                               :closed (mapcar (lambda (root) (list (mnode-key root))) roots)))))
+      ;; what each connected view shows now, before anything is emptied
+      (setf (%run-end-frames run) (and (%run-views run) (%end-frames run)))
       (when mirror
         (dolist (root roots)
           (%backend-op run 'backend-remove 0 (mnode-handle root))
           (%backend-op run 'backend-destroy (mnode-handle root)))
         ;; nothing is mounted any more: the fact base says so
         (%base-quit run mirror)
-        (setf (%run-mirror run) (%empty-mirror (mirror-next mirror))))
+        (setf (%run-mirror run) (%empty-mirror (%run-next-handle run))))
+      (setf (%run-class-mirrors run) nil
+            (%run-owed run) nil)
       (%backend-op run 'backend-commit)
       (%stop-subscriptions run)
       (%stop-away-timers run)
@@ -1041,14 +1221,17 @@ later slice's."
           (%finish-ticket run ticket report))
         (%report-commit run report))
       (%run-end run :done)
+      (%end-views run t)
       (%backend-op run 'backend-quit))))
 
 (defun %abort (run)
-  "End RUN as ABORT-RUN does: mark it :aborted, then BACKEND-QUIT (once, if it was
+  "End RUN as ABORT-RUN does: mark it :aborted, give its views up (slice UV:
+as a quit does, without the :end frame), then BACKEND-QUIT (once, if it was
 running) so a toolkit loop exits."
   (let ((live (%run-live-p run)))
     (%run-end run :aborted)
     (when live
+      (%end-views run nil)
       (%backend-op run 'backend-quit))))
 
 (defmacro %with-run ((run) &body body)
@@ -1137,7 +1320,9 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                          (commit-history 32) away-timeout offline-rules
                          (event-rules (ui-event-rules))
                          stale-rules
-                         restoration view-rules (choose-rules (ui-choose-rules)))
+                         restoration view-rules (choose-rules (ui-choose-rules))
+                         (view-class :full) (audience-rules (ui-audience-rules))
+                         (view-access :act))
   (let ((backend (or backend *ui-backend*
                      (restart-case (error 'ui-no-backend)
                        (use-value (other)
@@ -1158,7 +1343,10 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                                      :stale-rules stale-rules
                                      :restoration restoration
                                      :view-rules view-rules
-                                     :choose-rules choose-rules)))
+                                     :choose-rules choose-rules
+                                     :view-class view-class
+                                     :audience-rules audience-rules
+                                     :view-access view-access)))
     (flet ((here () (%run-ui program backend name agent-access view-options))
            (on-main ()
              (%call-on-main-thread
@@ -1286,22 +1474,46 @@ handler), :QUIT (the :close of the only window root, which has no handler), or
                               (if payload (append (%ensure-list handler) payload) handler)
                               (and payload (%echo-prop node event)))))))))))
 
+(defun %sender-class (run)
+  "UI thread, slice UV: the class of the mirror the event UI-DISPATCH is given
+names a node of: that of the sending view when it is shown a class mirror,
+else NIL, the run's own."
+  (let ((view (and *%view* (%find-view run *%view*))))
+    (and view (%view-mclass view))))
+
+(defun %owe (run handle prop value source class)
+  "UI thread, slice UV: SOURCE (a view id, or :DISPLAY) reported VALUE for PROP
+of the node HANDLE of the mirror of CLASS. Kept until the next commit, one
+per node and prop: the last report."
+  (setf (%run-owed run)
+        (append (remove-if (lambda (owed)
+                             (and (eql (first owed) handle) (eq (second owed) prop)))
+                           (%run-owed run))
+                (list (list handle prop value source class)))))
+
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
   (let ((*%sender* (%sender run)))
     (%note-principal run *%sender*)
     (if (eql handle 0)
         (%dispatch-app run event payload)
-        (multiple-value-bind (kind message prop)
-            (%event-message (%run-mirror run) handle event payload)
-          (case kind
-            (:quit (%quit run)
-             :quit)
-            (:message
-             (when prop
-               ;; the echo: a change of the commit being made, by the sender
-               (setf (%run-mirror run)
-                     (%mirror-echo (%run-mirror run) handle prop (first payload)))
-               (%base-echo run handle prop *%sender* *%view*))
-             (ui-send message run)
-             message))))))
+        ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
+        ;; of the sending view's class (UI-DELIVER), else the run's own
+        (let ((class (%sender-class run)))
+          (multiple-value-bind (kind message prop)
+              (%event-message (%mirror-of run class) handle event payload)
+            (case kind
+              (:quit (%quit run)
+               :quit)
+              (:message
+               (when prop
+                 ;; the echo: a change of the commit being made, by the sender
+                 (setf (%mirror-of run class)
+                       (%mirror-echo (%mirror-of run class) handle prop (first payload)))
+                 (%base-echo run handle prop *%sender* *%view* (null class))
+                 ;; who else is owed the value is asked with the commit, and
+                 ;; only when a rule can owe it to someone
+                 (when (%run-echo-ruled run)
+                   (%owe run handle prop (first payload) (or *%view* :display) class)))
+               (ui-send message run)
+               message)))))))

@@ -591,16 +591,19 @@ request."
   (check-type key-path list)
   (format nil "~{~A~^/~}" (mapcar #'%key-text key-path)))
 
-(defun %decide (run action key-path role)
+(defun %decide (run action key-path role
+                &key (policy (agent-access-policy (ui-run-agent-access run)))
+                  (context (list (list 'run (ui-run-name run)))))
   "The one policy evaluation of an access check -> the decision. ACTION is the
-request's action string; KEY-PATH NIL: no resource; ROLE NIL: no role fact."
+request's action string; KEY-PATH NIL: no resource; ROLE NIL: no role fact.
+POLICY and CONTEXT (slice UV, the access of a view): the policy asked, the
+run's :AGENT-ACCESS by default, and the context facts ROLE is added to."
   (stack-policy:evaluate-policy
-   (agent-access-policy (ui-run-agent-access run))
+   policy
    (stack-policy:make-policy-request
     :action action
     :resources (and key-path (list (ui-path-string key-path)))
-    :context (list* (list 'run (ui-run-name run))
-                    (and role (list (list 'role role)))))))
+    :context (append context (and role (list (list 'role role)))))))
 
 (defun %granted-p (run action key-path payload decision)
   "DECISION's effect -> go on (true) or refuse (NIL). :ASK asks the calling
