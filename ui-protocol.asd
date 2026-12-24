@@ -86,7 +86,15 @@
                ;; slice UR (fact-base-test has the helpers of the three suites)
                (:file "fact-base-test")
                (:file "stale-rule-test")
-               (:file "agent-base-test"))
+               (:file "agent-base-test")
+               ;; slice UL (run-key-test has the helpers of the six suites)
+               (:file "run-key-test")
+               (:file "reconcile-scale-test")
+               (:file "restoration-test")
+               (:file "collection-test")
+               (:file "choose-test")
+               ;; ui-protocol#32
+               (:file "act-log-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
