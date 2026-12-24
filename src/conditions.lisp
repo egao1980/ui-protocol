@@ -45,8 +45,11 @@
   ((key-path :initarg :key-path :initform nil :reader ui-error-key-path)
    (key :initarg :key :initform nil :reader ui-error-key))
   (:report (lambda (c s)
-             (format s "ui-protocol: duplicate key ~S among the children of ~S"
-                     (ui-error-key c) (ui-error-key-path c)))))
+             (if (eq (ui-error-reason c) :duplicate-run-key)
+                 (format s "ui-protocol: the run key ~S is used twice in one tree: again among the children of ~S"
+                         (ui-error-key c) (ui-error-key-path c))
+                 (format s "ui-protocol: duplicate key ~S among the children of ~S"
+                         (ui-error-key c) (ui-error-key-path c))))))
 
 (define-condition ui-unsupported-node (ui-error)
   ((backend :initarg :backend :initform nil :reader ui-error-backend)
@@ -123,10 +126,12 @@
    (action :initarg :action :initform nil :reader ui-error-action)
    (reason :initarg :reason :initform nil :reader ui-error-reason)
    (payload :initarg :payload :initform nil :reader ui-error-payload)
-   (decision :initarg :decision :initform nil :reader ui-error-decision))
+   (decision :initarg :decision :initform nil :reader ui-error-decision)
+   (collection :initarg :collection :initform nil :reader ui-error-collection))
   (:report (lambda (c s)
-             (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~(~A~)"
-                     (ui-error-action c) (ui-error-key-path c) (ui-error-reason c)))))
+             (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~(~A~)~@[ (ask the collection at ~S for a range)~]"
+                     (ui-error-action c) (ui-error-key-path c) (ui-error-reason c)
+                     (ui-error-collection c)))))
 
 (define-condition ui-action-needs-approval (condition)
   ((run :initarg :run :initform nil :reader ui-error-run)
@@ -171,11 +176,15 @@
 
 (define-condition ui-unknown-view (ui-error)
   ((run :initarg :run :initform nil :reader ui-error-run)
-   (view :initarg :view :initform nil :reader ui-error-view))
+   (view :initarg :view :initform nil :reader ui-error-view)
+   (gave-up :initarg :gave-up :initform nil :reader %ui-error-gave-up))
   (:report (lambda (c s)
-             (format s "ui-protocol: the run~@[ ~S~] has no view ~S"
-                     (and (ui-error-run c) (ui-run-name (ui-error-run c)))
-                     (ui-error-view c)))))
+             (let ((name (and (ui-error-run c) (ui-run-name (ui-error-run c)))))
+               (if (%ui-error-gave-up c)
+                   (format s "ui-protocol: the run~@[ ~S~] gave up the view ~S: a view id is not used again in a run"
+                           name (ui-error-view c))
+                   (format s "ui-protocol: the run~@[ ~S~] has no view ~S"
+                           name (ui-error-view c)))))))
 
 (define-condition ui-stale-change (ui-not-actionable)
   ((text :initarg :text :initform nil :reader ui-stale-change-text)
@@ -185,3 +194,21 @@
              (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~A"
                      (ui-error-action c) (ui-error-key-path c)
                      (or (ui-stale-change-text c) "stale")))))
+
+;;; ---- Slice UL (0.6.0) ----
+;;; UI-TREE-ERROR gains the reasons :run-key (RUN-KEY), :row-key (a row of a
+;;; COLLECTION without an explicit key; RECONCILE), :total :offset :indices
+;;; :window (COLLECTION), :alternative :when (CHOOSE, ALTERNATIVE) and :choose
+;;; (RECONCILE on a tree with a CHOOSE: a choice needs a run's facts).
+;;; UI-DUPLICATE-KEY gains the REASON :duplicate-run-key: two nodes of one tree
+;;; with one run key under different parents; KEY-PATH is the parent of the
+;;; second one, KEY the key form; restart USE-PLAIN-KEYS (in RECONCILE): run
+;;; keys are plain keys for this reconcile, nothing moves between parents. Two
+;;; siblings with one run key stay the 0.5.0 condition (:duplicate-key,
+;;; USE-POSITIONS).
+;;; UI-NOT-ACTIONABLE gains the REASON :outside-window: the path is not
+;;; mounted and the deepest mounted node on it is a collection that does not
+;;; hold all its items. UI-ERROR-COLLECTION is that collection's key path (NIL
+;;; for every other reason). Restarts as for :missing; not logged.
+;;; UI-UNKNOWN-VIEW says "gave up the view" for an id the run gave up on
+;;; (ui-protocol#32); an id the run never saw keeps "has no view".

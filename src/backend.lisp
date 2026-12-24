@@ -36,6 +36,11 @@
 ;;; - Agent access (at the end of this file): BACKEND-PERFORM, BACKEND-WAIT
 ;;;   and BACKEND-CAPTURE, with default methods for the first two.
 
+;;; Slice UL (0.6.0) adds BACKEND-VIEW-RESTORATION, with a default method
+;;; that does nothing: a backend written for 0.5.0 needs no change. A
+;;; COLLECTION is a STACK to a backend that does not know it; one that does
+;;; places rows by index and reports :range.
+
 ;;; - Views (slice UD, 0.4.0): BACKEND-VIEW-LINK backend run view link, on the
 ;;;   UI thread after each transition of a view's link, with the new link
 ;;;   (:connected for attach and back, :away, :detached). It has a default
@@ -138,6 +143,21 @@ timeout this way). Not called for a transition that changes nothing. Default:
 nothing, so a backend that knows nothing of views needs no method.")
   (:method (backend run view link)
     (declare (ignore backend run view link))
+    nil))
+
+(defgeneric backend-view-restoration (backend run view record)
+  (:documentation "Slice UL (0.6.0). UI thread: RECORD is the restoration record
+of VIEW (a view id of RUN, or :DISPLAY for the backend's own display): a fresh
+alist (key-path . state), STATE a plist of what the view held apart from the
+model (a scroll offset, a caret, an open panel). The backend restores what it
+can; the run promises nothing about an entry. Called only with a record that
+is not empty: after a view attaches (a new id that has a record, after its
+BACKEND-VIEW-LINK; a live id that attaches again), after a view comes back
+(:AWAY to :CONNECTED, after its BACKEND-VIEW-LINK), after a hand-off (for the
+view that received), and for :DISPLAY once, after the first mount. Default:
+nothing, so a backend written for 0.5.0 needs no method.")
+  (:method (backend run view record)
+    (declare (ignore backend run view record))
     nil))
 
 ;;; Agent access (slice UA; src/agent.lisp): what UI-ACT, UI-WAIT-FOR and

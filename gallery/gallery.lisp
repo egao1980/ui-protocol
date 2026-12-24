@@ -24,6 +24,12 @@
 ;;;   (:quit-p boolean)                 whether the run has quit
 ;;; Unknown NAME -> ERROR.
 
+;;; Slice UL (0.6.0): (gallery-names) keeps the seven names of 0.5.0, which a
+;;; published probe iterates; (gallery-names :all t) adds :catalog, a window
+;;; of 20 on a list of 5000 (COLLECTION, :ON-RANGE). A script step
+;;; (:fire key-path :range offset count) is (:act key-path :range (offset
+;;; count)) for an agent.
+
 (defun put (plist key value)
   "A copy of PLIST with KEY set to VALUE."
   (let ((copy (copy-list plist)))
@@ -276,6 +282,42 @@
                 (drawing-view :key "named-canvas" :a11y '(:label "Plot")))
           :key "main" :title "Unlabelled"))
 
+;;; ---- catalog: a windowed collection, range requests (slice UL) ----
+
+(defparameter +catalog-total+ 5000)
+
+(defparameter +catalog-window+ 20)
+
+(defclass catalog () ())
+
+(defmethod ui-init ((p catalog))
+  (values (list :offset 0 :picked nil) nil))
+
+(defmethod ui-update ((p catalog) model message)
+  (values (if (consp message)
+              (case (first message)
+                ;; a view asks for rows: the window moves, clamped to the list
+                (:range (put model :offset (max 0 (min (second message)
+                                                       (- +catalog-total+ +catalog-window+)))))
+                (:pick (put model :picked (second message)))
+                (t model))
+              model)
+          nil))
+
+(defmethod ui-view ((p catalog) model)
+  (let ((offset (getf model :offset))
+        (picked (getf model :picked)))
+    (window (list (text (if picked (format nil "Picked: Item ~D" picked) "Picked: nothing")
+                        :key "picked")
+                  ;; the rows of the window only: the tree holds 20 of the 5000
+                  (collection (loop for i from offset below (+ offset +catalog-window+)
+                                    collect (button (format nil "Item ~D" i)
+                                                    :key (format nil "item-~D" i)
+                                                    :on-click (list :pick i)))
+                              :key "items" :total +catalog-total+ :offset offset
+                              :on-range :range :a11y '(:label "Items")))
+            :key "main" :title "Catalog")))
+
 ;;; ---- the table ----
 
 (defparameter *gallery*
@@ -359,15 +401,37 @@
       (:prop ("main" "toggle") :label "Start")))
     (:unlabelled unlabelled
      ()
-     ((:children ("main") ("icon-button" "search" "labelled-by-a11y" "canvas" "named-canvas")))))
+     ((:children ("main") ("icon-button" "search" "labelled-by-a11y" "canvas" "named-canvas"))))
+    (:catalog catalog
+              ((:fire ("main" "items" "item-3") :click)
+               (:fire ("main" "items") :range 40 20)
+               (:fire ("main" "items" "item-41") :click)
+               (:fire ("main" "items") :range 4990 20))
+              ((:prop ("main" "picked") :string "Picked: Item 41")
+               (:prop ("main" "items") :total 5000)
+               (:prop ("main" "items") :offset 4980)
+               (:children ("main") ("picked" "items"))
+               (:absent ("main" "items" "item-41"))
+               (:prop ("main" "items" "item-4999") :label "Item 4999")
+               (:quit-p nil))))
   "(name class script checks) per gallery program.")
+
+(defparameter +later-names+ '(:catalog)
+  "The programs added after 0.5.0: (gallery-names) leaves them out, so a
+published probe that iterates it meets no node class it does not know.")
 
 (defun %entry (name)
   (or (assoc name *gallery*)
-      (error "no gallery program named ~S (one of ~S)" name (gallery-names))))
+      (error "no gallery program named ~S (one of ~S)" name (gallery-names :all t))))
 
-(defun gallery-names ()
-  (mapcar #'first *gallery*))
+(defun gallery-names (&key all)
+  "The program names, in order. Without ALL, the names of 0.5.0: what a
+published backend probe iterates. With ALL, also the programs later slices
+added."
+  (let ((names (mapcar #'first *gallery*)))
+    (if all
+        names
+        (remove-if (lambda (name) (member name +later-names+)) names))))
 
 (defun gallery-program (name)
   (make-instance (second (%entry name))))
@@ -384,6 +448,8 @@
                                :submit :choose :cancel :close))
                (list* :act key-path event payload))
               ((eq event :button) (list* :act key-path :dismiss payload))
+              ;; the two numbers of a range request are the action's one value
+              ((eq event :range) (list :act key-path :range payload))
               (t step)))
       step))
 

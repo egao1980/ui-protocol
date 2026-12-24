@@ -67,6 +67,13 @@
 ;;; UI-STEP, UI-FIRE, UI-ADVANCE and UI-SNAPSHOT are UI-thread operations:
 ;;; called from another thread they signal STACK-UI:UI-WRONG-THREAD.
 
+;;; Slice UL (0.6.0): MAKE-HEADLESS-UI passes :RESTORATION, :VIEW-RULES and
+;;; :CHOOSE-RULES to MAKE-UI-RUN. (ui-fire run path :range offset count) is a
+;;; view's range request. (headless-view-note view key-path state) reports
+;;; one restoration entry for the view; (headless-view-restoration view) is
+;;; the record the run last handed to the view's id; MAKE-HEADLESS-VIEW with
+;;; the :ID of a live view is a reload.
+
 ;;; Slice UD (0.4.0): MAKE-HEADLESS-UI also takes :COMMIT-HISTORY,
 ;;; :AWAY-TIMEOUT, :OFFLINE-RULES and :EVENT-RULES, as STACK-UI:MAKE-UI-RUN
 ;;; does. UI-ADVANCE moves the clock past an away timeout (the detach runs as
@@ -128,11 +135,13 @@
    (clock :initform 0 :accessor %clock)
    (timers :initform nil :accessor %timers)
    (seq :initform 0 :accessor %seq)
-   (views :initform nil :accessor %views))
+   (views :initform nil :accessor %views)
+   (restorations :initform (make-hash-table :test 'equal) :reader %restorations))
   (:documentation "A backend that records ops on a Lisp tree, with a virtual clock.
 NATIVE: handle -> (class props children-handles), 0 the app. TIMERS: (due seq
 token thunk) entries. VIEWS: the scripted views (HEADLESS-VIEW) of its run that
-were not given up on, in the order made."))
+were not given up on, in the order made. RESTORATIONS: view designator -> the
+restoration record the run last handed to it (slice UL)."))
 
 (defun %fresh-native ()
   (let ((table (make-hash-table)))
@@ -275,9 +284,9 @@ were not given up on, in the order made."))
 (defun make-headless-ui (program &rest options
                          &key backend name agent-access
                            commit-history away-timeout offline-rules event-rules
-                           stale-rules)
+                           stale-rules restoration view-rules choose-rules)
   (declare (ignore name agent-access commit-history away-timeout offline-rules event-rules
-                   stale-rules))
+                   stale-rules restoration view-rules choose-rules))
   ;; everything but :BACKEND is MAKE-UI-RUN's, with its defaults and checks
   (let ((run (apply #'stack-ui:make-ui-run program
                     (or backend (make-instance 'headless-backend))
@@ -533,6 +542,29 @@ frame (kind ops commit): the ops since, or the whole tree."
     (setf (%views b) (append (%views b) (list view)))
     (%view-take-frame view nil)
     view))
+
+;;; Slice UL: restoration. The run hands a view's record to the backend
+;;; (BACKEND-VIEW-RESTORATION); the headless backend keeps the last one per
+;;; view designator, so a test reads what a view was handed.
+
+(defmethod stack-ui:backend-view-restoration :after ((b headless-backend) run view record)
+  ;; An :AFTER method, as for BACKEND-VIEW-LINK: a subclass with its own
+  ;; primary method still lets the scripted views hold their record.
+  (declare (ignore run))
+  (setf (gethash view (%restorations b)) record))
+
+(defun headless-view-note (view key-path state)
+  "VIEW reports one restoration entry: what it holds for the node at KEY-PATH
+(STATE, a plist; NIL removes the entry) -> the view's record."
+  (let ((run (%view-run view)))
+    (stack-ui:check-ui-thread run 'headless-view-note)
+    (stack-ui:ui-report-restoration run (headless-view-id view)
+                                    (list (cons key-path state)))))
+
+(defun headless-view-restoration (view)
+  "The restoration record the run last handed to VIEW's id (a fresh copy), or
+NIL when it handed none."
+  (copy-tree (gethash (headless-view-id view) (%restorations (%backend-of (%view-run view))))))
 
 (defun headless-view-snapshot (view)
   (let ((tree (%view-tree view)))

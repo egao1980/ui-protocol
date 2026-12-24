@@ -1,6 +1,6 @@
 (defsystem "ui-protocol"
-  :version "0.5.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals (U0, UA, UD, UR)"
+  :version "0.6.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views (U0, UA, UD, UR, UL)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
@@ -30,7 +30,9 @@
                (:file "engine")
                (:file "threads")
                (:file "a11y")
-               (:file "agent"))
+               (:file "agent")
+               ;; choose, facts about views (slice UL)
+               (:file "choose"))
   :in-order-to ((test-op (test-op "ui-protocol/tests"))))
 
 (defsystem "ui-protocol/headless"

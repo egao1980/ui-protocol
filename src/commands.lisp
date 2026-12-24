@@ -163,3 +163,27 @@
 
 (defun view-event (message)
   (list :view-event message))
+
+;;; Slice UL (0.6.0):
+;;; (hand-off from to)            -> (:hand-off from to). When the command
+;;;     runs: UI-HAND-OFF (src/views.lisp): TO's restoration record becomes
+;;;     FROM's entries laid over TO's own, and the backend is told.
+;;; (set-fact name value)         -> (:fact name value). The program sets its
+;;;     fact (:fact NAME VALUE) in the run's fact base; NIL retracts it. One
+;;;     value per name. NAME and VALUE are logic-protocol constants, else the
+;;;     command is a TYPE-ERROR. A SET-FACT of an update belongs to its
+;;;     batch: the batch's commit decides its chooses with the fact.
+;;; (view-fact name message)      -> (:view-fact name message), a
+;;;     subscription. Each time a view's fact NAME changes (UI-SET-VIEW-FACT)
+;;;     the run queues (append (ensure-list message) (list view value)) as its
+;;;     own message; VALUE is NIL for a retraction. Like VIEW-EVENT it is the
+;;;     run's own: no backend call starts or stops it.
+
+(defun hand-off (from to)
+  (list :hand-off from to))
+
+(defun set-fact (name value)
+  (list :fact name value))
+
+(defun view-fact (name message)
+  (list :view-fact name message))

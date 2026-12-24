@@ -68,14 +68,19 @@
 
 (defun make-ui-run (program backend &key name (agent-access :read)
                                       (commit-history 32) away-timeout offline-rules
-                                      (event-rules (ui-event-rules)) stale-rules)
+                                      (event-rules (ui-event-rules)) stale-rules
+                                      restoration view-rules
+                                      (choose-rules (ui-choose-rules)))
   (check-type backend ui-backend)
   (%make-run program backend :name name :agent-access agent-access
                              :view-options (%view-options :commit-history commit-history
                                                           :away-timeout away-timeout
                                                           :offline-rules offline-rules
                                                           :event-rules event-rules
-                                                          :stale-rules stale-rules)))
+                                                          :stale-rules stale-rules
+                                                          :restoration restoration
+                                                          :view-rules view-rules
+                                                          :choose-rules choose-rules)))
 
 (defun ui-run-start (run)
   (check-ui-thread run 'ui-run-start)

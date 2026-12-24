@@ -47,6 +47,27 @@
 ;;; UI-ACTION-NEEDS-APPROVAL (restarts APPROVE, DENY; unhandled: refused);
 ;;; anything else refuses: UI-NOT-ACTIONABLE with reason :denied.
 
+;;; ---- Slice UL (0.6.0), all additions ----
+;;; A node keyed with a run key: its agent node carries :run-key NAME right
+;;; after :path; UI-PATH-STRING and UI-TREE-TEXT print the key as @name.
+;;; (ui-run-key-path name &key run) -> its key path, or NIL.
+;;; A COLLECTION has the role :list and the state :total N (when known),
+;;; then :offset N or :indices (…); each row carries :index N after :path
+;;; (after :run-key). UI-TREE-TEXT: a rows note after the collection's key
+;;; path (rows 40-44 of 100; rows 3, 40-41; no rows), #INDEX after a row's.
+;;; (ui-row collection-path index &key run) -> (values key-path total).
+;;; The action :range, after :activate in the fixed order, for a collection
+;;; with :ON-RANGE: (ui-act path :range :value (offset count)).
+;;; UI-ACT and a rooted UI-TREE on a path that is not mounted, when the
+;;; deepest mounted node on it is a collection that does not hold all its
+;;; items: UI-NOT-ACTIONABLE with the reason :outside-window, and
+;;; UI-ERROR-COLLECTION the collection's key path.
+;;; The log (ui-protocol#32): UI-ACT writes one record per call that passed
+;;; its own checks, by what became of the action: "ui-act" at info when it
+;;; was performed; "ui-act refused" at warn with :reason when the policy or
+;;; the event rules refused it (:denied, :stale, :invalid).
+;;; (ui-choices &key run) is in src/choose.lisp.
+
 ;;; Slice UD (0.4.0), all additions: the 0.3.0 plists keep their keys.
 ;;; - (ui-tree ...) -> (values tree commit): the commit the tree shows, read in
 ;;;   the same UI-thread call as the tree.
@@ -96,6 +117,10 @@ role of its own is a :GROUP.")
   (:method (node)
     (declare (ignore node))
     :group))
+
+(defmethod node-role ((node collection))
+  ;; slice UL: a window on a list
+  :list)
 
 (macrolet ((define-roles (&rest table)
              `(progn
@@ -174,7 +199,7 @@ legend, caption, tooltip, text).")
 ;;; ---- Actions ----
 
 (defparameter +agent-actions+
-  '(:click :change :toggle :select :sort :page :activate :submit :choose :cancel
+  '(:click :change :toggle :select :sort :page :activate :range :submit :choose :cancel
     :dismiss :close :focus)
   "The agent actions, in the order NODE-ACTIONS lists them.")
 
@@ -360,9 +385,18 @@ it, root first; NIL when nothing is mounted there."
   (list* :mode (funcall get :mode)
          (%present :multiple (and (funcall get :multiple) t))))
 
+(defmethod %node-state ((node collection) get secret)
+  ;; slice UL: the total (when known), then the offset or the indices
+  (declare (ignore secret))
+  (%present :total (funcall get :total)
+            :offset (funcall get :offset)
+            :indices (funcall get :indices)))
+
 (defun %agent-node (mirror mnode path depth off)
   "MNODE's agent node. PATH: its key path (fresh). DEPTH: NIL, or the levels of
-children to show. OFF: an ancestor is disabled or invisible."
+children to show. OFF: an ancestor is disabled or invisible. Slice UL: :RUN-KEY
+(the name) right after :PATH for a node with a run key, then :INDEX for a row
+of a collection."
   (let* ((node (mnode-node mnode))
          (a11y (%mnode-a11y mnode))
          (enabled (%mnode-flag mirror mnode :enabled))
@@ -372,6 +406,9 @@ children to show. OFF: an ancestor is disabled or invisible."
     (append (list :role (node-role node))
             (and name (list :name name))
             (list :class (mnode-class mnode) :path path)
+            (and (run-key-p (mnode-key mnode))
+                 (list :run-key (run-key-name (mnode-key mnode))))
+            (and (mnode-row mnode) (list :index (mnode-row mnode)))
             (%node-state node (lambda (prop) (%current-prop mirror mnode prop))
                          (getf a11y :secret))
             (and (not enabled) (list :enabled nil))
@@ -387,16 +424,43 @@ children to show. OFF: an ancestor is disabled or invisible."
                                                       (and depth (1- depth))
                                                       below))))))))
 
-(defun %not-actionable (run action key-path reason &key payload decision)
+(defun %not-actionable (run action key-path reason &key payload decision collection)
   (error 'ui-not-actionable :run run :action action :key-path key-path :reason reason
-                            :payload payload :decision decision))
+                            :payload payload :decision decision :collection collection))
+
+(defun %window-over (mirror key-path)
+  "UI thread, slice UL, for a KEY-PATH that is not mounted: the key path of the
+deepest mounted node on it when that is a collection that does not hold all
+its items (the total is not known, or is not the number of its rows), else
+NIL. The item may exist: the agent asks that collection for a range."
+  (when mirror
+    (let ((nodes (mirror-roots mirror))
+          (deepest nil)
+          (depth 0))
+      (dolist (key key-path)
+        (let ((mnode (find key nodes :key #'mnode-key :test #'equal)))
+          (unless mnode (return))
+          (setf deepest mnode
+                nodes (mnode-children mnode))
+          (incf depth)))
+      (when (and deepest (typep (mnode-node deepest) 'collection))
+        (let ((total (%current-prop mirror deepest :total)))
+          (unless (eql total (length (mnode-children deepest)))
+            (subseq key-path 0 depth)))))))
+
+(defun %missing (run action key-path &optional payload)
+  "Signal UI-NOT-ACTIONABLE for a KEY-PATH that is not mounted: :outside-window
+with the collection when a window may hide it, else :missing. Any thread."
+  (let ((collection (%on-ui-thread run (lambda () (%window-over (%run-mirror run) key-path)))))
+    (%not-actionable run action key-path (if collection :outside-window :missing)
+                     :payload payload :collection collection)))
 
 (defun %read-tree (run root depth)
   "UI thread: the agent nodes of the roots (a list), or the one at ROOT."
   (let ((mirror (%run-mirror run)))
     (if root
         (multiple-value-bind (mnode ancestors) (%locate mirror root)
-          (cond ((null mnode) (%not-actionable run :read root :missing))
+          (cond ((null mnode) (%missing run :read root))
                 ((%concealed-p mnode ancestors) (%not-actionable run :read root :hidden))
                 (t (%agent-node mirror mnode (copy-list root) depth
                                 (notevery (lambda (ancestor) (%mnode-on-p mirror ancestor))
@@ -508,13 +572,18 @@ TYPE-ERROR.")
                                         stack-policy:policy stack-policy:layered-policy))))
 
 (defun %key-text (key)
-  "KEY as UI-TREE-TEXT and UI-PATH-STRING print it."
-  (if (stringp key)
-      key
-      (with-standard-io-syntax
-        (let ((*package* (find-package '#:ui-protocol))
-              (*print-readably* nil))
-          (prin1-to-string key)))))
+  "KEY as UI-TREE-TEXT and UI-PATH-STRING print it. A run key is @NAME (slice
+UL): a string as it is, anything else as PRIN1 prints it."
+  (flet ((printed (object)
+           (if (stringp object)
+               object
+               (with-standard-io-syntax
+                   (let ((*package* (find-package '#:ui-protocol))
+                         (*print-readably* nil))
+                     (prin1-to-string object))))))
+    (if (run-key-p key)
+        (concatenate 'string "@" (printed (run-key-name key)))
+        (printed key))))
 
 (defun ui-path-string (key-path)
   "KEY-PATH as one string, the keys joined with /: the resource of a policy
@@ -577,7 +646,11 @@ looked at: UI-NOT-ACTIONABLE with action :READ and reason :denied when refused."
 
 (defun ui-tree-text (tree)
   "TREE (one agent node, or a list of them) as an outline: one line per node,
-two spaces per level: role, name, [key path], = value, (flags)."
+two spaces per level: role, name, [key path], the rows note of a collection,
+#index of a row, = value, (flags). The rows note (slice UL): rows A-B for a
+window by offset (the children not shown by :DEPTH count), runs separated by
+a comma for indices (rows 3, 40-41), no rows for an empty window, then
+of TOTAL when the total is known."
   (with-output-to-string (out)
     (labels ((text (object)
                (with-standard-io-syntax
@@ -593,6 +666,30 @@ two spaces per level: role, name, [key path], = value, (flags)."
                                            for entry = (assoc key found)
                                            when entry
                                              return (list (cdr entry))))))
+             (runs (indices)
+               ;; (3 40 41) -> "3, 40-41"
+               (let ((runs '()))
+                 (dolist (i indices)
+                   (if (and runs (eql i (1+ (cdr (first runs)))))
+                       (setf (cdr (first runs)) i)
+                       (push (cons i i) runs)))
+                 (format nil "~{~A~^, ~}"
+                         (loop for (from . to) in (nreverse runs)
+                               collect (if (eql from to)
+                                           (format nil "~D" from)
+                                           (format nil "~D-~D" from to))))))
+             (rows (agent-node)
+               (when (eq (getf agent-node :class) 'collection)
+                 (let ((count (or (getf agent-node :child-count)
+                                  (length (getf agent-node :children))))
+                       (indices (getf agent-node :indices))
+                       (offset (getf agent-node :offset))
+                       (total (getf agent-node :total)))
+                   (format nil "~A~@[ of ~D~]"
+                           (cond (indices (format nil "rows ~A" (runs indices)))
+                                 ((or (zerop count) (null offset)) "no rows")
+                                 (t (format nil "rows ~D-~D" offset (+ offset count -1))))
+                           total))))
              (flags (agent-node)
                (let ((cut (getf agent-node :child-count)))
                  (append (and (getf agent-node :checked) (list "checked"))
@@ -607,10 +704,12 @@ two spaces per level: role, name, [key path], = value, (flags)."
                      (value (value agent-node)))
                  (dotimes (i level)
                    (write-string "  " out))
-                 (format out "~(~A~)~@[ ~A~] [~{~A~^ ~}]~@[ = ~A~]~@[ (~{~A~^, ~})~]~%"
+                 (format out "~(~A~)~@[ ~A~] [~{~A~^ ~}]~@[ ~A~]~@[ #~D~]~@[ = ~A~]~@[ (~{~A~^, ~})~]~%"
                          (symbol-name (getf agent-node :role))
                          (and name (text name))
                          (mapcar #'%key-text (getf agent-node :path))
+                         (rows agent-node)
+                         (getf agent-node :index)
                          (and value (if (eq (first value) :redacted)
                                         "<redacted>"
                                         (text (first value))))
@@ -648,9 +747,11 @@ checkbox only when checked. REDACT: :REDACTED for the value of a :SECRET input."
 (defun %payload (mirror mnode action value &key shown)
   "The payload list BACKEND-PERFORM gets for ACTION on MNODE. SHOWN: the form of
 it for logs and conditions: (:redacted) for a :SECRET node, :REDACTED for a
-form's :SECRET fields."
+form's :SECRET fields. :RANGE (slice UL): VALUE is (offset count), and that
+is the payload."
   (let* ((node (mnode-node mnode))
-         (payload (cond ((member action +valued-actions+) (list value))
+         (payload (cond ((eq action :range) (copy-list value))
+                        ((member action +valued-actions+) (list value))
                         ((not (eq action :submit)) nil)
                         ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
                         ((typep node '(or canvas:text-input canvas:textarea))
@@ -672,14 +773,21 @@ form's :SECRET fields."
            :no-handler))))
 
 (defun %act-facts (run key-path action value)
-  "UI thread, step 1 -> (reason role shown-payload)."
+  "UI thread, step 1 -> (reason role shown-payload collection). COLLECTION: for
+the reason :outside-window, the key path of the collection to ask a range of."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (if mnode
           (list (%act-reason mirror mnode ancestors action)
                 (node-role (mnode-node mnode))
-                (%payload mirror mnode action value :shown t))
-          (list :missing nil (and (member action +valued-actions+) (list value)))))))
+                (%payload mirror mnode action value :shown t)
+                nil)
+          (let ((collection (%window-over mirror key-path)))
+            (list (if collection :outside-window :missing)
+                  nil
+                  (cond ((eq action :range) (copy-list value))
+                        ((member action +valued-actions+) (list value)))
+                  collection))))))
 
 (defun %act-judge (run mnode action payload base agent)
   "UI thread: the event rules on an agent action that names what it read. BASE:
@@ -746,76 +854,103 @@ commit): the commit report and the run's commit number after the action.
 BASE: NIL, or the plist of :COMMIT and :SAW the caller named: the action is
 then judged by the run's event rules before it is performed (%ACT-JUDGE). A
 :stale refusal is UI-STALE-CHANGE, with the restarts USE-CURRENT, REBASE and
-FORCE; any other is UI-NOT-ACTIONABLE with the rules' reason."
+FORCE; any other is UI-NOT-ACTIONABLE with the rules' reason.
+
+The log (ui-protocol#32): one record per call that passed its own checks
+(missing, hidden, disabled, handler, outside the window write none), written
+when the call ends, by what became of the action: \"ui-act\" at info when it
+was performed (also when the batch it ran signalled); \"ui-act refused\" at
+warn with :REASON when the access policy refused it (:denied), when the event
+rules refused it (their reason), when UI-STALE-CHANGE was not answered or was
+answered with USE-CURRENT (:stale), and the reason the action ended with
+after REBASE or FORCE."
   (check-type key-path list)
-  (destructuring-bind (reason role shown)
+  (destructuring-bind (reason role shown collection)
       (%on-ui-thread run (lambda () (%act-facts run key-path action value)))
     (when reason
-      (%not-actionable run action key-path reason :payload shown))
+      (%not-actionable run action key-path reason :payload shown :collection collection))
     (let ((decision (%decide run (string-downcase action) key-path role))
           (fields (list* :run (ui-run-name run) :key-path key-path :action action
-                         :caller agent (and shown (list :payload shown)))))
+                         :caller agent (and shown (list :payload shown))))
+          ;; what became of the action: :PERFORMED, a refusal's reason, or NIL
+          ;; (the node stopped being actionable: one of the call's own checks)
+          (became :performed))
       (unless (%granted-p run action key-path shown decision)
         (apply #'stack-log:warn "ui-act refused" (append fields (list :reason :denied)))
         (%not-actionable run action key-path :denied :payload shown :decision decision))
-      (apply #'stack-log:info "ui-act" fields)
       (let ((off-thread (not (%ui-thread-p run)))
             (forced nil))
-        (loop
-          (let* ((ticket (%make-ticket agent))
-                 (judged (and base (append base (and forced (list :forced forced)))))
-                 (outcome (%on-ui-thread
-                           run (lambda ()
-                                 (%act-perform run key-path action value ticket off-thread
-                                               judged))))
-                 (box (%ticket-box ticket)))
-            (cond ((null outcome)
-                   (return
-                    (cond ;; the ticket holds the commit number of its report
-                      (box (let ((plist (%box-wait box)))
-                             (values plist (%ticket-commit ticket))))
-                      ((eq (%ticket-state ticket) :done)
-                       (values (%ticket-result ticket) (%ticket-commit ticket)))
-                      (t (values (list :ops 0 :changed nil :closed nil)
-                                 (ui-run-commit run))))))
-                  ((symbolp outcome)
-                   (%not-actionable run action key-path outcome :payload shown))
-                  ((not (eq (first outcome) :stale))
-                   ;; the rules' own reason, or the update's (after REBASE)
-                   (%not-actionable run action key-path (first outcome) :payload shown))
-                  (t
-                   (destructuring-bind (text current) (rest outcome)
-                     (restart-case
-                         (error 'ui-stale-change
-                                :run run :action action :key-path key-path :reason :stale
-                                :payload shown :text text :current current
-                                :commit (getf base :commit))
-                       (use-current ()
-                         :report "Do nothing: keep the current value."
-                         (return (values (list :ops 0 :changed nil :closed nil)
-                                         (ui-run-commit run))))
-                       (rebase ()
-                         :report "Judge again with the stale rule :rebase: the update decides."
-                         ;; offered once: an action still stale after it is
-                         ;; stale for another reason than the value
-                         :test (lambda (condition)
-                                 (declare (ignore condition))
-                                 (null forced))
-                         (setf forced :rebase))
-                       (force ()
-                         :report "Perform the action as :last-wins, if the access policy permits \"force\"."
-                         :test (lambda (condition)
-                                 (declare (ignore condition))
-                                 (null forced))
-                         (let ((decision (%decide run "force" key-path role)))
-                           (unless (%granted-p run action key-path shown decision)
-                             (%not-actionable run action key-path :denied
-                                              :payload shown :decision decision)))
-                         (setf forced :last-wins))))))))))))
+        (unwind-protect
+             (loop
+               (let* ((ticket (%make-ticket agent))
+                      (judged (and base (append base (and forced (list :forced forced)))))
+                      (outcome (%on-ui-thread
+                                run (lambda ()
+                                      (%act-perform run key-path action value ticket
+                                                    off-thread judged))))
+                      (box (%ticket-box ticket)))
+                 (cond ((null outcome)
+                        (setf became :performed)
+                        (return
+                         (cond ;; the ticket holds the commit number of its report
+                           (box (let ((plist (%box-wait box)))
+                                  (values plist (%ticket-commit ticket))))
+                           ((eq (%ticket-state ticket) :done)
+                            (values (%ticket-result ticket) (%ticket-commit ticket)))
+                           (t (values (list :ops 0 :changed nil :closed nil)
+                                      (ui-run-commit run))))))
+                       ((symbolp outcome)
+                        (setf became nil)
+                        (%not-actionable run action key-path outcome :payload shown))
+                       ((not (eq (first outcome) :stale))
+                        ;; the rules' own reason, or the update's (after REBASE)
+                        (setf became (first outcome))
+                        (%not-actionable run action key-path (first outcome) :payload shown))
+                       (t
+                        (setf became :stale)
+                        (destructuring-bind (text current) (rest outcome)
+                          (restart-case
+                              (error 'ui-stale-change
+                                     :run run :action action :key-path key-path :reason :stale
+                                     :payload shown :text text :current current
+                                     :commit (getf base :commit))
+                            (use-current ()
+                              :report "Do nothing: keep the current value."
+                              (return (values (list :ops 0 :changed nil :closed nil)
+                                              (ui-run-commit run))))
+                            (rebase ()
+                              :report "Judge again with the stale rule :rebase: the update decides."
+                              ;; offered once: an action still stale after it is
+                              ;; stale for another reason than the value
+                              :test (lambda (condition)
+                                      (declare (ignore condition))
+                                      (null forced))
+                              (setf forced :rebase))
+                            (force ()
+                              :report "Perform the action as :last-wins, if the access policy permits \"force\"."
+                              :test (lambda (condition)
+                                      (declare (ignore condition))
+                                      (null forced))
+                              (let ((decision (%decide run "force" key-path role)))
+                                (unless (%granted-p run action key-path shown decision)
+                                  (setf became :denied)
+                                  (%not-actionable run action key-path :denied
+                                                   :payload shown :decision decision)))
+                              (setf forced :last-wins))))))))
+          (cond ((eq became :performed)
+                 (apply #'stack-log:info "ui-act" fields))
+                (became
+                 (apply #'stack-log:warn "ui-act refused"
+                        (append fields (list :reason became))))))))))
 
 (defun ui-act (key-path action &key value run commit (saw nil saw-p))
   (check-type action symbol)
   (check-type commit (or null integer))
+  (when (eq action :range)
+    ;; slice UL: the two numbers of the event's payload
+    (unless (typep value '(cons (integer 0) (cons (integer 0) null)))
+      (error 'type-error :datum value
+                         :expected-type '(cons (integer 0) (cons (integer 0) null)))))
   (let ((run (%designated-run run))
         (agent *ui-agent*)
         ;; what the agent's read showed: with either, the event rules judge
@@ -845,6 +980,37 @@ FORCE; any other is UI-NOT-ACTIONABLE with the rules' reason."
   (let ((run (%designated-run run)))
     (%check-read run nil)
     (%on-ui-thread run (lambda () (%changes-since run commit)))))
+
+(defun ui-run-key-path (name &key run)
+  "Slice UL: the key path of the mounted node whose run key is NAME, or NIL.
+Any thread; read access, as UI-TREE."
+  (let ((run (%designated-run run)))
+    (%check-read run nil)
+    (%on-ui-thread run (lambda ()
+                         (let* ((mirror (%run-mirror run))
+                                (mnode (%mirror-run-node mirror name)))
+                           (and mnode (%mirror-path mirror (mnode-handle mnode))))))))
+
+(defun ui-row (collection-path index &key run)
+  "Slice UL -> (values key-path total): the key path of the row at INDEX of
+the collection mounted at COLLECTION-PATH, or NIL when that row is not
+materialised; the collection's total (NIL when not known). Nothing is
+materialised to answer. Any thread; read access, as UI-TREE. A path that
+names no mounted collection is a UI-ERROR."
+  (check-type index (integer 0))
+  (let ((run (%designated-run run)))
+    (%check-read run collection-path)
+    (%on-ui-thread
+     run (lambda ()
+           (let* ((mirror (%run-mirror run))
+                  (mnode (%mirror-lookup mirror collection-path)))
+             (unless (and mnode (typep (mnode-node mnode) 'collection))
+               (error 'ui-error
+                      :message (format nil "ui-protocol: no collection is mounted at ~S"
+                                       collection-path)))
+             (let ((row (find index (mnode-children mnode) :key #'mnode-row)))
+               (values (and row (append collection-path (list (mnode-key row))))
+                       (%current-prop mirror mnode :total))))))))
 
 ;;; ---- Waiting ----
 
