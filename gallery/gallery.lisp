@@ -12,6 +12,11 @@
 ;;;                                     then one batch
 ;;;   (:advance seconds)                the clock moves (each due timer fires,
 ;;;                                     a batch after each)
+;;; (gallery-agent-script name) -> the script as an agent does it: each
+;;;   (:fire key-path event . payload) that an agent action covers becomes
+;;;   (:act key-path action [value]) (for UI-ACT; :button label becomes
+;;;   :dismiss label). Steps on the app (key path NIL), :resize, :focus,
+;;;   :drop and :advance stay.
 ;;; (gallery-checks name)  -> a list of checks on the final state:
 ;;;   (:prop key-path prop value)       the node's prop is EQUAL to VALUE
 ;;;   (:children key-path keys)         its children's effective keys, in order
@@ -369,6 +374,21 @@
 
 (defun gallery-script (name)
   (copy-tree (third (%entry name))))
+
+(defun %agent-step (step)
+  "STEP of a script as an agent does it: (:act key-path action [value]) for a
+:fire that an agent action covers, else STEP as it is."
+  (if (and (eq (first step) :fire) (second step))
+      (destructuring-bind (key-path event &rest payload) (rest step)
+        (cond ((member event '(:click :change :toggle :select :sort :page :activate
+                               :submit :choose :cancel :close))
+               (list* :act key-path event payload))
+              ((eq event :button) (list* :act key-path :dismiss payload))
+              (t step)))
+      step))
+
+(defun gallery-agent-script (name)
+  (mapcar #'%agent-step (gallery-script name)))
 
 (defun gallery-checks (name)
   (copy-tree (fourth (%entry name))))

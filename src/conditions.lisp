@@ -98,3 +98,49 @@
   (:report (lambda (c s)
              (declare (ignore c))
              (format s "ui-protocol: no backend (pass :backend or bind *UI-BACKEND*)"))))
+
+;;; ---- Agent access (slice UA; src/agent.lisp) ----
+;;;
+;;; | Condition                | Readers                                        | Restarts                            |
+;;; |--------------------------|------------------------------------------------|-------------------------------------|
+;;; | ui-not-actionable        | ui-error-run, -key-path, -action, -reason      | SKIP-ACTION, USE-VALUE (another key |
+;;; |   (a ui-error)           |   (:missing :hidden :disabled :no-handler      |   path); UI-ACT only                |
+;;; |                          |   :denied :unsupported), -payload, -decision   |                                     |
+;;; | ui-action-needs-approval | ui-error-run, -key-path, -action, -payload,    | APPROVE, DENY                       |
+;;; |   (a condition)          |   -decision                                    |                                     |
+;;; | ui-wait-timeout          | ui-error-spec, ui-error-seconds                | --                                  |
+;;; |   (a ui-error)           |                                                |                                     |
+;;;
+;;; PAYLOAD is a list (NIL, or the one value; (:redacted) for a node whose
+;;; :A11Y has :SECRET). DECISION is the policy-protocol decision of the access
+;;; check (NIL when the check was not reached). UI-ACTION-NEEDS-APPROVAL is
+;;; signalled with SIGNAL in the calling thread: no handler taking APPROVE
+;;; means the action is refused.
+
+(define-condition ui-not-actionable (ui-error)
+  ((run :initarg :run :initform nil :reader ui-error-run)
+   (key-path :initarg :key-path :initform nil :reader ui-error-key-path)
+   (action :initarg :action :initform nil :reader ui-error-action)
+   (reason :initarg :reason :initform nil :reader ui-error-reason)
+   (payload :initarg :payload :initform nil :reader ui-error-payload)
+   (decision :initarg :decision :initform nil :reader ui-error-decision))
+  (:report (lambda (c s)
+             (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~(~A~)"
+                     (ui-error-action c) (ui-error-key-path c) (ui-error-reason c)))))
+
+(define-condition ui-action-needs-approval (condition)
+  ((run :initarg :run :initform nil :reader ui-error-run)
+   (key-path :initarg :key-path :initform nil :reader ui-error-key-path)
+   (action :initarg :action :initform nil :reader ui-error-action)
+   (payload :initarg :payload :initform nil :reader ui-error-payload)
+   (decision :initarg :decision :initform nil :reader ui-error-decision))
+  (:report (lambda (c s)
+             (format s "ui-protocol: ~S~@[ at ~S~] needs approval"
+                     (ui-error-action c) (ui-error-key-path c)))))
+
+(define-condition ui-wait-timeout (ui-error)
+  ((spec :initarg :spec :initform nil :reader ui-error-spec)
+   (seconds :initarg :seconds :initform nil :reader ui-error-seconds))
+  (:report (lambda (c s)
+             (format s "ui-protocol: nothing matched ~S within ~A second~:P"
+                     (ui-error-spec c) (ui-error-seconds c)))))

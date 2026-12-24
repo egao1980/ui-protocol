@@ -8,7 +8,13 @@
 ;;; A run holds the program, the model, the backend, the reconciler's mirror,
 ;;; a thread-safe queue, the active subscriptions and the UI thread.
 ;;;
-;;; (run-ui program &key backend on-main-thread) -> the final model.
+;;; (run-ui program &key backend on-main-thread name agent-access) -> the
+;;;   final model. NAME (a string; default: the program's class name
+;;;   downcased, -, the smallest N >= 1 no live run has) and AGENT-ACCESS
+;;;   (:none, :read (the default), :act or a policy-protocol policy; else a
+;;;   TYPE-ERROR) are the run's for agent access (src/agent.lisp). A NAME a
+;;;   live run has: UI-ERROR with the restart USE-VALUE (another name). Both
+;;;   are checked in the calling thread.
 ;;;   BACKEND defaults to *UI-BACKEND*; none: UI-NO-BACKEND with USE-VALUE
 ;;;   (a backend). The calling thread is the UI thread, except off thread 0
 ;;;   (UI-MAIN-THREAD-P false) when ON-MAIN-THREAD is true or the backend's
@@ -63,9 +69,40 @@
 ;;;   (checkbox: :checked), :toggle -> :open, :select -> :active.
 ;;; - :close on a WINDOW without :ON-CLOSE, when it is the only WINDOW root:
 ;;;   the run quits (as :quit) and UI-DISPATCH returns :QUIT.
+;;;
+;;; Agent access (src/agent.lisp) rests on four things here:
+;;; - The registry: a run is registered when it starts and taken out when it
+;;;   ends (:done or :aborted). It is weak: it keeps no run alive.
+;;; - Origin: *UI-EVENT-ORIGIN* is :USER, and :AGENT (with *UI-AGENT* the
+;;;   caller) while UI-UPDATE handles the message an agent action queued. Such
+;;;   a message is queued as (:message m ticket): UI-SEND takes the ticket
+;;;   that is bound while BACKEND-PERFORM runs.
+;;; - Commit reports: after a commit (and for a quit) the plist (:ops N
+;;;   :changed (key-path ...) :closed (key-path ...)) goes to the tickets of
+;;;   the batch, to the run's watches when it has ops, and wakes the
+;;;   UI-WAIT-FORs of other threads. Nothing is computed when nobody is owed
+;;;   it. A quit counts a remove and a destroy per root and closes the roots;
+;;;   then the watches end.
+;;; - Agent actions and user events share the one queue, in arrival order.
 
 (defvar *ui* nil
   "The current run: bound on the UI thread while a run works.")
+
+(defvar *ui-event-origin* :user
+  "Who caused the message UI-UPDATE is handling: :USER (a native event, UI-SEND,
+a timer; also the global value), or :AGENT while the message an agent action
+(UI-ACT) queued is handled.")
+
+(defvar *ui-agent* "agent"
+  "The caller of agent actions, a string: an agent harness binds it around its
+UI-ACT calls. While UI-UPDATE handles an agent's message it is that caller.")
+
+(defvar *%ticket* nil
+  "UI thread, around BACKEND-PERFORM: the ticket of the agent action being
+performed. UI-SEND puts it on the queue item of the message it queues.")
+
+(defvar *%stepping* nil
+  "The run whose batch (%RUN-STEP) is on this thread's stack, or NIL.")
 
 (defclass ui-run ()
   ((program :initarg :program :reader ui-run-program)
@@ -78,20 +115,30 @@
    (subscriptions :initform nil :accessor %run-subscriptions)
    (ui-thread :initarg :ui-thread :initform nil :accessor %run-ui-thread)
    (state :initform :new :accessor %run-state)
+   ;; agent access
+   (name :initarg :name :reader ui-run-name)
+   (agent-access :initarg :agent-access :initform :read :reader ui-run-agent-access)
    ;; implementation slots
    (cv :initarg :cv :accessor %run-cv)
    (queue-tail :initform nil :accessor %run-queue-tail)
    (post :initform nil :accessor %run-post)
    (dirty :initform nil :accessor %run-dirty)
-   (waiters :initform nil :accessor %run-waiters))
-  (:documentation "One run of a program on a backend. Slots other than PROGRAM and
-BACKEND are the implementation's to use or replace.
-STATE: :new, :running, :done (quit) or :aborted. QUEUE: a FIFO of (:message m)
-and (:call thunk), touched only under LOCK. Everything else is touched only on
-the UI thread."))
+   (waiters :initform nil :accessor %run-waiters)
+   (tickets :initform nil :accessor %run-tickets)
+   (hub :initform nil :accessor %run-hub)
+   (commit-waiters :initform nil :accessor %run-commit-waiters))
+  (:documentation "One run of a program on a backend. Slots other than PROGRAM,
+BACKEND, NAME and AGENT-ACCESS are the implementation's to use or replace.
+STATE: :new, :running, :done (quit) or :aborted. QUEUE: a FIFO of (:message m),
+(:message m ticket) (an agent action's message) and (:call thunk), touched only
+under LOCK. WAITERS, COMMIT-WAITERS and the creation of HUB: under LOCK.
+TICKETS (the agent tickets of the batch being processed) and everything else:
+only on the UI thread."))
 
-(defun %make-run (program backend)
+(defun %make-run (program backend &key name (agent-access :read))
   (make-instance 'ui-run :program program :backend backend
+                         :name (%resolve-run-name program name)
+                         :agent-access (%check-agent-access agent-access)
                          :lock (bt:make-lock "ui-protocol run")
                          :cv (bt:make-condition-variable :name "ui-protocol run")
                          :ui-thread (bt:current-thread)))
@@ -101,6 +148,69 @@ the UI thread."))
 
 (defun %ensure-list (x)
   (if (listp x) x (list x)))
+
+;;; ---- The registry of started runs (agent access) ----
+;;; Weak on the run: a run that nothing else references (a headless test run
+;;; that is never stopped) is not kept alive. The value is the start number.
+
+(defvar *%registry-lock* (bt:make-lock "ui-protocol runs"))
+(defvar *%registry* (tg:make-weak-hash-table :weakness :key :test 'eq))
+(defvar *%registry-count* 0)
+
+(defun %register-run (run)
+  (bt:with-lock-held (*%registry-lock*)
+    (setf (gethash run *%registry*) (incf *%registry-count*))))
+
+(defun %unregister-run (run)
+  (bt:with-lock-held (*%registry-lock*)
+    (remhash run *%registry*)))
+
+(defun %live-runs ()
+  "Any thread: a fresh list of the registered :RUNNING runs, in start order."
+  (let ((entries '()))
+    (bt:with-lock-held (*%registry-lock*)
+      (maphash (lambda (run number)
+                 (when (%run-live-p run)
+                   (push (cons number run) entries)))
+               *%registry*))
+    (mapcar #'cdr (sort entries #'< :key #'car))))
+
+(defun %find-live-run (name)
+  (find name (%live-runs) :key #'ui-run-name :test #'string=))
+
+(defun %default-run-name (program)
+  "The program's class name downcased, -, the smallest N >= 1 no live run has."
+  (let ((base (string-downcase (class-name (class-of program))))
+        (taken (mapcar #'ui-run-name (%live-runs))))
+    (loop for n from 1
+          for name = (format nil "~A-~D" base n)
+          unless (member name taken :test #'string=)
+            return name)))
+
+(defun %resolve-run-name (program name)
+  "NAME (a string, or NIL for the default) -> the run's name. A name a live run
+has: UI-ERROR with the restart USE-VALUE (another name, checked again)."
+  (loop
+    (when (null name)
+      (return (%default-run-name program)))
+    (check-type name string)
+    (unless (%find-live-run name)
+      (return name))
+    (setf name (restart-case
+                   (error 'ui-error
+                          :message (format nil "a live run is already named ~S" name))
+                 (use-value (other)
+                   :report "Use another name."
+                   :interactive (lambda ()
+                                  (format *query-io* "Run name (a string, evaluated): ")
+                                  (force-output *query-io*)
+                                  (list (eval (read *query-io*))))
+                   other)))))
+
+(defun %check-agent-access (access)
+  (check-type access (or (member :none :read :act)
+                         stack-policy:policy stack-policy:layered-policy))
+  access)
 
 (defun %ui-thread-p (run)
   (eq (bt:current-thread) (%run-ui-thread run)))
@@ -163,15 +273,36 @@ the UI thread."))
       (error (%box-condition box))
       (values-list (%box-values box))))
 
+(defun %box-wait-seconds (box seconds)
+  "Wait up to SECONDS (real time) for BOX -> true when it is finished."
+  (let ((deadline (+ (get-internal-real-time)
+                     (round (* seconds internal-time-units-per-second)))))
+    (bt:with-lock-held ((%box-lock box))
+      (loop
+        (when (%box-done box)
+          (return t))
+        (let ((left (/ (- deadline (get-internal-real-time))
+                       internal-time-units-per-second)))
+          (when (<= left 0)
+            (return nil))
+          (bt:condition-wait (%box-cv box) (%box-lock box) :timeout left))))))
+
 (defun %run-end (run state)
-  "End RUN (STATE :done or :aborted): wake the loop and fail every UI-CALL still waiting."
+  "End RUN (STATE :done or :aborted): wake the loop, fail every UI-CALL (and
+agent action) still waiting, wake the UI-WAIT-FORs, end the watches and take
+the run out of the registry."
   (let ((waiters (bt:with-lock-held ((%run-lock run))
                    (setf (%run-state run) state)
                    (bt:condition-notify (%run-cv run))
                    (prog1 (%run-waiters run) (setf (%run-waiters run) nil)))))
     (dolist (box waiters)
       (%box-finish box nil (make-condition 'ui-error
-                                           :message "the run ended before the UI-CALL ran")))))
+                                           :message "the run ended before the UI-CALL ran"))))
+  (%wake-commit-waiters run)
+  (let ((hub (%run-hub run)))
+    (when hub
+      (%hub-end hub)))
+  (%unregister-run run))
 
 ;;; ---- Backend calls ----
 
@@ -407,40 +538,229 @@ NIL)); ABORT-RUN is the step's."
     (dolist (entry active)
       (%stop-subscription run (car entry) (cdr entry)))))
 
+;;; ---- Commit reports (agent access: UI-ACT, UI-WATCH, UI-WAIT-FOR) ----
+;;; A commit has one report, the plist (:ops N :changed (key-path ...) :closed
+;;; (key-path ...)), built here and only when someone is owed it: an agent
+;;; action whose message this batch handled (a ticket), a watch, or a
+;;; UI-WAIT-FOR on another thread. The plist is shared by all of them: nobody
+;;; modifies it.
+
+(defstruct (%ticket (:constructor %make-ticket (agent)))
+  "One agent action. STATE: :idle, :queued (UI-SEND queued its message) or :done
+(RESULT is the commit plist). BOX: where an action from another thread waits."
+  agent (state :idle) (result nil) (box nil))
+
+(defun %finish-ticket (run ticket plist)
+  "UI thread: the commit of TICKET's message is PLIST."
+  (unless (eq (%ticket-state ticket) :done)
+    (setf (%ticket-result ticket) plist
+          (%ticket-state ticket) :done)
+    (let ((box (%ticket-box ticket)))
+      (when box
+        (bt:with-lock-held ((%run-lock run))
+          (setf (%run-waiters run) (remove box (%run-waiters run))))
+        (%box-finish box (list plist) nil)))))
+
+(defun %wake-commit-waiters (run)
+  (when (%run-commit-waiters run)
+    (let ((boxes (bt:with-lock-held ((%run-lock run))
+                   (prog1 (%run-commit-waiters run)
+                     (setf (%run-commit-waiters run) nil)))))
+      (dolist (box boxes)
+        (%box-finish box nil nil)))))
+
+;;; The watch hub of a run (made by its first UI-WATCH). It never points at
+;;; the run, and its drainer thread holds only the hub, so neither keeps a run
+;;; alive. QUEUE: (plist . watches-at-that-commit) entries and :END, oldest
+;;; first. WATCHES is only ever replaced by a fresh list, so an entry's
+;;; snapshot is a pointer. One drainer thread at a time (DRAINING); it ends
+;;; when the queue is empty. Everything under LOCK; watch functions are called
+;;; outside it.
+
+(defstruct (%hub (:constructor %make-hub ()))
+  (lock (bt:make-lock "ui-protocol watch hub"))
+  (queue nil) (watches nil) (draining nil))
+
+(defstruct (%watch (:constructor %make-watch (hub function)))
+  hub function (active t))
+
+(defun %hub-add (hub function)
+  "Any thread -> the new watch (UI-WATCH's token)."
+  (let ((watch (%make-watch hub function)))
+    (bt:with-lock-held ((%hub-lock hub))
+      (setf (%hub-watches hub) (append (%hub-watches hub) (list watch))))
+    watch))
+
+(defun %hub-remove (watch)
+  "Any thread -> true when WATCH was active."
+  (let ((hub (%watch-hub watch)))
+    (bt:with-lock-held ((%hub-lock hub))
+      (when (%watch-active watch)
+        (setf (%watch-active watch) nil
+              (%hub-watches hub) (remove watch (%hub-watches hub)))
+        t))))
+
+(defun %call-watch (watch plist)
+  ;; The contract: an error in a watch function is logged and removes that
+  ;; watch; the other watches go on.
+  (handler-case (funcall (%watch-function watch) plist)
+    (error (c)
+      (%hub-remove watch)
+      (stack-log:log-error "ui-watch function failed; the watch is removed"
+                           :condition (princ-to-string c)))))
+
+(defun %hub-drain (hub)
+  (loop
+    (let ((entry (bt:with-lock-held ((%hub-lock hub))
+                   (when (null (%hub-queue hub))
+                     (setf (%hub-draining hub) nil)
+                     (return))
+                   (pop (%hub-queue hub)))))
+      (if (eq entry :end)
+          (bt:with-lock-held ((%hub-lock hub))
+            (dolist (watch (%hub-watches hub))
+              (setf (%watch-active watch) nil))
+            (setf (%hub-watches hub) nil))
+          (destructuring-bind (plist &rest watches) entry
+            (dolist (watch watches)
+              (when (%watch-active watch)
+                (%call-watch watch plist))))))))
+
+(defun %hub-enqueue (hub entry)
+  "Queue ENTRY (a function of the watches, called under the lock; NIL from it:
+nothing to do) and start a drainer when none is running."
+  (let ((start nil))
+    (bt:with-lock-held ((%hub-lock hub))
+      (let ((item (funcall entry (%hub-watches hub))))
+        (when item
+          (setf (%hub-queue hub) (append (%hub-queue hub) (list item)))
+          (unless (%hub-draining hub)
+            (setf (%hub-draining hub) t
+                  start t)))))
+    (when start
+      (bt:make-thread (lambda () (%hub-drain hub)) :name "ui-protocol watch"))))
+
+(defun %hub-post (hub plist)
+  "UI thread: PLIST for every watch active now, off the UI thread, in order."
+  (%hub-enqueue hub (lambda (watches) (and watches (cons plist watches)))))
+
+(defun %hub-end (hub)
+  "The run ended: after what is queued was delivered, its watches end."
+  (%hub-enqueue hub (lambda (watches) (and watches :end))))
+
+(defun %observed-p (run)
+  "UI thread: is anyone owed the report of RUN's next commit?"
+  (or (%run-tickets run)
+      (%run-commit-waiters run)
+      (let ((hub (%run-hub run)))
+        (and hub (%hub-watches hub)))))
+
+(defun %commit-paths (mirror handles minimal)
+  "The key paths in MIRROR of the nodes whose handle is in the table HANDLES,
+in tree order. MINIMAL: do not descend below a node that is in it."
+  (let ((paths '()))
+    (labels ((walk (mnodes path)
+               (dolist (mnode mnodes)
+                 (let ((here (cons (mnode-key mnode) path))
+                       (found (gethash (mnode-handle mnode) handles)))
+                   (when found
+                     (push (cons (mnode-handle mnode) (reverse here)) paths))
+                   (unless (and found minimal)
+                     (walk (mnode-children mnode) here))))))
+      (when mirror
+        (walk (mirror-roots mirror) '())))
+    (nreverse paths)))
+
+(defun %commit-plist (ops old new)
+  "The report of a commit: OPS, the mirror before it (OLD) and after it (NEW).
+:CHANGED: the nodes of NEW that got a :set or an :insert, in tree order,
+without any below another one. :CLOSED: the :destroy ops' nodes, as they were
+in OLD, in op order."
+  (let ((touched (make-hash-table))
+        (destroyed (make-hash-table))
+        (closed '()))
+    (dolist (op ops)
+      (case (first op)
+        (:set (setf (gethash (second op) touched) t))
+        (:insert (setf (gethash (third op) touched) t))
+        (:destroy (setf (gethash (second op) destroyed) t)
+                  (push (second op) closed))))
+    (list :ops (length ops)
+          :changed (and (plusp (hash-table-count touched))
+                        (mapcar #'cdr (%commit-paths new touched t)))
+          :closed (and closed
+                       (let ((paths (%commit-paths old destroyed nil)))
+                         (loop for handle in (nreverse closed)
+                               for entry = (assoc handle paths)
+                               when entry collect (cdr entry)))))))
+
+(defun %report-commit (run plist)
+  "UI thread: PLIST to the tickets of this batch, to the watches (when it has
+ops) and a wake-up for the UI-WAIT-FORs of other threads."
+  (let ((tickets (%run-tickets run)))
+    (when tickets
+      (setf (%run-tickets run) nil)
+      (dolist (ticket tickets)
+        (%finish-ticket run ticket plist))))
+  (when (plusp (getf plist :ops))
+    (let ((hub (%run-hub run)))
+      (when hub
+        (%hub-post hub plist))))
+  (%wake-commit-waiters run))
+
 ;;; ---- Render, quit, step, start ----
 
 (defun %render (run)
-  "One view, reconcile, the ops, commit, post-commit commands, subscriptions."
+  "One view, reconcile, the ops, commit, the commit report (when someone is owed
+it), post-commit commands, subscriptions."
   (let ((tree (loop (restart-case (return (%call-view run))
                       (retry-view ()
                         :report "Call UI-VIEW again."
                         nil)
                       (use-previous-view ()
                         :report "Keep the previous tree (no ops for this batch)."
-                        (return '%previous))))))
+                        (return '%previous)))))
+        (old (%run-mirror run))
+        (committed '()))
     (unless (eq tree '%previous)
       (multiple-value-bind (ops mirror)
-          (%reconcile (%run-mirror run) tree (%support-filter run))
+          (%reconcile old tree (%support-filter run))
         (setf (%run-mirror run) mirror
-              (%run-tree run) tree)
+              (%run-tree run) tree
+              committed ops)
         (%apply-ops run ops mirror)
         (%backend-op run 'backend-commit)))
     (setf (%run-dirty run) nil)
+    (when (%observed-p run)
+      (%report-commit run (%commit-plist committed old (%run-mirror run))))
     (%run-posts run)
     (%update-subscriptions run)))
 
 (defun %quit (run)
-  "End RUN as :QUIT does: remove and destroy the roots, commit, BACKEND-QUIT."
+  "End RUN as :QUIT does: remove and destroy the roots, commit, BACKEND-QUIT.
+The quit is a commit like any other for agent access: its report counts a
+remove and a destroy per root and closes every root."
   (when (%run-live-p run)
-    (let ((mirror (%run-mirror run)))
+    (let* ((mirror (%run-mirror run))
+           (roots (and mirror (mirror-roots mirror)))
+           (ticket *%ticket*)
+           (report (and (or ticket (%observed-p run))
+                        (list :ops (* 2 (length roots))
+                              :changed nil
+                              :closed (mapcar (lambda (root) (list (mnode-key root))) roots)))))
       (when mirror
-        (dolist (root (mirror-roots mirror))
+        (dolist (root roots)
           (%backend-op run 'backend-remove 0 (mnode-handle root))
           (%backend-op run 'backend-destroy (mnode-handle root)))
         (setf (%run-mirror run) (%empty-mirror (mirror-next mirror))))
       (%backend-op run 'backend-commit)
       (%stop-subscriptions run)
       (setf (%run-post run) nil)
+      (when report
+        ;; the action being performed right now (a :close that quits) too
+        (when ticket
+          (%finish-ticket run ticket report))
+        (%report-commit run report))
       (%run-end run :done)
       (%backend-op run 'backend-quit))))
 
@@ -464,10 +784,12 @@ running) so a toolkit loop exits."
            (%abort ,r))))))
 
 (defun %run-start (run)
-  "BACKEND-START, UI-INIT and its command, the first mount."
+  "BACKEND-START, UI-INIT and its command, the first mount. The run is
+registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
   (%with-run (run)
     (backend-start (ui-run-backend run) run)
     (setf (%run-state run) :running)
+    (%register-run run)
     (multiple-value-bind (model command) (ui-init (ui-run-program run))
       (setf (%run-model run) model)
       (%execute run command))
@@ -478,7 +800,8 @@ running) so a toolkit loop exits."
 (defun %run-step (run &optional (operation 'ui-step))
   "One batch on the UI thread -> the number of messages processed."
   (%check-ui-thread run operation)
-  (let ((count 0))
+  (let ((count 0)
+        (*%stepping* run))
     (%with-run (run)
       (loop
         (unless (%run-live-p run) (return))
@@ -486,27 +809,34 @@ running) so a toolkit loop exits."
           (unless item (return))
           (ecase (first item)
             (:call (funcall (second item)))
-            (:message (incf count)
+            (:message
+             (incf count)
              (setf (%run-dirty run) t)
-             (%process-message run (second item))))))
+             ;; (:message m ticket): an agent action's message
+             (let* ((ticket (third item))
+                    (*ui-event-origin* (if ticket :agent :user))
+                    (*ui-agent* (if ticket (%ticket-agent ticket) *ui-agent*)))
+               (when ticket
+                 (push ticket (%run-tickets run)))
+               (%process-message run (second item)))))))
       (when (and (%run-dirty run) (%run-live-p run))
         (%render run)))
     count))
 
 ;;; ---- The run API ----
 
-(defun %run-ui (program backend)
+(defun %run-ui (program backend name agent-access)
   "The run itself, on the calling thread (the UI thread)."
-  (let ((run (%make-run program backend)))
+  (let ((run (%make-run program backend :name name :agent-access agent-access)))
     (unwind-protect
-        (progn
-          (%run-start run)
-          (when (%run-live-p run)
-            (backend-run-loop backend run))
-          (if (eq (%run-state run) :aborted) nil (%run-model run)))
+         (progn
+           (%run-start run)
+           (when (%run-live-p run)
+             (backend-run-loop backend run))
+           (if (eq (%run-state run) :aborted) nil (%run-model run)))
       (backend-stop backend))))
 
-(defun run-ui (program &key backend on-main-thread)
+(defun run-ui (program &key backend on-main-thread name (agent-access :read))
   (let ((backend (or backend *ui-backend*
                      (restart-case (error 'ui-no-backend)
                        (use-value (other)
@@ -515,9 +845,14 @@ running) so a toolkit loop exits."
                                         (format *query-io* "Backend (evaluated): ")
                                         (force-output *query-io*)
                                         (list (eval (read *query-io*))))
-                         other)))))
-    (flet ((here () (%run-ui program backend))
-           (on-main () (%call-on-main-thread (lambda () (%run-ui program backend)))))
+                         other))))
+        ;; here, in the calling thread, so that its handlers see a duplicate
+        ;; name or a bad access level whichever thread runs the run
+        (name (%resolve-run-name program name))
+        (agent-access (%check-agent-access agent-access)))
+    (flet ((here () (%run-ui program backend name agent-access))
+           (on-main ()
+             (%call-on-main-thread (lambda () (%run-ui program backend name agent-access)))))
       (cond ((ui-main-thread-p) (here))
             (on-main-thread (on-main))
             ((backend-requires-main-thread-p backend)
@@ -531,7 +866,12 @@ running) so a toolkit loop exits."
 
 (defun ui-send (message &optional (run *ui*))
   (%check-run run 'ui-send)
-  (%enqueue run (list :message message))
+  (let ((ticket *%ticket*))
+    (cond (ticket
+           ;; queued by an agent action (BACKEND-PERFORM is on the stack)
+           (setf (%ticket-state ticket) :queued)
+           (%enqueue run (list :message message ticket)))
+          (t (%enqueue run (list :message message)))))
   nil)
 
 (defun ui-call (function &key (run *ui*) wait)

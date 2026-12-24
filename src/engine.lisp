@@ -9,9 +9,12 @@
 ;;; as ui-protocol/headless) calls to drive it. Names marked "UI thread"
 ;;; signal UI-WRONG-THREAD elsewhere.
 ;;;
-;;; (make-ui-run program backend) -> a UI-RUN in state :NEW whose UI thread is
-;;;   the calling thread. RUN-UI makes its own; a driver that does not block
-;;;   in BACKEND-RUN-LOOP (headless MAKE-HEADLESS-UI) makes one with this.
+;;; (make-ui-run program backend &key name agent-access) -> a UI-RUN in state
+;;;   :NEW whose UI thread is the calling thread. RUN-UI makes its own; a
+;;;   driver that does not block in BACKEND-RUN-LOOP (headless
+;;;   MAKE-HEADLESS-UI) makes one with this. NAME and AGENT-ACCESS as for
+;;;   RUN-UI (src/run.lisp): the name is fixed, and checked against the live
+;;;   runs, here; (ui-run-name run) and (ui-run-agent-access run) read them.
 ;;; (ui-run-start run) -> RUN. UI thread. BACKEND-START, UI-INIT and its
 ;;;   command, the first mount (view, reconcile, ops, BACKEND-COMMIT,
 ;;;   post-commit commands, subscriptions). Does not process the queue.
@@ -44,9 +47,9 @@
 ;;; a toolkit loop exits either way. RUN-UI calls BACKEND-STOP once on every
 ;;; exit path.
 
-(defun make-ui-run (program backend)
+(defun make-ui-run (program backend &key name (agent-access :read))
   (check-type backend ui-backend)
-  (%make-run program backend))
+  (%make-run program backend :name name :agent-access agent-access))
 
 (defun ui-run-start (run)
   (check-ui-thread run 'ui-run-start)
