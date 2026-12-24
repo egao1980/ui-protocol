@@ -226,3 +226,130 @@ the condition) or :timeout (the thread is destroyed)."
 (define-condition test-failure (error) ((tag :initarg :tag :initform nil :reader tag)))
 
 (defvar *zero* 0d0 "A zero the compiler cannot fold.")
+
+;;; ---- Slice UA: agent access (.team-solve/task.md) ----
+
+(defvar *agent-run-counter* 0)
+
+(defun unique-run-name (prefix)
+  "A run name no other test uses."
+  (format nil "ua-~A-~D" prefix (incf *agent-run-counter*)))
+
+(defun agent-mount (program &key (access :act) backend name)
+  "A headless run of PROGRAM with :AGENT-ACCESS ACCESS (default :act)."
+  (apply #'make-headless-ui program
+         :backend (or backend (make-instance 'headless-backend))
+         :agent-access access
+         (when name (list :name name))))
+
+(defun call-with-agent-run (function program &rest keys &key access backend name)
+  "AGENT-MOUNT, FUNCTION on the run, and UI-STOP on every exit path."
+  (declare (ignore access backend name))
+  (let ((run (apply #'agent-mount program keys)))
+    (unwind-protect (funcall function run)
+      (ui-stop run))))
+
+(defmacro with-agent-run ((var program &rest keys) &body body)
+  "BODY with VAR bound to a headless run (AGENT-MOUNT's KEYS) that is always stopped."
+  `(call-with-agent-run (lambda (,var) (declare (ignorable ,var)) ,@body) ,program ,@keys))
+
+(defun wait-until (predicate &key (timeout 5))
+  "Poll PREDICATE every 10 ms -> its true value, or NIL after TIMEOUT seconds (real time)."
+  (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
+    (loop
+      (let ((value (funcall predicate)))
+        (when value (return value)))
+      (when (> (get-internal-real-time) deadline) (return nil))
+      (sleep 0.01))))
+
+(defclass collector ()
+  ((lock :initform (bt:make-lock "collector"))
+   (items :initform nil))
+  (:documentation "A thread-safe list: watchers run off the UI thread."))
+
+(defun collector-add (collector item)
+  (bt:with-lock-held ((slot-value collector 'lock))
+    (push item (slot-value collector 'items)))
+  item)
+
+(defun collector-items (collector)
+  "The items added so far, oldest first (a fresh list)."
+  (bt:with-lock-held ((slot-value collector 'lock))
+    (reverse (slot-value collector 'items))))
+
+(defun plist-same-p (a b)
+  "True when the plists A and B hold the same keys with EQUAL values, in any order."
+  (and (= (length a) (length b))
+       (loop for (key value) on a by #'cddr
+             always (equal value (getf b key '%missing)))))
+
+(defun refusal (thunk)
+  "Call THUNK -> the UI-NOT-ACTIONABLE it signals; (values NIL result) when it returns."
+  (handler-case (values nil (funcall thunk))
+    (ui-not-actionable (c) c)))
+
+(defun refusal-facts (condition)
+  "(reason action key-path) of a UI-NOT-ACTIONABLE; NIL for NIL."
+  (and condition
+       (list (ui-error-reason condition) (ui-error-action condition)
+             (ui-error-key-path condition))))
+
+;;; The log: a log-protocol backend that keeps what it is given.
+
+(defclass capture-log-backend (stack-log:log-backend)
+  ((records :initform nil :accessor capture-log-records)))
+
+(defmethod stack-log:backend-log ((backend capture-log-backend) level logger-name message
+                                  &key fields layout format)
+  (declare (ignore logger-name layout format))
+  (push (list level message (copy-list fields)) (capture-log-records backend)))
+
+(defun captured-log (thunk)
+  "Call THUNK with log-protocol bound to a capture backend (synchronous, level :info, no
+filters, no context) -> the records (level message fields), oldest first."
+  (let ((backend (make-instance 'capture-log-backend)))
+    (let ((stack-log:*log-backend* backend)
+          (stack-log:*log-async* nil)
+          (stack-log:*log-level* :info)
+          (stack-log:*log-filters* nil)
+          (stack-log:*log-context* nil))
+      (funcall thunk))
+    (reverse (capture-log-records backend))))
+
+(defun agent-log-lines (records)
+  "The records of the agent log: message \"ui-act\" or \"ui-act refused\"."
+  (remove-if-not (lambda (record)
+                   (member (second record) '("ui-act" "ui-act refused") :test #'equal))
+                 records))
+
+;;; A run on its own UI thread (RUN-UI), for the off-UI-thread tests.
+
+(defun call-with-threaded-run (view function &key name (agent-access :read) update)
+  "RUN-UI, on a new thread, of a TEST-PROGRAM with VIEW (and UPDATE) on a headless
+backend, made with NAME and AGENT-ACCESS. Once the run is live FUNCTION is called on this
+thread with the run. The run is stopped and its thread ended on every exit path; an
+error RUN-UI signalled is signalled again here."
+  (let* ((captured nil)
+         (failure nil)
+         (program (make-program :update update
+                                :view (lambda (model)
+                                        (setf captured *ui*)
+                                        (funcall view model))))
+         (thread (bt:make-thread
+                  (lambda ()
+                    (handler-case
+                        (run-ui program :backend (make-instance 'headless-backend)
+                                        :name name :agent-access agent-access)
+                      (error (c) (setf failure c))))
+                  :name "ui-protocol agent test run")))
+    (unwind-protect
+         (progn
+           (wait-until (lambda () (or failure (and captured (ui-run-live-p captured)))))
+           (when failure (error failure))
+           (unless (and captured (ui-run-live-p captured))
+             (error "the run on the other thread did not start"))
+           (funcall function captured))
+      (when (and captured (ui-run-live-p captured))
+        (ignore-errors (ui-stop captured)))
+      (unless (wait-until (lambda () (not (bt:thread-alive-p thread))))
+        (ignore-errors (bt:destroy-thread thread))))))

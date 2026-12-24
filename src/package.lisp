@@ -57,15 +57,29 @@
    #:ui-run-live-p #:ui-run-state #:ui-run-ui-thread #:check-ui-thread #:ui-handle-key
    ;; FFI and threads
    #:with-toolkit-float-traps #:ui-main-thread-p
+   ;; agent access (src/agent.lisp)
+   #:node-role #:node-name #:node-actions
+   #:ui-tree #:ui-tree-text #:ui-find
+   #:ui-act #:backend-perform
+   #:ui-wait-for #:backend-wait
+   #:ui-watch #:ui-unwatch
+   #:ui-runs #:find-ui-run #:ui-run-name #:ui-run-agent-access
+   #:agent-access-policy #:ui-path-string
+   #:ui-capture #:backend-capture
+   #:*ui-event-origin* #:*ui-agent*
    ;; conditions
    #:ui-error #:ui-tree-error #:ui-duplicate-key #:ui-unsupported-node
    #:ui-update-error #:ui-view-error #:ui-backend-error #:ui-wrong-thread
    #:ui-not-main-thread #:ui-no-backend
+   #:ui-not-actionable #:ui-action-needs-approval #:ui-wait-timeout
    #:ui-error-message #:ui-error-node #:ui-error-reason #:ui-error-key-path #:ui-error-key
    #:ui-error-backend #:ui-error-program #:ui-error-ui-message #:ui-error-model
    #:ui-error-cause #:ui-error-operation #:ui-error-thread #:ui-error-expected
+   #:ui-error-action #:ui-error-payload #:ui-error-decision #:ui-error-run
+   #:ui-error-spec #:ui-error-seconds
    ;; restarts (CLHS CONTINUE and USE-VALUE are used as they are)
    #:use-positions #:use-placeholder #:skip-node #:retry-message #:skip-message
-   #:retry-view #:use-previous-view #:abort-run #:run-on-main-thread))
+   #:retry-view #:use-previous-view #:abort-run #:run-on-main-thread
+   #:skip-action #:approve #:deny))
 
 (in-package #:ui-protocol)

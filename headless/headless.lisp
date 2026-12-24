@@ -27,8 +27,16 @@
 ;;; spinning) for UI-CALL / UI-SEND from other threads; the clock never moves
 ;;; by itself.
 ;;;
-;;; (make-headless-ui program &key backend) -> a UI-RUN whose UI thread is the
-;;;   calling thread. BACKEND defaults to a fresh HEADLESS-BACKEND. Runs
+;;; Agent access: BACKEND-PERFORM puts the reported value into the native
+;;; state as UI-FIRE does, then calls the next method (:FOCUS is recorded as
+;;; HEADLESS-FOCUS through BACKEND-FOCUS). BACKEND-WAIT moves the virtual
+;;; clock: nothing passes while something is queued; else the next scheduled
+;;; thunk due within SECONDS runs with the clock at its due time; else the
+;;; clock advances by SECONDS. No :CAPTURE capability.
+;;;
+;;; (make-headless-ui program &key backend name agent-access) -> a UI-RUN
+;;;   whose UI thread is the calling thread. NAME and AGENT-ACCESS as for
+;;;   STACK-UI:MAKE-UI-RUN. BACKEND defaults to a fresh HEADLESS-BACKEND. Runs
 ;;;   BACKEND-START, UI-INIT and its command, and the first mount (view,
 ;;;   reconcile, ops, commit, post-commit commands, subscriptions). It does
 ;;;   not process the queue: messages queued so far wait for UI-STEP.
@@ -209,8 +217,9 @@ token thunk) entries."))
       (error 'stack-ui:ui-error :message (format nil "~S is not a headless run" run)))
     b))
 
-(defun make-headless-ui (program &key backend)
-  (let ((run (stack-ui:make-ui-run program (or backend (make-instance 'headless-backend)))))
+(defun make-headless-ui (program &key backend name (agent-access :read))
+  (let ((run (stack-ui:make-ui-run program (or backend (make-instance 'headless-backend))
+                                   :name name :agent-access agent-access)))
     (stack-ui:ui-run-start run)
     run))
 
@@ -245,6 +254,18 @@ token thunk) entries."))
       (walk handle))
     (nreverse fields)))
 
+(defun %take-value (b handle event payload)
+  "Like a native control: HANDLE's native state takes the value EVENT reports
+(:change -> :value, checkbox :checked; :toggle -> :open; :select -> :active)."
+  (let ((entry (gethash handle (%native b))))
+    (when (and entry payload)
+      (let* ((prop (case event
+                     (:change (if (%checkbox-class-p (first entry)) :checked :value))
+                     (:toggle :open)
+                     (:select :active)))
+             (cell (and prop (assoc prop (second entry)))))
+        (when cell (setf (cdr cell) (first payload)))))))
+
 (defun ui-fire (run key-path event &rest payload)
   (stack-ui:check-ui-thread run 'ui-fire)
   (let* ((b (%backend-of run))
@@ -258,13 +279,7 @@ token thunk) entries."))
              (entry (gethash handle native))
              (class (first entry)))
         ;; like a native control: the native state takes the value first
-        (when (and entry payload)
-          (let* ((prop (case event
-                         (:change (if (%checkbox-class-p class) :checked :value))
-                         (:toggle :open)
-                         (:select :active)))
-                 (cell (and prop (assoc prop (second entry)))))
-            (when cell (setf (cdr cell) (first payload)))))
+        (%take-value b handle event payload)
         (when (and entry (null payload) (eq event :submit))
           (cond ((and (find-class class nil) (subtypep class 'canvas:form))
                  (setf payload (list (%form-fields native handle))))
@@ -315,6 +330,28 @@ token thunk) entries."))
              (stack-ui:ui-run-step run 'ui-advance))
     (setf (%clock b) target)
     nil))
+
+;;; ---- agent access (ui-protocol src/agent.lisp) ----
+
+(defmethod stack-ui:backend-perform ((b headless-backend) handle action payload)
+  ;; An agent action drives the same path as the matching UI-FIRE: the native
+  ;; state takes the value, then the default method dispatches (:FOCUS: it
+  ;; calls BACKEND-FOCUS, which records HEADLESS-FOCUS).
+  (%take-value b handle action payload)
+  (call-next-method))
+
+(defmethod stack-ui:backend-wait ((b headless-backend) run seconds)
+  ;; Virtual time: nothing passes while something is queued; else the next
+  ;; timer due within SECONDS runs (clock at its due time); else the clock
+  ;; moves by SECONDS.
+  (cond ((stack-ui:ui-run-wait run 0) t)
+        (t (let ((timer (%next-timer b (+ (%clock b) seconds))))
+             (cond (timer
+                    (setf (%clock b) (first timer))
+                    (funcall (fourth timer))
+                    t)
+                   (t (incf (%clock b) seconds)
+                      nil))))))
 
 (defun ui-quit-p (run)
   (eq (stack-ui:ui-run-state run) :done))

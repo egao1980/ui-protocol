@@ -31,7 +31,8 @@
 ;;;   a number, a string, a character, or a proper list of those (nested lists
 ;;;   allowed); a function or any other object -> :handler;
 ;;; - :A11Y is a plist of :LABEL (string) :DESCRIPTION (string) :LIVE
-;;;   (:POLITE / :ASSERTIVE / NIL) :HIDDEN (boolean) -> else :a11y;
+;;;   (:POLITE / :ASSERTIVE / NIL) :HIDDEN :SECRET :MERGE (booleans; :SECRET
+;;;   and :MERGE are read by agent access, src/agent.lisp) -> else :a11y;
 ;;; - the window-level checks listed with each class below -> the reason given.
 ;;; ui TABS needs no :ID (canvas's tab-button target); canvas's other tabs
 ;;; checks apply (non-empty, string keys, unique, ACTIVE among them).
@@ -302,7 +303,8 @@
           do (case key
                ((:label :description) (unless (or (null value) (stringp value)) (bad)))
                (:live (unless (member value '(nil :polite :assertive)) (bad)))
-               (:hidden (unless (member value '(nil t)) (bad)))
+               ;; :secret and :merge: agent access (src/agent.lisp)
+               ((:hidden :secret :merge) (unless (member value '(nil t)) (bad)))
                (t (bad))))
     a11y))
 

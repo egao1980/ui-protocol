@@ -1,0 +1,804 @@
+(in-package #:ui-protocol)
+
+;;; Agent access (slice UA; brief: "Agent access").
+;;;
+;;; An agent reads the mounted tree of a running program as plain data and
+;;; drives it by key path, on any backend, under a policy. Everything here is
+;;; built on the mirror (src/reconcile.lisp), UI-DISPATCH and the run engine
+;;; (src/run.lisp: tickets, commit reports, the watch hub, the registry).
+;;;
+;;; Threads: every public function is safe from any thread. What reads or
+;;; changes the mirror runs on the run's UI thread through UI-CALL with :WAIT T
+;;; (at once when the caller is the UI thread) and returns facts as data; every
+;;; condition is signalled, the policy is evaluated and the log is written in
+;;; the calling thread, so the caller's handlers, restarts and bindings
+;;; (*UI-AGENT*, log-protocol's) apply.
+;;;
+;;; Run designator (the :RUN argument): a UI-RUN, or the name of a live run
+;;; (none: UI-ERROR). Default: *UI* when it is a run, else the only live run,
+;;; else UI-ERROR.
+;;;
+;;; (node-role node) (node-name node) (node-actions node): the node as written.
+;;; (ui-tree &key run root depth) -> the agent nodes of the roots, or the agent
+;;;   node at ROOT. An agent node is a plist, keys in this order: :role, :name
+;;;   (when there is one), :class, :path, the state, :actions (always),
+;;;   :children or (when DEPTH cut them off) :child-count.
+;;; (ui-tree-text tree) -> the outline, one line per node.
+;;; (ui-find &key run role name class within) -> key paths, in tree order.
+;;; (ui-act key-path action &key value run) -> (:ops N :changed (...) :closed
+;;;   (...)), the commit of the action. Steps: actionable? (UI-NOT-ACTIONABLE:
+;;;   :missing, :hidden, :disabled, :no-handler), allowed? (the policy; :denied),
+;;;   the log, BACKEND-PERFORM, the batch. Restarts: SKIP-ACTION (-> NIL),
+;;;   USE-VALUE (another key path, from the first step).
+;;; (ui-wait-for spec &key run (timeout 10)) -> the matching key paths, or
+;;;   UI-WAIT-TIMEOUT. On the UI thread it drives the run and lets time pass
+;;;   with BACKEND-WAIT; elsewhere it checks after each commit, in real time.
+;;; (ui-watch function &key run) -> token; (ui-unwatch token) -> true when the
+;;;   watch was active. FUNCTION gets each commit plist that has ops, off the UI
+;;;   thread, in commit order.
+;;; (ui-runs) (find-ui-run name) (ui-run-name run) (ui-run-agent-access run).
+;;; (agent-access-policy level) (ui-path-string key-path).
+;;; (ui-capture key-path &key run) -> what BACKEND-CAPTURE returns.
+;;;
+;;; Access: one STACK-POLICY:EVALUATE-POLICY call per check. Action "read" or
+;;; the action's name in lower case; resource the key path as a string (none
+;;; for a read without a root); context (run "<name>") and, when a node is
+;;; mounted there, (role <role>). :PERMIT goes on; :ASK signals
+;;; UI-ACTION-NEEDS-APPROVAL (restarts APPROVE, DENY; unhandled: refused);
+;;; anything else refuses: UI-NOT-ACTIONABLE with reason :denied.
+
+;;; ---- Roles ----
+
+(defgeneric node-role (node)
+  (:documentation "The role of NODE (a UI-NODE, a plain canvas component, a
+plain chart, a raw html node) as a keyword, ARIA names. Anything without a
+role of its own is a :GROUP.")
+  (:method (node)
+    (declare (ignore node))
+    :group))
+
+(macrolet ((define-roles (&rest table)
+             `(progn
+                ,@(loop for (role . classes) in table
+                        append (loop for class in classes
+                                     collect `(defmethod node-role ((node ,class))
+                                                ,role))))))
+  (define-roles
+    (:window window)
+    (:dialog dialog file-chooser)
+    (:alert alert)
+    (:button tray button canvas:submit-button)
+    (:menubar menu-bar)
+    (:menu menu)
+    (:menuitem menu-item)
+    (:separator menu-separator)
+    (:textbox canvas:text-input canvas:textarea canvas:date-input)
+    (:spinbutton canvas:number-input)
+    (:checkbox canvas:checkbox)
+    (:combobox canvas:select-input)
+    (:tablist canvas:tabs)
+    (:table canvas:table)
+    (:form canvas:form)
+    (:list canvas:kv-list)
+    (:status canvas:badge)
+    (:code canvas:code-block)
+    (:text text)
+    (:image canvas:chart drawing-view)))
+
+;;; ---- Names ----
+
+(defun %non-empty (value)
+  (and (stringp value) (plusp (length value)) value))
+
+(defun %written-a11y (node)
+  (and (typep node 'ui-node) (node-a11y node)))
+
+(defgeneric node-name (node)
+  (:documentation "The accessible name of NODE, a non-empty string, or NIL: its
+:A11Y :LABEL, else what its class shows as a name (label, title, summary,
+legend, caption, tooltip, text).")
+  (:method (node)
+    (declare (ignore node))
+    nil)
+  (:method :around (node)
+    (or (%non-empty (getf (%written-a11y node) :label))
+        (%non-empty (call-next-method)))))
+
+(macrolet ((define-names (&rest table)
+             `(progn
+                ,@(loop for (reader . classes) in table
+                        append (loop for class in classes
+                                     collect `(defmethod node-name ((node ,class))
+                                                (,reader node)))))))
+  (define-names
+    (button-label button)
+    (canvas:submit-label canvas:submit-button)
+    (menu-label menu)
+    (menu-item-label menu-item)
+    (canvas:input-label canvas:input-component)
+    (window-title window)
+    (dialog-title dialog)
+    (file-chooser-title file-chooser)
+    (canvas:card-title canvas:card)
+    (canvas:chart-title canvas:chart)
+    (canvas:details-summary canvas:details)
+    (canvas:fieldset-legend canvas:fieldset)
+    (canvas:table-caption canvas:table)
+    (tray-tooltip tray)
+    (text-string text)
+    (canvas:badge-text canvas:badge)))
+
+(defmethod node-name ((node alert))
+  (or (%non-empty (alert-title node)) (alert-text node)))
+
+;;; ---- Actions ----
+
+(defparameter +agent-actions+
+  '(:click :change :toggle :select :sort :page :activate :submit :choose :cancel
+    :dismiss :close :focus)
+  "The agent actions, in the order NODE-ACTIONS lists them.")
+
+(defparameter +valued-actions+
+  '(:change :toggle :select :sort :page :activate :choose :dismiss)
+  "The actions whose payload is (VALUE).")
+
+(defgeneric %focusable-p (node)
+  (:documentation "Does NODE take the keyboard focus (the :FOCUS action)?")
+  (:method (node)
+    (declare (ignore node))
+    nil))
+
+(macrolet ((define-focusable (&rest classes)
+             `(progn
+                ,@(loop for class in classes
+                        collect `(defmethod %focusable-p ((node ,class)) t)))))
+  (define-focusable button canvas:submit-button canvas:text-input canvas:textarea
+    canvas:number-input canvas:date-input canvas:checkbox canvas:select-input))
+
+(defun %actions (node sole-window)
+  "The actions NODE's handlers and class give, whatever its enabled, visible and
+hidden state. SOLE-WINDOW: closing NODE quits the run, so it takes :CLOSE."
+  (loop for action in +agent-actions+
+        when (case action
+               (:dismiss (and (typep node 'alert) (some #'cdr (alert-buttons node))))
+               (:focus (%focusable-p node))
+               (:close (or (node-handler node :close) sole-window))
+               (t (node-handler node action)))
+          collect action))
+
+(defgeneric node-actions (node)
+  (:documentation "A fresh list of the agent actions NODE takes as written, in
+the order of +AGENT-ACTIONS+. NIL for a node that is disabled, invisible or
+hidden from agents (:A11Y :HIDDEN).")
+  (:method (node)
+    (let ((ui (typep node 'ui-node)))
+      (and (or (not ui) (and (node-enabled-p node) (node-visible-p node)))
+           (not (getf (%written-a11y node) :hidden))
+           (%actions node nil)))))
+
+;;; ---- The mounted tree, as agents see it ----
+
+(defun %mnode-a11y (mnode)
+  (cdr (assoc :a11y (mnode-props mnode))))
+
+(defun %mnode-flag (mirror mnode prop)
+  "MNODE's current :ENABLED or :VISIBLE; true for a node without that prop."
+  (or (null (assoc prop (mnode-props mnode)))
+      (and (%current-prop mirror mnode prop) t)))
+
+(defun %mnode-on-p (mirror mnode)
+  (and (%mnode-flag mirror mnode :enabled) (%mnode-flag mirror mnode :visible)))
+
+(defun %locate (mirror key-path)
+  "-> (values mnode ancestors): the node mounted at KEY-PATH and the nodes above
+it, root first; NIL when nothing is mounted there."
+  (when (and mirror key-path)
+    (let ((nodes (mirror-roots mirror))
+          (chain '()))
+      (dolist (key key-path)
+        (let ((mnode (find key nodes :key #'mnode-key :test #'equal)))
+          (unless mnode
+            (return-from %locate nil))
+          (push mnode chain)
+          (setf nodes (mnode-children mnode))))
+      (values (first chain) (reverse (rest chain))))))
+
+(defun %concealed-p (mnode ancestors)
+  "Is MNODE out of the agent tree: :A11Y :HIDDEN (self or ancestor), or below a
+:MERGE node?"
+  (or (getf (%mnode-a11y mnode) :hidden)
+      (some (lambda (ancestor)
+              (let ((a11y (%mnode-a11y ancestor)))
+                (or (getf a11y :hidden) (getf a11y :merge))))
+            ancestors)))
+
+(defun %agent-children (mnode)
+  (remove-if (lambda (child) (getf (%mnode-a11y child) :hidden))
+             (mnode-children mnode)))
+
+(defun %actions-now (mirror mnode off)
+  "MNODE's actions right now. OFF: an ancestor is disabled or invisible."
+  (let ((node (mnode-node mnode)))
+    (and (not off)
+         (%mnode-on-p mirror mnode)
+         (not (getf (%mnode-a11y mnode) :hidden))
+         (%actions node (and (typep node 'window)
+                             (%only-window-root-p mirror mnode))))))
+
+(defun %merged-names (mnode)
+  "The names of the agent nodes below MNODE, in tree order."
+  (loop for child in (%agent-children mnode)
+        for merged = (getf (%mnode-a11y child) :merge)
+        for name = (node-name (mnode-node child))
+        append (cond (name (list name))
+                     (merged (%merged-names child)))
+        unless merged
+          append (%merged-names child)))
+
+(defun %agent-name (mnode)
+  (or (node-name (mnode-node mnode))
+      (and (getf (%mnode-a11y mnode) :merge)
+           (let ((names (%merged-names mnode)))
+             (and names (format nil "~{~A~^ ~}" names))))))
+
+;;; The state keys per class, from the mirror's current props. GET: prop ->
+;;; current value. SECRET: the node's :A11Y has :SECRET.
+
+(defun %present (&rest plist)
+  "PLIST without the keys whose value is NIL (a fresh list)."
+  (loop for (key value) on plist by #'cddr
+        when value
+          append (list key value)))
+
+(defun %value-state (get secret)
+  (let ((value (funcall get :value)))
+    (and value (list :value (if secret :redacted value)))))
+
+(defun %validity-state (get)
+  (%present :required (and (funcall get :required) t)
+            :error (funcall get :error)))
+
+(defgeneric %node-state (node get secret)
+  (:documentation "The state part of NODE's agent node (a fresh plist).")
+  (:method (node get secret)
+    (declare (ignore node get secret))
+    nil))
+
+(macrolet ((define-text-inputs (&rest classes)
+             `(progn
+                ,@(loop for class in classes
+                        collect `(defmethod %node-state ((node ,class) get secret)
+                                   (append (%value-state get secret)
+                                           (%validity-state get)))))))
+  (define-text-inputs canvas:text-input canvas:textarea canvas:number-input
+    canvas:date-input))
+
+(defmethod %node-state ((node canvas:select-input) get secret)
+  (append (%value-state get secret)
+          (%present :options (funcall get :options))
+          (%validity-state get)))
+
+(defmethod %node-state ((node canvas:checkbox) get secret)
+  (declare (ignore secret))
+  (%present :checked (and (funcall get :checked) t)
+            :error (funcall get :error)))
+
+(defmethod %node-state ((node menu-item) get secret)
+  (declare (ignore secret))
+  (%present :checked (and (funcall get :checked) t)))
+
+(defmethod %node-state ((node canvas:details) get secret)
+  (declare (ignore secret))
+  (%present :open (and (funcall get :open) t)))
+
+(defmethod %node-state ((node canvas:tabs) get secret)
+  (declare (ignore secret))
+  (%present :active (funcall get :active) :options (funcall get :tabs)))
+
+(defmethod %node-state ((node alert) get secret)
+  (declare (ignore secret))
+  (let ((text (funcall get :text)))
+    (%present :options (mapcar #'car (funcall get :buttons))
+              :text (and (not (equal text (node-name node))) text))))
+
+(defmethod %node-state ((node canvas:code-block) get secret)
+  (declare (ignore secret))
+  (%present :text (funcall get :text)))
+
+(defmethod %node-state ((node canvas:kv-list) get secret)
+  (declare (ignore secret))
+  (%present :pairs (funcall get :pairs)))
+
+(defmethod %node-state ((node canvas:table) get secret)
+  (declare (ignore secret))
+  (%present :columns (funcall get :columns) :rows (funcall get :rows)
+            :sort (funcall get :sort) :page (funcall get :page)
+            :page-count (funcall get :page-count)))
+
+(defmethod %node-state ((node file-chooser) get secret)
+  (declare (ignore secret))
+  (list* :mode (funcall get :mode)
+         (%present :multiple (and (funcall get :multiple) t))))
+
+(defun %agent-node (mirror mnode path depth off)
+  "MNODE's agent node. PATH: its key path (fresh). DEPTH: NIL, or the levels of
+children to show. OFF: an ancestor is disabled or invisible."
+  (let* ((node (mnode-node mnode))
+         (a11y (%mnode-a11y mnode))
+         (enabled (%mnode-flag mirror mnode :enabled))
+         (visible (%mnode-flag mirror mnode :visible))
+         (name (%agent-name mnode))
+         (children (and (not (getf a11y :merge)) (%agent-children mnode))))
+    (append (list :role (node-role node))
+            (and name (list :name name))
+            (list :class (mnode-class mnode) :path path)
+            (%node-state node (lambda (prop) (%current-prop mirror mnode prop))
+                         (getf a11y :secret))
+            (and (not enabled) (list :enabled nil))
+            (and (not visible) (list :visible nil))
+            (list :actions (%actions-now mirror mnode off))
+            (cond ((null children) nil)
+                  ((eql depth 0) (list :child-count (length children)))
+                  (t (list :children
+                           (loop with below = (or off (not enabled) (not visible))
+                                 for child in children
+                                 collect (%agent-node mirror child
+                                                      (append path (list (mnode-key child)))
+                                                      (and depth (1- depth))
+                                                      below))))))))
+
+(defun %not-actionable (run action key-path reason &key payload decision)
+  (error 'ui-not-actionable :run run :action action :key-path key-path :reason reason
+                            :payload payload :decision decision))
+
+(defun %read-tree (run root depth)
+  "UI thread: the agent nodes of the roots (a list), or the one at ROOT."
+  (let ((mirror (%run-mirror run)))
+    (if root
+        (multiple-value-bind (mnode ancestors) (%locate mirror root)
+          (cond ((null mnode) (%not-actionable run :read root :missing))
+                ((%concealed-p mnode ancestors) (%not-actionable run :read root :hidden))
+                (t (%agent-node mirror mnode (copy-list root) depth
+                                (notevery (lambda (ancestor) (%mnode-on-p mirror ancestor))
+                                          ancestors)))))
+        (loop for mnode in (and mirror (mirror-roots mirror))
+              unless (getf (%mnode-a11y mnode) :hidden)
+                collect (%agent-node mirror mnode (list (mnode-key mnode)) depth nil)))))
+
+(defun %role-at (run key-path)
+  "UI thread: the role of the node mounted at KEY-PATH, or NIL."
+  (let ((mnode (%locate (%run-mirror run) key-path)))
+    (and mnode (node-role (mnode-node mnode)))))
+
+(defun %name-matches-p (criterion name)
+  (and name
+       (if (stringp criterion)
+           (string= criterion name)
+           (search (second criterion) name :test #'char-equal))))
+
+(defun %find (run role name class within)
+  "UI thread: the key paths of the agent nodes that match, in tree order."
+  (let ((paths '()))
+    (labels ((walk (agent-node)
+               (when (and (or (null role) (eq role (getf agent-node :role)))
+                          (or (null name) (%name-matches-p name (getf agent-node :name)))
+                          (or (null class) (subtypep (getf agent-node :class) class)))
+                 (push (getf agent-node :path) paths))
+               (mapc #'walk (getf agent-node :children))))
+      (if within
+          (walk (%read-tree run within nil))
+          (mapc #'walk (%read-tree run nil nil))))
+    (nreverse paths)))
+
+;;; ---- Runs ----
+
+(defun find-ui-run (name)
+  "The live run named NAME (a string), or NIL. Any thread."
+  (check-type name string)
+  (%find-live-run name))
+
+(defun %run-title (run)
+  (let* ((mirror (%run-mirror run))
+         (window (and mirror
+                      (find-if (lambda (root) (typep (mnode-node root) 'window))
+                               (mirror-roots mirror)))))
+    (and window (%current-prop mirror window :title))))
+
+(defun ui-runs ()
+  "A fresh list, in start order, of one plist per live run: (:name :title
+:backend :state :access). Any thread."
+  (loop for run in (%live-runs)
+        for access = (ui-run-agent-access run)
+        collect (list :name (ui-run-name run)
+                      :title (%run-title run)
+                      :backend (class-name (class-of (ui-run-backend run)))
+                      :state :running
+                      :access (if (keywordp access) access :policy))))
+
+(defun %designated-run (run)
+  "RUN (a run designator, file header) -> the run."
+  (etypecase run
+    (ui-run run)
+    (string (or (%find-live-run run)
+                (error 'ui-error :message (format nil "no live run is named ~S" run))))
+    (null (if (typep *ui* 'ui-run)
+              *ui*
+              (let ((live (%live-runs)))
+                (if (and live (null (rest live)))
+                    (first live)
+                    (error 'ui-error
+                           :message (format nil "no run was given and *UI* is not one; ~
+                                                 ~D runs are live"
+                                            (length live)))))))))
+
+(defun %on-ui-thread (run function)
+  "FUNCTION on RUN's UI thread -> its values; its errors are signalled here."
+  (ui-call function :run run :wait t))
+
+;;; ---- Access ----
+
+(defparameter +agent-access-none+
+  (stack-policy:make-policy :name "ui-agent-access-none"
+                            :rules '((forbid :id "agent-access-none")))
+  "The policy of :AGENT-ACCESS :NONE: everything is forbidden.")
+
+(defparameter +agent-access-read+
+  (stack-policy:make-policy :name "ui-agent-access-read"
+                            :rules '((permit :id "agent-access-read" :action "read"))
+                            :default '(forbid :id "agent-access-read-only"))
+  "The policy of :AGENT-ACCESS :READ: \"read\" is permitted, the rest forbidden.")
+
+(defparameter +agent-access-act+
+  (stack-policy:make-policy :name "ui-agent-access-act"
+                            :rules '((permit :id "agent-access-act")))
+  "The policy of :AGENT-ACCESS :ACT: everything is permitted.")
+
+(defgeneric agent-access-policy (level)
+  (:documentation "The policy-protocol policy of an :AGENT-ACCESS value: of the
+levels :NONE, :READ and :ACT, or the policy object itself. Anything else is a
+TYPE-ERROR.")
+  (:method ((level (eql :none))) +agent-access-none+)
+  (:method ((level (eql :read))) +agent-access-read+)
+  (:method ((level (eql :act))) +agent-access-act+)
+  (:method ((policy stack-policy:policy)) policy)
+  (:method ((policy stack-policy:layered-policy)) policy)
+  (:method (level)
+    (error 'type-error :datum level
+                       :expected-type '(or (member :none :read :act)
+                                        stack-policy:policy stack-policy:layered-policy))))
+
+(defun %key-text (key)
+  "KEY as UI-TREE-TEXT and UI-PATH-STRING print it."
+  (if (stringp key)
+      key
+      (with-standard-io-syntax
+        (let ((*package* (find-package '#:ui-protocol))
+              (*print-readably* nil))
+          (prin1-to-string key)))))
+
+(defun ui-path-string (key-path)
+  "KEY-PATH as one string, the keys joined with /: the resource of a policy
+request."
+  (check-type key-path list)
+  (format nil "~{~A~^/~}" (mapcar #'%key-text key-path)))
+
+(defun %decide (run action key-path role)
+  "The one policy evaluation of an access check -> the decision. ACTION is the
+request's action string; KEY-PATH NIL: no resource; ROLE NIL: no role fact."
+  (stack-policy:evaluate-policy
+   (agent-access-policy (ui-run-agent-access run))
+   (stack-policy:make-policy-request
+    :action action
+    :resources (and key-path (list (ui-path-string key-path)))
+    :context (list* (list 'run (ui-run-name run))
+                    (and role (list (list 'role role)))))))
+
+(defun %granted-p (run action key-path payload decision)
+  "DECISION's effect -> go on (true) or refuse (NIL). :ASK asks the calling
+thread's handlers: UI-ACTION-NEEDS-APPROVAL with the restarts APPROVE and DENY;
+when no handler takes one, nobody was there to say yes."
+  (case (stack-policy:decision-effect decision)
+    (:permit t)
+    (:ask (restart-case (signal 'ui-action-needs-approval
+                                :run run :action action :key-path key-path
+                                :payload payload :decision decision)
+            (approve ()
+              :report "Approve the action."
+              t)
+            (deny ()
+              :report "Deny the action."
+              nil)))
+    (t nil)))
+
+(defun %check-read (run root)
+  "The access check of a read on ROOT (a key path, or NIL), before the tree is
+looked at: UI-NOT-ACTIONABLE with action :READ and reason :denied when refused."
+  (check-type root list)
+  (let* ((role (and root (%on-ui-thread run (lambda () (%role-at run root)))))
+         (decision (%decide run "read" root role)))
+    (unless (%granted-p run :read root nil decision)
+      (%not-actionable run :read root :denied :decision decision))))
+
+;;; ---- Reading ----
+
+(defun ui-tree (&key run root depth)
+  (check-type depth (or null (integer 0)))
+  (let ((run (%designated-run run)))
+    (%check-read run root)
+    ;; one value: a later slice adds the commit number as the second
+    (values (%on-ui-thread run (lambda () (%read-tree run root depth))))))
+
+(defun ui-find (&key run role name class within)
+  (check-type name (or null string (cons (eql :contains) (cons string null))))
+  (let ((run (%designated-run run)))
+    (%check-read run within)
+    (values (%on-ui-thread run (lambda () (%find run role name class within))))))
+
+(defun ui-tree-text (tree)
+  "TREE (one agent node, or a list of them) as an outline: one line per node,
+two spaces per level: role, name, [key path], = value, (flags)."
+  (with-output-to-string (out)
+    (labels ((text (object)
+               (with-standard-io-syntax
+                   (let ((*package* (find-package '#:ui-protocol))
+                         (*print-readably* nil))
+                     (prin1-to-string object))))
+             (value (agent-node)
+               ;; -> (value) of the first of these keys the plist has, or NIL
+               (loop for (key value) on agent-node by #'cddr
+                     when (member key '(:value :active :text))
+                       collect (cons key value) into found
+                     finally (return (loop for key in '(:value :active :text)
+                                           for entry = (assoc key found)
+                                           when entry
+                                             return (list (cdr entry))))))
+             (flags (agent-node)
+               (let ((cut (getf agent-node :child-count)))
+                 (append (and (getf agent-node :checked) (list "checked"))
+                         (and (getf agent-node :open) (list "open"))
+                         (and (getf agent-node :required) (list "required"))
+                         (and (getf agent-node :error) (list "invalid"))
+                         (and (null (getf agent-node :enabled t)) (list "disabled"))
+                         (and (null (getf agent-node :visible t)) (list "hidden"))
+                         (and cut (list (format nil "~D children not shown" cut))))))
+             (line (agent-node level)
+               (let ((name (getf agent-node :name))
+                     (value (value agent-node)))
+                 (dotimes (i level)
+                   (write-string "  " out))
+                 (format out "~(~A~)~@[ ~A~] [~{~A~^ ~}]~@[ = ~A~]~@[ (~{~A~^, ~})~]~%"
+                         (symbol-name (getf agent-node :role))
+                         (and name (text name))
+                         (mapcar #'%key-text (getf agent-node :path))
+                         (and value (if (eq (first value) :redacted)
+                                        "<redacted>"
+                                        (text (first value))))
+                         (flags agent-node)))
+               (dolist (child (getf agent-node :children))
+                 (line child (1+ level)))))
+      (if (keywordp (first tree))
+          (line tree 0)
+          (dolist (agent-node tree)
+            (line agent-node 0))))))
+
+;;; ---- Acting ----
+
+(defun %form-fields (mirror mnode redact)
+  "The field plist of the input descendants of MNODE (a form), in tree order:
+(intern (string-upcase name) :keyword) -> the current :VALUE (\"\" for NIL); a
+checkbox only when checked. REDACT: :REDACTED for the value of a :SECRET input."
+  (let ((fields '()))
+    (labels ((walk (parent)
+               (dolist (child (mnode-children parent))
+                 (let ((node (mnode-node child)))
+                   (when (and (typep node 'canvas:input-component)
+                              (or (not (typep node 'canvas:checkbox))
+                                  (%current-prop mirror child :checked)))
+                     (push (intern (string-upcase (%current-prop mirror child :name)) :keyword)
+                           fields)
+                     (push (if (and redact (getf (%mnode-a11y child) :secret))
+                               :redacted
+                               (or (%current-prop mirror child :value) ""))
+                           fields)))
+                 (walk child))))
+      (walk mnode))
+    (nreverse fields)))
+
+(defun %payload (mirror mnode action value &key shown)
+  "The payload list BACKEND-PERFORM gets for ACTION on MNODE. SHOWN: the form of
+it for logs and conditions: (:redacted) for a :SECRET node, :REDACTED for a
+form's :SECRET fields."
+  (let* ((node (mnode-node mnode))
+         (payload (cond ((member action +valued-actions+) (list value))
+                        ((not (eq action :submit)) nil)
+                        ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
+                        ((typep node '(or canvas:text-input canvas:textarea))
+                         (list (or (%current-prop mirror mnode :value) ""))))))
+    (if (and shown payload (getf (%mnode-a11y mnode) :secret))
+        (list :redacted)
+        payload)))
+
+(defun %act-reason (mirror mnode ancestors action)
+  "Why ACTION cannot be done to MNODE now, or NIL: :hidden, :disabled,
+:no-handler, checked in that order, ancestors included."
+  (let ((line (append ancestors (list mnode))))
+    (cond ((or (%concealed-p mnode ancestors)
+               (notevery (lambda (m) (%mnode-flag mirror m :visible)) line))
+           :hidden)
+          ((notevery (lambda (m) (%mnode-flag mirror m :enabled)) line)
+           :disabled)
+          ((not (member action (%actions-now mirror mnode nil)))
+           :no-handler))))
+
+(defun %act-facts (run key-path action value)
+  "UI thread, step 1 -> (reason role shown-payload)."
+  (let ((mirror (%run-mirror run)))
+    (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
+      (if mnode
+          (list (%act-reason mirror mnode ancestors action)
+                (node-role (mnode-node mnode))
+                (%payload mirror mnode action value :shown t))
+          (list :missing nil (and (member action +valued-actions+) (list value)))))))
+
+(defun %act-perform (run key-path action value ticket off-thread)
+  "UI thread, steps 4 and 5 -> NIL, or the reason when the node stopped being
+actionable since step 1. With a message queued: outside a batch, run the
+batch here; inside one (a hop from another thread), give TICKET the box its
+caller waits on."
+  (let ((mirror (%run-mirror run)))
+    (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
+      (or (if mnode (%act-reason mirror mnode ancestors action) :missing)
+          (let ((backend (ui-run-backend run))
+                (payload (%payload mirror mnode action value)))
+            (let ((*ui* run)
+                  (*ui-backend* backend)
+                  (*%ticket* ticket))
+              (backend-perform backend (mnode-handle mnode) action payload))
+            (when (eq (%ticket-state ticket) :queued)
+              (cond ((not (eq *%stepping* run))
+                     (%run-step run 'ui-act))
+                    (off-thread
+                     (let ((box (%make-box)))
+                       (setf (%ticket-box ticket) box)
+                       (bt:with-lock-held ((%run-lock run))
+                         (push box (%run-waiters run)))))))
+            nil)))))
+
+(defun %act (run key-path action value agent)
+  "UI-ACT's steps for one key path, in the calling thread."
+  (check-type key-path list)
+  (destructuring-bind (reason role shown)
+      (%on-ui-thread run (lambda () (%act-facts run key-path action value)))
+    (when reason
+      (%not-actionable run action key-path reason :payload shown))
+    (let ((decision (%decide run (string-downcase action) key-path role))
+          (fields (list* :run (ui-run-name run) :key-path key-path :action action
+                         :caller agent (and shown (list :payload shown)))))
+      (unless (%granted-p run action key-path shown decision)
+        (apply #'stack-log:warn "ui-act refused" (append fields (list :reason :denied)))
+        (%not-actionable run action key-path :denied :payload shown :decision decision))
+      (apply #'stack-log:info "ui-act" fields)
+      (let* ((ticket (%make-ticket agent))
+             (off-thread (not (%ui-thread-p run)))
+             (reason (%on-ui-thread
+                      run (lambda ()
+                            (%act-perform run key-path action value ticket off-thread))))
+             (box (%ticket-box ticket)))
+        (cond (reason (%not-actionable run action key-path reason :payload shown))
+              (box (%box-wait box))
+              ((eq (%ticket-state ticket) :done) (%ticket-result ticket))
+              (t (list :ops 0 :changed nil :closed nil)))))))
+
+(defun ui-act (key-path action &key value run)
+  (check-type action symbol)
+  (let ((run (%designated-run run))
+        (agent *ui-agent*))
+    (flet ((mine-p (condition)
+             ;; offered for UI-ACT's own refusals, not for a program's error
+             ;; in the batch this call runs
+             (typep condition '(or null ui-not-actionable))))
+      (loop
+        (restart-case (return (%act run key-path action value agent))
+          (skip-action ()
+            :report "Skip the action: UI-ACT returns NIL."
+            :test mine-p
+            (return nil))
+          (use-value (other)
+            :report "Act on another key path."
+            :interactive (lambda ()
+                           (format *query-io* "Key path (evaluated): ")
+                           (force-output *query-io*)
+                           (list (eval (read *query-io*))))
+            :test mine-p
+            (setf key-path other)))))))
+
+;;; ---- Waiting ----
+
+(defun %wait-timeout (spec seconds)
+  (error 'ui-wait-timeout :spec spec :seconds seconds))
+
+(defun %wait-on-ui-thread (run spec timeout matches)
+  "Drive RUN until MATCHES (a thunk) returns paths; time is the backend's."
+  (when (eq *%stepping* run)
+    (error 'ui-error :message "UI-WAIT-FOR cannot wait inside the run's own batch"))
+  (let* ((backend (ui-run-backend run))
+         (deadline (+ (backend-clock backend) timeout)))
+    (loop
+      (%run-step run 'ui-wait-for)
+      (let ((paths (funcall matches)))
+        (when paths
+          (return paths)))
+      (unless (%run-live-p run)
+        (error 'ui-error :message "the run ended while UI-WAIT-FOR was waiting"))
+      (let ((left (- deadline (backend-clock backend))))
+        (when (<= left 0)
+          (%wait-timeout spec timeout))
+        (let ((*ui* run)
+              (*ui-backend* backend))
+          (backend-wait backend run left))))))
+
+(defun %wait-off-ui-thread (run spec timeout matches)
+  "Check after each of RUN's commits until MATCHES returns paths; real time."
+  (let ((deadline (+ (get-internal-real-time)
+                     (round (* timeout internal-time-units-per-second)))))
+    (loop
+      (let ((box (%make-box)))
+        ;; registered before the check: a commit after it wakes the box
+        (bt:with-lock-held ((%run-lock run))
+          (push box (%run-commit-waiters run)))
+        (unwind-protect
+             (let ((paths (funcall matches)))
+               (when paths
+                 (return paths))
+               (let ((left (/ (- deadline (get-internal-real-time))
+                              internal-time-units-per-second)))
+                 (unless (and (plusp left) (%box-wait-seconds box left))
+                   (%wait-timeout spec timeout))))
+          (bt:with-lock-held ((%run-lock run))
+            (setf (%run-commit-waiters run) (remove box (%run-commit-waiters run)))))))))
+
+(defun ui-wait-for (spec &key run (timeout 10))
+  (check-type timeout (real 0))
+  (let ((run (%designated-run run)))
+    (destructuring-bind (&key role name class within) spec
+      (check-type name (or null string (cons (eql :contains) (cons string null))))
+      (%check-read run within)
+      (flet ((matches ()
+               (%on-ui-thread run (lambda () (%find run role name class within)))))
+        (if (%ui-thread-p run)
+            (%wait-on-ui-thread run spec timeout #'matches)
+            (%wait-off-ui-thread run spec timeout #'matches))))))
+
+;;; ---- Watching ----
+
+(defun ui-watch (function &key run)
+  (check-type function (or function symbol))
+  (let ((run (%designated-run run)))
+    (%check-read run nil)
+    (%hub-add (bt:with-lock-held ((%run-lock run))
+                (or (%run-hub run)
+                    (setf (%run-hub run) (%make-hub))))
+              function)))
+
+(defun ui-unwatch (token)
+  (check-type token %watch)
+  (%hub-remove token))
+
+;;; ---- Screenshots ----
+
+(defun ui-capture (key-path &key run)
+  (let ((run (%designated-run run)))
+    ;; access, then the capability, then the node
+    (%check-read run key-path)
+    (%on-ui-thread
+     run
+     (lambda ()
+       (let ((backend (ui-run-backend run)))
+         (unless (getf (backend-capabilities backend) :capture)
+           (%not-actionable run :capture key-path :unsupported))
+         (let ((mnode (%locate (%run-mirror run) key-path)))
+           (unless mnode
+             (%not-actionable run :capture key-path :missing))
+           (let ((*ui* run)
+                 (*ui-backend* backend))
+             (backend-capture backend (mnode-handle mnode)))))))))

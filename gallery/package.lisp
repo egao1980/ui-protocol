@@ -2,6 +2,7 @@
   (:use #:cl #:stack-ui)
   (:nicknames #:ui-protocol/gallery)
   (:shadowing-import-from #:stack-ui #:every)
-  (:export #:gallery-names #:gallery-program #:gallery-script #:gallery-checks))
+  (:export #:gallery-names #:gallery-program #:gallery-script #:gallery-checks
+           #:gallery-agent-script))
 
 (in-package #:stack-ui-gallery)

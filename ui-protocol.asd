@@ -1,12 +1,16 @@
 (defsystem "ui-protocol"
-  :version "0.2.2"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends (U0)"
+  :version "0.3.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access (U0, UA)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
                (:version "event-protocol" "0.2.2")
+               (:version "policy-protocol" "0.6.1")
+               (:version "log-protocol" "0.1.4")
                "bordeaux-threads"
                "float-features"
+               ;; the weak registry of runs (src/run.lisp)
+               "trivial-garbage"
                (:version "trivial-main-thread" "2.0.1"))
   :pathname "src"
   :serial t
@@ -19,7 +23,8 @@
                (:file "run")
                (:file "engine")
                (:file "threads")
-               (:file "a11y"))
+               (:file "a11y")
+               (:file "agent"))
   :in-order-to ((test-op (test-op "ui-protocol/tests"))))
 
 (defsystem "ui-protocol/headless"
@@ -40,6 +45,7 @@
 
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
+               "policy-protocol" "log-protocol"
                (:version "rove" "0.11.1") "bordeaux-threads" "trivial-main-thread")
   :pathname "tests"
   :serial t
@@ -55,7 +61,11 @@
                (:file "engine-test")
                (:file "conditions-test")
                (:file "a11y-test")
-               (:file "gallery-test"))
+               (:file "gallery-test")
+               (:file "agent-tree-test")
+               (:file "agent-act-test")
+               (:file "agent-policy-test")
+               (:file "agent-watch-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

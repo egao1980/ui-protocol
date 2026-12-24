@@ -33,6 +33,8 @@
 ;;;   thread once, SECONDS later. BACKEND-CANCEL-SCHEDULED backend token.
 ;;; - BACKEND-SUBSCRIBE / BACKEND-UNSUBSCRIBE get :app-event and :shortcut
 ;;;   subscriptions only (EVERY goes through BACKEND-SCHEDULE).
+;;; - Agent access (at the end of this file): BACKEND-PERFORM, BACKEND-WAIT
+;;;   and BACKEND-CAPTURE, with default methods for the first two.
 
 (defclass ui-backend () ()
   (:documentation "Where a ui-protocol run shows its tree: a toolkit, a webview, a recorder."))
@@ -117,3 +119,37 @@ run's lock held.")
   (:method (backend run)
     (declare (ignore backend run))
     nil))
+
+;;; Agent access (slice UA; src/agent.lisp): what UI-ACT, UI-WAIT-FOR and
+;;; UI-CAPTURE ask of a backend. All three are called on the UI thread.
+
+;; *UI* is defined in src/run.lisp, which comes after this file.
+(declaim (special *ui*))
+
+(defgeneric backend-perform (backend handle action payload)
+  (:documentation "UI thread, *UI* bound to the run: do what a user would do to the
+node mounted at HANDLE. ACTION is one of UI-ACT's actions, PAYLOAD a list (NIL,
+or the one value). The default method (on UI-BACKEND): :FOCUS calls
+(BACKEND-FOCUS BACKEND HANDLE); :DISMISS calls (UI-DISPATCH *UI* HANDLE :BUTTON
+LABEL); every other action calls (APPLY #'UI-DISPATCH *UI* HANDLE ACTION
+PAYLOAD), which records the echo. It returns what that call returned. A backend
+specializes it where native state must follow first, then calls the next
+method.")
+  (:method ((backend ui-backend) handle action payload)
+    (case action
+      (:focus (backend-focus backend handle))
+      (:dismiss (ui-dispatch *ui* handle :button (first payload)))
+      (t (apply #'ui-dispatch *ui* handle action payload)))))
+
+(defgeneric backend-wait (backend run seconds)
+  (:documentation "UI thread, between batches: let up to SECONDS pass on the
+backend's clock (BACKEND-CLOCK), returning early (true) when something is
+queued for RUN; NIL when the time passed. Default: (UI-RUN-WAIT RUN SECONDS),
+real time. The headless backend moves its virtual clock instead.")
+  (:method ((backend ui-backend) run seconds)
+    (ui-run-wait run seconds)))
+
+(defgeneric backend-capture (backend handle)
+  (:documentation "UI thread: an image of the node mounted at HANDLE (an
+image-protocol image), for a backend whose BACKEND-CAPABILITIES has :CAPTURE
+true. UI-CAPTURE returns it as it is. No default method."))
