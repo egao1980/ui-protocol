@@ -59,6 +59,33 @@
 ;;;   again before it signals UI-WAIT-TIMEOUT. Off the UI thread it is woken
 ;;;   after each render and reads the tree itself: a waiter does not make the
 ;;;   run compute a commit report (ui-protocol#14).
+;;;
+;;; Slice UR (0.5.0), all additions:
+;;; - (ui-act key-path action &key value run commit saw): with :COMMIT (the
+;;;   commit the agent's read showed) or :SAW (the value it read), the action
+;;;   is judged by the run's event rules before it is performed, as the event
+;;;   it dispatches: from the view :AGENT, by the principal (:agent
+;;;   *UI-AGENT*), whose default stale rule is :if-unchanged (src/rules.lisp
+;;;   header). Judged and performed in one UI-thread call. Without either,
+;;;   UI-ACT is 0.4.0's. :FOCUS dispatches no event and is not judged.
+;;;   Refused :stale: UI-STALE-CHANGE (a UI-NOT-ACTIONABLE; readers
+;;;   UI-STALE-CHANGE-TEXT, -CURRENT, -COMMIT), with the restarts
+;;;     USE-CURRENT  do nothing; UI-ACT returns an empty report
+;;;     REBASE       judge again with the stale rule :rebase (the update
+;;;                  decides)
+;;;     FORCE        perform as :last-wins, when the access policy permits the
+;;;                  action "force" on the node (else :denied)
+;;;   beside SKIP-ACTION and USE-VALUE. REBASE and FORCE are offered once.
+;;;   Refused for another reason: UI-NOT-ACTIONABLE with that reason.
+;;; - (ui-changes-since commit &key run) any thread, a read ("read" on the
+;;;   run) -> (values changes current complete-p): what changed after COMMIT,
+;;;   oldest first, one plist per change: (:commit N :change KIND :path
+;;;   KEY-PATH [:prop PROP] :by PRINCIPALS :views VIEW-IDS). KIND: :set (a
+;;;   prop), :created and :removed (a subtree, by its root; a removed node has
+;;;   the key path it had), :echo (a value a display reported; numbered as
+;;;   the commit being made). Moves are not reported. COMPLETE-P is NIL, and
+;;;   the list empty, when the run no longer keeps every commit after COMMIT:
+;;;   read the tree again.
 
 ;;; ---- Roles ----
 
@@ -654,33 +681,72 @@ form's :SECRET fields."
                 (%payload mirror mnode action value :shown t))
           (list :missing nil (and (member action +valued-actions+) (list value)))))))
 
-(defun %act-perform (run key-path action value ticket off-thread)
-  "UI thread, steps 4 and 5 -> NIL, or the reason when the node stopped being
-actionable since step 1. With a message queued: outside a batch, run the
-batch here; inside one (a hop from another thread), give TICKET the box its
-caller waits on."
+(defun %act-judge (run mnode action payload base agent)
+  "UI thread: the event rules on an agent action that names what it read. BASE:
+a plist of :COMMIT (the commit the agent's read showed), :SAW (the value it
+read) and :FORCED (the stale rule a restart asked for). The action is judged
+as the event it dispatches (BACKEND-PERFORM's default method), from the view
+:AGENT, by the principal (:agent AGENT) -> NIL, or (reason text current).
+:FOCUS dispatches no event and is not judged."
+  (unless (eq action :focus)
+    (let* ((handle (mnode-handle mnode))
+           (name (if (eq action :dismiss) :button action))
+           (payload (if (eq action :dismiss) (list (first payload)) payload))
+           (principal (list :agent agent))
+           (id :act))
+      (%note-principal run principal)
+      (destructuring-bind (&key commit (saw nil saw-p) forced) base
+        (multiple-value-bind (facts target)
+            (apply #'%event-facts run :agent id handle name (or commit (%run-commit run))
+                   payload :author agent :forced forced
+                   (and saw-p (list :saw saw)))
+          (multiple-value-bind (reason rank facts)
+              (%judge run id facts
+                      (lambda ()
+                        (multiple-value-bind (kind message)
+                            (%event-message (%run-mirror run) handle name payload)
+                          (and (eq kind :message)
+                               (%trial run message :agent agent :principal principal)))))
+            (when reason
+              (list reason
+                    (ui-refusal-text reason (%explain-refusal run id reason rank facts) run)
+                    (and target (%shown-value run handle target))))))))))
+
+(defun %act-perform (run key-path action value ticket off-thread &optional base)
+  "UI thread, steps 4 and 5 -> NIL; or the reason (a keyword) when the node
+stopped being actionable since step 1; or, with BASE (UI-ACT's :commit and
+:saw), (reason text current) when the event rules refuse the action: judged
+and performed in one UI-thread call, so nothing changes between the two. With
+a message queued: outside a batch, run the batch here; inside one (a hop from
+another thread), give TICKET the box its caller waits on."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (or (if mnode (%act-reason mirror mnode ancestors action) :missing)
           (let ((backend (ui-run-backend run))
                 (payload (%payload mirror mnode action value)))
-            (let ((*ui* run)
-                  (*ui-backend* backend)
-                  (*%ticket* ticket))
-              (backend-perform backend (mnode-handle mnode) action payload))
-            (when (eq (%ticket-state ticket) :queued)
-              (cond ((not (eq *%stepping* run))
-                     (%run-step run 'ui-act))
-                    (off-thread
-                     (let ((box (%make-box)))
-                       (setf (%ticket-box ticket) box)
-                       (bt:with-lock-held ((%run-lock run))
-                         (push box (%run-waiters run)))))))
-            nil)))))
+            (or (and base (%act-judge run mnode action payload base (%ticket-agent ticket)))
+                (progn
+                  (let ((*ui* run)
+                        (*ui-backend* backend)
+                        (*%ticket* ticket))
+                    (backend-perform backend (mnode-handle mnode) action payload))
+                  (when (eq (%ticket-state ticket) :queued)
+                    (cond ((not (eq *%stepping* run))
+                           (%run-step run 'ui-act))
+                          (off-thread
+                           (let ((box (%make-box)))
+                             (setf (%ticket-box ticket) box)
+                             (bt:with-lock-held ((%run-lock run))
+                               (push box (%run-waiters run)))))))
+                  nil)))))))
 
-(defun %act (run key-path action value agent)
+(defun %act (run key-path action value agent &optional base)
   "UI-ACT's steps for one key path, in the calling thread -> (values plist
-commit): the commit report and the run's commit number after the action."
+commit): the commit report and the run's commit number after the action.
+BASE: NIL, or the plist of :COMMIT and :SAW the caller named: the action is
+then judged by the run's event rules before it is performed (%ACT-JUDGE). A
+:stale refusal is UI-STALE-CHANGE, with the restarts USE-CURRENT, REBASE and
+FORCE; any other is UI-NOT-ACTIONABLE with the rules' reason."
   (check-type key-path list)
   (destructuring-bind (reason role shown)
       (%on-ui-thread run (lambda () (%act-facts run key-path action value)))
@@ -693,30 +759,74 @@ commit): the commit report and the run's commit number after the action."
         (apply #'stack-log:warn "ui-act refused" (append fields (list :reason :denied)))
         (%not-actionable run action key-path :denied :payload shown :decision decision))
       (apply #'stack-log:info "ui-act" fields)
-      (let* ((ticket (%make-ticket agent))
-             (off-thread (not (%ui-thread-p run)))
-             (reason (%on-ui-thread
-                      run (lambda ()
-                            (%act-perform run key-path action value ticket off-thread))))
-             (box (%ticket-box ticket)))
-        (cond (reason (%not-actionable run action key-path reason :payload shown))
-              ;; the ticket holds the commit number of its report
-              (box (let ((plist (%box-wait box)))
-                     (values plist (%ticket-commit ticket))))
-              ((eq (%ticket-state ticket) :done)
-               (values (%ticket-result ticket) (%ticket-commit ticket)))
-              (t (values (list :ops 0 :changed nil :closed nil) (ui-run-commit run))))))))
+      (let ((off-thread (not (%ui-thread-p run)))
+            (forced nil))
+        (loop
+          (let* ((ticket (%make-ticket agent))
+                 (judged (and base (append base (and forced (list :forced forced)))))
+                 (outcome (%on-ui-thread
+                           run (lambda ()
+                                 (%act-perform run key-path action value ticket off-thread
+                                               judged))))
+                 (box (%ticket-box ticket)))
+            (cond ((null outcome)
+                   (return
+                    (cond ;; the ticket holds the commit number of its report
+                      (box (let ((plist (%box-wait box)))
+                             (values plist (%ticket-commit ticket))))
+                      ((eq (%ticket-state ticket) :done)
+                       (values (%ticket-result ticket) (%ticket-commit ticket)))
+                      (t (values (list :ops 0 :changed nil :closed nil)
+                                 (ui-run-commit run))))))
+                  ((symbolp outcome)
+                   (%not-actionable run action key-path outcome :payload shown))
+                  ((not (eq (first outcome) :stale))
+                   ;; the rules' own reason, or the update's (after REBASE)
+                   (%not-actionable run action key-path (first outcome) :payload shown))
+                  (t
+                   (destructuring-bind (text current) (rest outcome)
+                     (restart-case
+                         (error 'ui-stale-change
+                                :run run :action action :key-path key-path :reason :stale
+                                :payload shown :text text :current current
+                                :commit (getf base :commit))
+                       (use-current ()
+                         :report "Do nothing: keep the current value."
+                         (return (values (list :ops 0 :changed nil :closed nil)
+                                         (ui-run-commit run))))
+                       (rebase ()
+                         :report "Judge again with the stale rule :rebase: the update decides."
+                         ;; offered once: an action still stale after it is
+                         ;; stale for another reason than the value
+                         :test (lambda (condition)
+                                 (declare (ignore condition))
+                                 (null forced))
+                         (setf forced :rebase))
+                       (force ()
+                         :report "Perform the action as :last-wins, if the access policy permits \"force\"."
+                         :test (lambda (condition)
+                                 (declare (ignore condition))
+                                 (null forced))
+                         (let ((decision (%decide run "force" key-path role)))
+                           (unless (%granted-p run action key-path shown decision)
+                             (%not-actionable run action key-path :denied
+                                              :payload shown :decision decision)))
+                         (setf forced :last-wins))))))))))))
 
-(defun ui-act (key-path action &key value run)
+(defun ui-act (key-path action &key value run commit (saw nil saw-p))
   (check-type action symbol)
+  (check-type commit (or null integer))
   (let ((run (%designated-run run))
-        (agent *ui-agent*))
+        (agent *ui-agent*)
+        ;; what the agent's read showed: with either, the event rules judge
+        (base (append (and commit (list :commit commit))
+                      (and saw-p (list :saw saw)))))
     (flet ((mine-p (condition)
              ;; offered for UI-ACT's own refusals, not for a program's error
              ;; in the batch this call runs
              (typep condition '(or null ui-not-actionable))))
       (loop
-        (restart-case (return (%act run key-path action value agent))
+        (restart-case (return (%act run key-path action value agent base))
           (skip-action ()
             :report "Skip the action: UI-ACT returns NIL."
             :test mine-p
@@ -729,6 +839,12 @@ commit): the commit report and the run's commit number after the action."
                            (list (eval (read *query-io*))))
             :test mine-p
             (setf key-path other)))))))
+
+(defun ui-changes-since (commit &key run)
+  (check-type commit integer)
+  (let ((run (%designated-run run)))
+    (%check-read run nil)
+    (%on-ui-thread run (lambda () (%changes-since run commit)))))
 
 ;;; ---- Waiting ----
 

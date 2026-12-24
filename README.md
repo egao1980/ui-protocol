@@ -8,12 +8,12 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 
 | System | |
 |--------|--|
-| `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync |
-| `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) |
+| `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations |
+| `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals |
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
-| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD) |
+| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR) |
 
-Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), and **UD**, views that go away and come back (0.4.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
+Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), and **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
 
 ## Agent access
 
@@ -102,6 +102,62 @@ A run can be shown by views that are not in its process: a browser tab, a remote
 - **Events.** `(ui-deliver run view events)` takes events `(:id N :commit C :handle H :event E :payload P)` and returns one result per event: `(:id N :status :applied)`, or `:refused` with `:reason` `:gone`, `:stale`, `:disabled`, `:no-handler` or `:detached`. An id is applied at most once per view: a resend gets the result remembered. `*ui-event-view*` is the sender's id while `ui-update` handles the message.
 - **Rules are data.** What refuses an event is a set of [logic-protocol](https://github.com/egao1980/logic-protocol) rules that conclude `(:refused ID RANK REASON)`; the lowest rank wins. `(ui-event-rules)` returns the default set; `:event-rules` on the run replaces or extends it. What a view does with an event while it is away is `:offline-rules`, entries `(rule &key event class key-path)` with RULE `:queue`, `:drop` or `:block`; the strictest match wins, and `(ui-offline-rule run class key-path event)` answers from any thread.
 - **Pending requests.** When the last view is given up on, a mounted `alert` with `:on-close` and a `file-chooser` with `:on-cancel` are answered with their handler and `:cancelled :detached`, after the `:detach` report.
+
+## Facts, principals and stale changes
+
+Several people and agents can work on one run. Slice UR (0.5.0) lets the run say who changed what, refuse a change made against a value that someone else changed meanwhile, and explain every refusal. Rules: the headers of `src/rules.lisp`, `src/views.lisp` and `src/agent.lisp`.
+
+```lisp
+(defvar *ui* (stack-ui-headless:make-headless-ui
+              (stack-ui-gallery:gallery-program :form) :name "form" :agent-access :act))
+(defvar *ada* (stack-ui-headless:make-headless-view *ui* :principal "Ada"))
+(defvar *bo* (stack-ui-headless:make-headless-view *ui* :principal "Bo"))
+
+(stack-ui-headless:headless-view-drop *bo*)                         ; Bo's link drops
+(stack-ui-headless:headless-view-fire *bo* '("main" "profile" "name") :change "Bob")
+;; => (:ID 1 :STATUS :QUEUED)
+(stack-ui-headless:headless-view-fire *ada* '("main" "profile" "name") :change "Ada L.")
+;; => (:ID 1 :STATUS :APPLIED)
+(stack-ui-headless:ui-step *ui*)
+(stack-ui:ui-facts *ui* :changed)
+;; => ((:CHANGED 3 :VALUE 2 "Ada"))
+
+(stack-ui-headless:headless-view-return *bo*)                       ; the outbox is sent as queued
+;; => ((:ID 1 :STATUS :REFUSED :REASON :STALE))
+(stack-ui:ui-explain *ui* (stack-ui-headless:headless-view-id *bo*) 1)
+;; => (:ID 1 :STATUS :REFUSED :REASON :STALE :TEXT
+;;     "stale: \"Ada\" changed :value of main/profile/name since commit 1, which the event was made against"
+;;     :BECAUSE
+;;     ((:AUTHOR 1 "Bo") (:CHANGED 3 :VALUE 2 "Ada") (:EVENT 1 2 3 :CHANGE 1)
+;;      (:QUEUED 1) (:TARGET 1 :VALUE))
+;;     :CURRENT "Ada L.")
+;;    #<LOGIC-PROTOCOL:PROOF (:REFUSED 1 25 :STALE)>
+
+(stack-ui:ui-query *ui* '(:changed ?h :value ?n "Ada"))
+;; => (((?H . 3) (?N . 2)))
+(stack-ui:ui-changes-since 1 :run *ui*)
+;; => ((:COMMIT 2 :CHANGE :ECHO :PATH ("main" "profile" "name") :PROP :VALUE :BY
+;;      ((:PERSON "Ada")) :VIEWS (1)))
+;;    1
+;;    T
+
+(let ((stack-ui:*ui-agent* "scribe"))                               ; an agent that read commit 1
+  (handler-case (stack-ui:ui-act '("main" "profile" "name") :change
+                                 :value "Zed" :run *ui* :commit 1)
+    (stack-ui:ui-stale-change (c)
+      (list (stack-ui:ui-stale-change-text c) (stack-ui:ui-stale-change-current c)))))
+;; => ("stale: \"Ada\" changed :value of main/profile/name since commit 1, which the event was made against"
+;;     "Ada L.")
+
+(stack-ui:ui-stop *ui*)
+```
+
+- **The fact base.** A run keeps one logic-protocol program for its life: the event rules and the standing facts `(:commit N)`, `(:kept N)`, `(:mounted H)`, `(:enabled H)`, `(:handler H EVENT)`, `(:handler-set H EVENT N)`, `(:principal NAME KIND)` and `(:changed H PROP N AUTHOR)`. It is updated from the ops of each commit, so the cost follows the change and not the tree. `(ui-facts run &optional relation)` and `(ui-query run pattern &key assume)` read it, on the UI thread.
+- **Principals.** `(ui-attach-view run :principal "Ada")` says who a view acts for: a name, `(:person NAME)` or `(:agent NAME)`; the default is `(:person "view-ID")`. `ui-view-principal` reads it. An agent is `(:agent *ui-agent*)`, the backend's own display `(:person "user")`, the run itself `(:program "program")`. `*ui-event-principal*` is the principal of the message `ui-update` is handling. Each change of a prop is attributed: `(:changed H PROP N AUTHOR)`, and a value a display reported (an echo) is numbered as the commit being made.
+- **Stale rules.** `:stale-rules` on the run, entries `(rule &key event class key-path)` with RULE `:last-wins`, `:if-unchanged` or `:rebase`; the strictest match wins. Without a match: `:if-unchanged` for an event that waited in an outbox (`:queued t`) and for an agent's, else `:last-wins`. `:if-unchanged` refuses, `:stale`, when another principal changed the value after the commit the event was made against, or, when the sender says which value it saw (`:saw VALUE`), when that is not the current one. `:rebase` asks the program: `ui-update` is called on a scratch model with `*ui-speculating*` true, and `(ui-refuse reason)` there refuses the event with that reason. `ui-refuse` in a real update drops the message. The stale rules are logic rules in `(ui-event-rules)`, after UD's six; a program's rule that concludes `(:excused ID)` lets an event through.
+- **Explanations.** `(ui-explain run view id)` returns the result of an event with `:text`, `:because` (the facts the refusal rests on) and `:current` (the value now), and logic-protocol's proof as a second value. The text comes from the generic function `(ui-refusal-text reason because run)`; a program adds methods for the reasons of its own rules. No text contains a value.
+- **Agents.** `(ui-changes-since commit &key run)` returns `(values changes current complete-p)`: what changed after the commit an agent read, by whom and through which views. `(ui-act ... :commit C :saw VALUE)` has the action judged by the same rules before it is performed; a stale one signals `ui-stale-change` (readers `ui-stale-change-text`, `-current`, `-commit`) with the restarts `use-current`, `rebase` and `force` (`force` needs the access policy to permit the action `"force"`).
+- **Other changes in 0.5.0.** An id the run gave up on is not attached again (`ui-unknown-view`, restart `use-value`). A view's event that arrives while an agent's action is being performed is the view's (`*ui-event-origin*` `:user`). A run made on a logic backend without `:stratified-negation` or `:aggregates` is a `ui-error` that names the feature. A run made with `:commit-history 0` keeps no commit: every resync answers `:tree`, so a connected headless view gets a `:tree` frame for each commit.
 
 Writing a backend: implement the `backend-*` generic functions (`src/backend.lisp`). Drive the run through the exported run-engine interface in `src/engine.lisp`: `make-ui-run`, `ui-run-start`, `ui-run-step`, `ui-run-wait`, `ui-run-enqueue-call`, `ui-run-live-p`, `ui-run-state`, `ui-run-ui-thread`, `check-ui-thread`, `ui-handle-key`, `backend-clock` and `backend-wake`. `ui-protocol/headless` uses nothing else. For agent access a backend may specialize `backend-perform` (native state follows an agent's action, then the next method dispatches), `backend-wait` (how time passes) and `backend-capture`.
 

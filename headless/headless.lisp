@@ -274,8 +274,10 @@ were not given up on, in the order made."))
 
 (defun make-headless-ui (program &rest options
                          &key backend name agent-access
-                           commit-history away-timeout offline-rules event-rules)
-  (declare (ignore name agent-access commit-history away-timeout offline-rules event-rules))
+                           commit-history away-timeout offline-rules event-rules
+                           stale-rules)
+  (declare (ignore name agent-access commit-history away-timeout offline-rules event-rules
+                   stale-rules))
   ;; everything but :BACKEND is MAKE-UI-RUN's, with its defaults and checks
   (let ((run (apply #'stack-ui:make-ui-run program
                     (or backend (make-instance 'headless-backend))
@@ -422,13 +424,20 @@ were not given up on, in the order made."))
 (defun ui-quit-p (run)
   (eq (stack-ui:ui-run-state run) :done))
 
-;;; ---- scripted views (slice UD; ui-protocol src/views.lisp) ----
+;;; ---- scripted views (slices UD and UR; ui-protocol src/views.lisp) ----
 ;;;
 ;;; A HEADLESS-VIEW plays a view of a headless run: a process that holds a
 ;;; tree built from the frames it was sent, an outbox and the results it got.
 ;;; It talks to the run only through what ui-protocol exports (UI-ATTACH-VIEW,
 ;;; UI-VIEW-AWAY, UI-VIEW-BACK, UI-DETACH-VIEW, UI-RESYNC, UI-DELIVER,
 ;;; UI-OFFLINE-RULE, UI-RUN-COMMIT, UI-HANDLE-KEY), on the UI thread.
+;;;
+;;; Slice UR (0.5.0): MAKE-HEADLESS-UI also takes :STALE-RULES, and
+;;; (make-headless-view run &key id class principal) the view's principal
+;;; (UI-ATTACH-VIEW's). HEADLESS-VIEW-RETURN sends each event of the outbox
+;;; with :QUEUED T added: it waited. The outbox as HEADLESS-VIEW-OUTBOX shows
+;;; it, and a resend, are as in 0.4.0. A run made with :COMMIT-HISTORY 0
+;;; keeps no commit, so a connected view gets a :tree frame for every commit.
 
 (defclass headless-view ()
   ((run :initarg :run :reader %view-run)
@@ -512,10 +521,10 @@ frame (kind ops commit): the ops since, or the whole tree."
   (when (eq link :detached)
     (setf (%views b) (remove view (%views b) :key #'headless-view-id :test #'equal))))
 
-(defun make-headless-view (run &key id (class :full))
+(defun make-headless-view (run &key id (class :full) principal)
   (stack-ui:check-ui-thread run 'make-headless-view)
   (let* ((b (%backend-of run))
-         (id (stack-ui:ui-attach-view run :id id :class class))
+         (id (stack-ui:ui-attach-view run :id id :class class :principal principal))
          ;; a live id that attaches again keeps the class it had
          (class (getf (find id (stack-ui:ui-views run)
                             :key (lambda (plist) (getf plist :id)) :test #'equal)
@@ -607,7 +616,9 @@ frame (kind ops commit): the ops since, or the whole tree."
     (unless (eq :detached (headless-view-link view))
       (stack-ui:ui-view-back run id)
       (%view-take-frame view (headless-view-commit view)))
-    (let* ((events (headless-view-outbox view))
+    ;; the events waited in the outbox, and say so: :queued t (slice UR)
+    (let* ((events (loop for event in (headless-view-outbox view)
+                         collect (append event (list :queued t))))
            (results (and events (stack-ui:ui-deliver run id events))))
       (setf (%view-outbox view) nil)
       (%view-record view events results)

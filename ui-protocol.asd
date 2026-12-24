@@ -1,6 +1,6 @@
 (defsystem "ui-protocol"
-  :version "0.4.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync (U0, UA, UD)"
+  :version "0.5.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals (U0, UA, UD, UR)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
