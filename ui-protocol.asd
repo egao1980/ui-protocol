@@ -46,7 +46,8 @@
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
                "policy-protocol" "log-protocol"
-               (:version "rove" "0.11.1") "bordeaux-threads" "trivial-main-thread")
+               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2")
+               "bordeaux-threads" "trivial-main-thread")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -65,7 +66,14 @@
                (:file "agent-tree-test")
                (:file "agent-act-test")
                (:file "agent-policy-test")
-               (:file "agent-watch-test"))
+               (:file "agent-watch-test")
+               ;; slice UD (view-link-test has the helpers of the four suites)
+               (:file "view-link-test")
+               (:file "outbox-test")
+               (:file "resync-test")
+               (:file "away-cancel-test")
+               ;; ui-protocol#14
+               (:file "wait-deadline-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

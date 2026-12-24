@@ -138,7 +138,9 @@
                              (:role :button :name "-" :class button :path ("main" "dec")
                               :enabled nil :actions nil))))
                (ui-tree :run ui)))
-    (ok (= 1 (length (multiple-value-list (ui-tree :run ui)))) "UA returns one value")
+    ;; UA returned one value and reserved the second (UA decision 18); slice UD
+    ;; fills it with the commit number (tests/resync-test.lisp).
+    (ok (= 2 (length (multiple-value-list (ui-tree :run ui)))) "the tree and its commit")
     (ok (not (eq (ui-tree :run ui) (ui-tree :run ui))) "a fresh list")
     (fire-step ui '("main" "inc") :click)
     (ok (equal '(:role :button :name "-" :class button :path ("main" "dec") :actions (:click :focus))

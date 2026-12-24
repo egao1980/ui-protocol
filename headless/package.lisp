@@ -6,6 +6,13 @@
   (:export
    #:headless-backend
    #:make-headless-ui #:ui-step #:ui-fire #:ui-ops #:ui-snapshot #:ui-advance #:ui-quit-p
-   #:headless-clipboard #:headless-focus #:headless-subscriptions #:headless-stop-count))
+   #:headless-clipboard #:headless-focus #:headless-subscriptions #:headless-stop-count
+   ;; scripted views (slice UD; brief: "UD contract")
+   #:headless-view #:make-headless-view
+   #:headless-view-id #:headless-view-class #:headless-view-link #:headless-view-commit
+   #:headless-view-snapshot #:headless-view-frames #:headless-view-outbox
+   #:headless-view-results
+   #:headless-view-fire #:headless-view-drop #:headless-view-return
+   #:headless-view-resend #:headless-view-close))
 
 (in-package #:stack-ui-headless)
