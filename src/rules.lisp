@@ -172,7 +172,13 @@ order. A read: any thread. The one call into the logic family."
     ;; refusal is the event's
     (stack-logic:rule (:refused ?e 50 ?reason) :- (:rejected ?e ?reason))
     (stack-logic:rule (:refused-any ?e) :- (:refused ?e ?r ?x))
-    (stack-logic:rule (:speculate ?e) :- (:stale-rule ?e :rebase) (not (:refused-any ?e))))
+    (stack-logic:rule (:speculate ?e) :- (:stale-rule ?e :rebase) (not (:refused-any ?e)))
+    ;; slice UV: the sender's own tree, and its access. The run assumes
+    ;; (:outside ID) for a node that is mounted but not in the sender's tree
+    ;; (another mirror, outside its subtree) and (:denied ID) when the run's
+    ;; :VIEW-ACCESS policy does not permit the event
+    (stack-logic:rule (:refused ?e 10 :gone) :- (:outside ?e))
+    (stack-logic:rule (:refused ?e 15 :denied) :- (:denied ?e)))
   "The default event rules (file header): UD's six, then UR's.")
 
 (defun ui-event-rules ()
@@ -330,25 +336,33 @@ Paths are read by the parent chain: the cost follows the ops."
             when entry
               collect entry))))
 
-(defun %base-commit (run n ops old new dropped)
-  "UI thread, from %NOTE-COMMIT: bring RUN's fact base up to date from the OPS
-of its commit N (the mirror OLD before it, NEW after it; DROPPED: the log
-entries (m . ops) that left the kept commits), and record the commit's
-changes and attribution. One UPDATE; its size follows the ops, not the tree.
+(defun %base-apply (run delta)
+  "UI thread: write DELTA (fact -> :assert or :retract) into RUN's fact base,
+one UPDATE."
+  (%base-update run
+                (loop for fact being the hash-keys of delta using (hash-value word)
+                      when (eq word :assert) collect fact)
+                (loop for fact being the hash-keys of delta using (hash-value word)
+                      when (eq word :retract) collect fact)))
 
-  every commit   (:commit N), (:kept K) replace the ones before
+(defun %base-part (run n ops old new class by history assert retract)
+  "The facts the OPS of commit N change for one mirror of RUN: from OLD to NEW,
+CLASS its view class (NIL: the run's own mirror; slice UV). ASSERT and RETRACT
+are called with each fact; BY: the principals of the batch; HISTORY: does the
+run keep commits. The cost follows the ops, not the tree.
+
   :create h      the node's facts (%NODE-FACTS); (:handler-set h EV N) per
-                 handler prop
+                 handler prop; (:mirror h CLASS) in a class mirror
   :set h prop    (:changed h prop N AUTHOR) per principal of the batch replaces
                  the last change; :enabled or a handler prop: the node's facts
                  again; a handler prop: (:handler-set h EV N); :total of a
                  collection: (:total h N) replaces the one before
   :destroy h     for h and every node below it in OLD that NEW no longer has:
-                 its node facts, its own facts (%OWN-FACTS), its row fact and
-                 its (:changed ...) facts go ((:handler-set ...) leave with
-                 their commit, as in UD). A mover rescued from below h is
-                 still in NEW: it keeps every fact but the row fact of a
-                 collection that is gone
+                 its node facts, its own facts (%OWN-FACTS), its row fact, its
+                 (:mirror ...) fact and its (:changed ...) facts go
+                 ((:handler-set ...) leave with their commit, as in UD). A
+                 mover rescued from below h is still in NEW: it keeps every
+                 fact but the row fact of a collection that is gone
   :insert, :remove   a move changes no fact of the node. Under a collection
                  they touch it (below)
   a touched collection (an :insert or a :remove under it, a :set of its
@@ -357,37 +371,23 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
                  window of a touched collection, never the total, and nothing
                  for a collection no op names
   the roots      (:handler r :close) for a window root with :on-close, and for
-                 the only window root (UI-DISPATCH quits there)
-  DROPPED        their (:handler-set ...) facts go"
-  (let* ((delta (make-hash-table :test 'equal))
-         (touched (make-hash-table))
-         (by (or (%run-batch-by run) (list +program-principal+)))
-         (views (%run-batch-views run))
-         (history (plusp (%run-commit-history run)))
-         (kept (- n (length (%run-commit-log run)))))
-    ;; fact -> :assert or :retract; the last word on a fact wins, so the
-    ;; result does not depend on the order UPDATE applies its two lists in
-    (flet ((assert! (fact) (setf (gethash fact delta) :assert))
-           (retract! (fact) (setf (gethash fact delta) :retract))
+                 the only window root of the mirror (UI-DISPATCH quits there)"
+  (let ((touched (make-hash-table)))
+    (flet ((assert! (fact) (funcall assert fact))
+           (retract! (fact) (funcall retract fact))
            (touch (parent)
              (when (or (%collection-mnode-p (%mirror-node new parent))
                        (%collection-mnode-p (%mirror-node old parent)))
                (setf (gethash parent touched) t))))
-      (retract! `(:commit ,(1- n)))
-      ;; the commits before this one were one fewer, and so many more kept
-      (retract! `(:kept ,(1- kept)))
-      (retract! `(:kept ,(- kept (length dropped))))
-      (assert! `(:commit ,n))
-      (assert! `(:kept ,kept))
-      (loop for (m . m-ops) in dropped
-            do (mapc #'retract! (%handler-set-facts m m-ops)))
       (when history
         (mapc #'assert! (%handler-set-facts n ops)))
       (dolist (op ops)
         (destructuring-bind (kind h &rest args) op
           (case kind
             (:create
-             (mapc #'assert! (%node-facts new (%mirror-node new h))))
+             (mapc #'assert! (%node-facts new (%mirror-node new h)))
+             (when class
+               (assert! `(:mirror ,h ,class))))
             (:set
              (let ((prop (first args)))
                (mapc #'retract! (%changed-facts run h prop))
@@ -417,6 +417,8 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
                         (mapc #'retract! (%own-facts gone))
                         (when (mnode-row gone)
                           (retract! (%row-fact gone)))
+                        (when class
+                          (retract! `(:mirror ,g ,class)))
                         (mapc #'retract! (%changed-facts run g))))))))))
       (maphash (lambda (c value)
                  (declare (ignore value))
@@ -435,12 +437,47 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
           (when (typep node 'window)
             (if (or (node-handler node :close) (%only-window-root-p new root))
                 (assert! `(:handler ,h :close))
-                (retract! `(:handler ,h :close)))))))
-    (%base-update run
-                  (loop for fact being the hash-keys of delta using (hash-value word)
-                        when (eq word :assert) collect fact)
-                  (loop for fact being the hash-keys of delta using (hash-value word)
-                        when (eq word :retract) collect fact))
+                (retract! `(:handler ,h :close)))))))))
+
+(defun %base-commit (run n ops old new dropped &optional parts also-dropped)
+  "UI thread, from %NOTE-COMMIT: bring RUN's fact base up to date from the OPS
+of its commit N (the mirror OLD before it, NEW after it; DROPPED: the log
+entries (m . ops) that left the kept commits), and record the commit's
+changes and attribution. One UPDATE; its size follows the ops, not the tree.
+What each op changes is %BASE-PART's table; beside it:
+
+  every commit   (:commit N), (:kept K) replace the ones before
+  DROPPED        their (:handler-set ...) facts go
+
+Slice UV: PARTS, (class ops old new) per class mirror, are written by the
+same table, each node of theirs with (:mirror H CLASS) too; ALSO-DROPPED are
+the (m . ops) of class mirrors that left the kept commits. The changes of
+UI-CHANGES-SINCE stay those of the run's own mirror."
+  (let* ((delta (make-hash-table :test 'equal))
+         (by (or (%run-batch-by run) (list +program-principal+)))
+         (views (%run-batch-views run))
+         (history (plusp (%run-commit-history run)))
+         (kept (- n (length (%run-commit-log run)))))
+    ;; fact -> :assert or :retract; the last word on a fact wins, so the
+    ;; result does not depend on the order UPDATE applies its two lists in
+    (flet ((assert! (fact) (setf (gethash fact delta) :assert))
+           (retract! (fact) (setf (gethash fact delta) :retract)))
+      (retract! `(:commit ,(1- n)))
+      ;; the commits before this one were one fewer, and so many more kept
+      (retract! `(:kept ,(1- kept)))
+      (retract! `(:kept ,(- kept (length dropped))))
+      (assert! `(:commit ,n))
+      (assert! `(:kept ,kept))
+      (loop for (m . m-ops) in dropped
+            do (mapc #'retract! (%handler-set-facts m m-ops)))
+      (loop for (m . m-ops) in also-dropped
+            do (mapc #'retract! (%handler-set-facts m m-ops)))
+      (%base-part run n ops old new nil by history #'assert! #'retract!)
+      (loop for (class class-ops class-old class-new) in parts
+            when class-ops
+              do (%base-part run n class-ops class-old class-new class by history
+                             #'assert! #'retract!)))
+    (%base-apply run delta)
     ;; UI-CHANGES-SINCE: the echoes numbered after the kept commits stay, and
     ;; get their key paths while the tree they were reported on is at hand
     (setf (%run-echoes run) (remove-if (lambda (echo) (<= (first echo) kept))
@@ -454,29 +491,68 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
               (if (> (length changes) keep) (subseq changes 0 keep) changes))))
     n))
 
-(defun %base-echo (run handle prop principal view)
+(defun %base-mount (run class ops new)
+  "UI thread, slice UV: the mirror NEW of CLASS was made, by OPS, from
+nothing. That is no commit: its nodes enter RUN's fact base as %BASE-PART
+writes a first mount, numbered as the run's current commit -> the
+(:handler-set ...) facts asserted, which no commit holds and so leave with
+the mirror (%BASE-UNMOUNT)."
+  (let ((delta (make-hash-table :test 'equal))
+        (n (%run-commit run))
+        (history (plusp (%run-commit-history run))))
+    (%base-part run n ops nil new class (list +program-principal+) history
+                (lambda (fact) (setf (gethash fact delta) :assert))
+                (lambda (fact) (setf (gethash fact delta) :retract)))
+    (%base-apply run delta)
+    (and history (%handler-set-facts n ops))))
+
+(defun %base-unmount (run class mirror made-facts)
+  "UI thread, slice UV: MIRROR, the mirror of CLASS, is dropped (its last view
+was given up on). That is no commit: every fact of its nodes leaves RUN's
+fact base, the (:handler-set ...) and (:changed ...) facts that name them and
+MADE-FACTS (%BASE-MOUNT's) too."
+  (let ((index (mirror-index mirror))
+        (retract (copy-list made-facts)))
+    (maphash (lambda (h mnode)
+               (setf retract
+                     (append (%node-fact-space h)
+                             (%own-facts mnode)
+                             (and (mnode-row mnode) (list (%row-fact mnode)))
+                             (list `(:mirror ,h ,class))
+                             retract)))
+             index)
+    (dolist (relation '(:handler-set :changed))
+      (dolist (fact (%base-relation run relation))
+        (when (gethash (second fact) index)
+          (push fact retract))))
+    (%base-update run nil retract)))
+
+(defun %base-echo (run handle prop principal view &optional (record t))
   "UI thread, from UI-DISPATCH: PRINCIPAL reported a value of PROP of the node
 HANDLE (through the view VIEW, an id or NIL). An echo makes no commit: it is
-a change numbered as the commit being made, and replaces the last change."
+a change numbered as the commit being made, and replaces the last change.
+RECORD NIL (slice UV, a node of a class mirror): the fact only, no entry for
+UI-CHANGES-SINCE, which is about the run's own mirror."
   (let ((n (1+ (%run-commit run))))
     (%base-update run
                   (list `(:changed ,handle ,prop ,n ,(second principal)))
                   (%changed-facts run handle prop))
     ;; of several reports of one prop under one number, the last
-    (setf (%run-echoes run)
-          (cons (list n handle prop nil principal view)
-                (remove-if (lambda (echo)
-                             (and (eql (first echo) n) (eql (second echo) handle)
-                                  (eq (third echo) prop)))
-                           (%run-echoes run))))
+    (when record
+      (setf (%run-echoes run)
+            (cons (list n handle prop nil principal view)
+                  (remove-if (lambda (echo)
+                               (and (eql (first echo) n) (eql (second echo) handle)
+                                    (eq (third echo) prop)))
+                             (%run-echoes run)))))
     n))
 
 (defun %base-quit (run mirror)
   "UI thread, from %QUIT, before MIRROR is emptied (the quit is no commit):
-nothing is mounted any more."
+nothing is mounted any more, in any mirror (slice UV)."
   (%resolve-echoes run mirror)
   (%base-update run nil (loop for relation in '(:mounted :enabled :handler :changed
-                                                :run-key :total :row)
+                                                :run-key :total :row :mirror)
                               append (%base-relation run relation))))
 
 (defun ui-facts (run &optional relation)
@@ -515,29 +591,31 @@ nothing is mounted any more."
   "The stale rules a run's :STALE-RULES may declare, strictest first (the
 strictness itself is in the event rules).")
 
-(defun %stale-declared (run mnode name)
+(defun %stale-declared (run mnode name &optional (mirror (%run-mirror run)))
   "The stale rules RUN's :STALE-RULES declare for the event NAME on MNODE (NIL:
 not mounted), each once. Matching is fact building, as for the offline rules:
-EQ for the event, SUBTYPEP for the class, the node mounted at the key path."
-  (let ((mirror (%run-mirror run)))
-    (remove-duplicates
-     (loop for (rule . criteria) in (ui-run-stale-rules run)
-           for event = (getf criteria :event)
-           for class = (getf criteria :class)
-           for path = (getf criteria :key-path)
-           when (and (or (null event) (eq event name))
-                     (or (null class)
-                         (and mnode (%class-matches-p (mnode-class mnode) class)))
-                     (or (null path)
-                         (and mnode (eq mnode (%mirror-lookup mirror path)))))
-             collect rule))))
+EQ for the event, SUBTYPEP for the class, the node mounted at the key path of
+MIRROR (slice UV: the sender's mirror)."
+  (remove-duplicates
+   (loop for (rule . criteria) in (ui-run-stale-rules run)
+         for event = (getf criteria :event)
+         for class = (getf criteria :class)
+         for path = (getf criteria :key-path)
+         when (and (or (null event) (eq event name))
+                   (or (null class)
+                       (and mnode (%class-matches-p (mnode-class mnode) class)))
+                   (or (null path)
+                       (and mnode (eq mnode (%mirror-lookup mirror path)))))
+           collect rule)))
 
 (defun %event-facts (run view id handle name commit payload
-                     &key author queued (saw nil saw-p) forced)
+                     &key author queued (saw nil saw-p) forced
+                       (mirror (%run-mirror run)))
   "The facts of one event, assumed while it is judged (file header) -> (values
-facts target): TARGET is the prop whose value the event reports, or NIL."
-  (let* ((mirror (%run-mirror run))
-         (mnode (%mirror-node mirror handle))
+facts target): TARGET is the prop whose value the event reports, or NIL.
+MIRROR (slice UV): the mirror HANDLE names a node of, the sender's; NIL for an
+event whose node is not in the sender's tree."
+  (let* ((mnode (%mirror-node mirror handle))
          (node (and mnode (mnode-node mnode)))
          (target (and node payload (%echo-prop node name)))
          (facts (list `(:event ,id ,view ,handle ,name ,commit))))
@@ -556,7 +634,7 @@ facts target): TARGET is the prop whose value the event reports, or NIL."
         (fact :saw id)
         (when (and target (not (equal saw (%current-prop mirror mnode target))))
           (fact :saw-differs id)))
-      (dolist (rule (%stale-declared run mnode name))
+      (dolist (rule (%stale-declared run mnode name mirror))
         (fact :stale-declared id rule))
       (when forced
         (fact :forced id forced)))
@@ -589,17 +667,26 @@ fact (:rejected ID REASON), and the event is judged again."
 
 (defun %explain-refusal (run id reason rank facts)
   "UI thread -> (values because proof): logic-protocol's proof of (:refused ID
-RANK REASON) with FACTS assumed, and the base facts it rests on."
+RANK REASON) with FACTS assumed, and the base facts it rests on. A proof that
+rests on what the run assumed about the sender alone ((:outside ID), (:denied
+ID); slice UV) is given the event's own fact first, so a text can name the
+node and the view."
   (let ((proof (stack-logic:explain (%run-base run) (list :refused id rank reason)
                                     :assume facts)))
     (if (typep proof 'stack-logic:proof)
-        (values (copy-tree (stack-logic:proof-base-facts proof)) proof)
+        (let ((because (copy-tree (stack-logic:proof-base-facts proof))))
+          (values (if (and (not (%because because :event))
+                           (or (%because because :outside) (%because because :denied)))
+                      (cons (copy-tree (first facts)) because)
+                      because)
+                  proof))
         (values (list (first facts)) nil))))
 
 (defun %shown-value (run handle prop)
-  "UI thread: the current value of PROP of the mounted node HANDLE as an
-explanation shows it: :REDACTED for a :SECRET node, as the agent tree does."
-  (let* ((mirror (%run-mirror run))
+  "UI thread: the current value of PROP of the mounted node HANDLE (of any
+mirror of RUN) as an explanation shows it: :REDACTED for a :SECRET node, as
+the agent tree does."
+  (let* ((mirror (%handle-mirror run handle))
          (mnode (%mirror-node mirror handle)))
     (if (getf (%mnode-a11y mnode) :secret)
         :redacted
@@ -610,11 +697,12 @@ explanation shows it: :REDACTED for a :SECRET node, as the agent tree does."
   (find relation because :key #'first))
 
 (defun %node-text (run handle)
-  "The node HANDLE as a refusal text names it: its key path, as
-UI-PATH-STRING prints it."
+  "The node HANDLE (of any mirror of RUN) as a refusal text names it: its key
+path, as UI-PATH-STRING prints it."
   (let ((table (make-hash-table)))
     (setf (gethash handle table) t)
-    (let ((path (cdr (first (%commit-paths (%run-mirror run) table nil)))))
+    (let ((path (cdr (first (%commit-paths (or (%handle-mirror run handle) (%run-mirror run))
+                                           table nil)))))
       (if path
           (ui-path-string path)
           (format nil "node ~D" handle)))))
@@ -634,8 +722,19 @@ the update refused the message\". No text contains a value.")
   (:method ((reason (eql :gone)) because run)
     (declare (ignore run))
     (let ((event (%because because :event)))
-      (if (and event (not (%because because :rejected)))
-          (format nil "gone: node ~D is not mounted" (fourth event))
+      (cond ((or (null event) (%because because :rejected))
+             (call-next-method))
+            ;; slice UV: mounted, but not in the sender's tree
+            ((%because because :outside)
+             (format nil "gone: node ~D is not in the tree of view ~A"
+                     (fourth event) (third event)))
+            (t (format nil "gone: node ~D is not mounted" (fourth event))))))
+  (:method ((reason (eql :denied)) because run)
+    ;; slice UV: the run's :VIEW-ACCESS policy did not permit the event
+    (let ((event (%because because :event)))
+      (if (and event (%because because :denied))
+          (format nil "denied: view ~A may not ~(~A~) ~A"
+                  (third event) (fifth event) (%node-text run (fourth event)))
           (call-next-method))))
   (:method ((reason (eql :stale)) because run)
     ;; which of the stale texts: the relation the proof rests on (wording)
@@ -717,10 +816,10 @@ the cancel form.")
     ;; 4. the cancel set. Asked with (:detached VIEW), (:view ID LINK) per view
     ;; left and, per mounted node of an asking class, (:node ORDER HANDLE)
     ;; (:isa-node HANDLE CLASS) (:handler HANDLE EVENT).
-    (stack-logic:rule (:left 1) :- (:view ?v ?l))
+    (stack-logic:rule (:shown ?h) :- (:view-shows ?v ?h))
     (stack-logic:rule (:cancel ?order ?h ?n)
-     :- (:detached ?v) (not (:left 1)) (:node ?order ?h) (:isa-node ?h ?c)
-     (:asks ?c ?n) (:handler ?h ?n)))
+                      :- (:detached ?v) (:node ?order ?h) (not (:shown ?h)) (:isa-node ?h ?c)
+                      (:asks ?c ?n) (:handler ?h ?n)))
   "The internal rules of a run (file header, 2 to 4).")
 
 (defun %check-declarations (declarations rules)
@@ -782,25 +881,91 @@ offline DECLARATIONS, numbered from 1."
                           `(:decl-path ,i ,(%path-constant paths path))
                           `(:any-path ,i))))))
 
+;;; ---- 5. The audience rules (slice UV; brief: "UV contract") ----
+;;; Who is owed a value a view, the display or an agent reported, and which
+;;; view is asked a question about a node, are a rule set of the run:
+;;; :AUDIENCE-RULES, public data like the event rules, in the base beside them.
+;;;   (ui-audience-rules &key (echo :run)) -> a fresh list of the default rules
+;;;   (ui-run-audience-rules run)
+;;; Assumed while one reported value is judged (%OWED-ECHOES,
+;;; src/audience.lisp): (:echo SOURCE HANDLE PROP), SOURCE the reporting view's
+;;; id or :DISPLAY; (:shows V) for each view not given up on whose tree holds
+;;; the node, and for :DISPLAY when the run's mirror does. The rules derive
+;;; (:echo-to V). The default rules derive none (0.5.0: per-view echo is
+;;; opt-in); ECHO :PER-VIEW adds the one rule that owes it to everyone else.
+;;; Assumed while a view is chosen for a question (UI-REQUEST-VIEW): (:shows V)
+;;; for each connected view, and :DISPLAY, that shows the node; (:causing V)
+;;; for the view that caused the message; (:turn V N), the display 0, then the
+;;; views in attach order. The rules derive (:ask RANK V); +ASK-RULES+, fixed
+;;; and beside them in the base, pick the lowest rank and within it the first
+;;; turn: (:ask-first V).
+
+(defparameter +audience-rules+
+  '((stack-logic:rule (:ask 20 ?v) :- (:causing ?v) (:shows ?v))
+    (stack-logic:rule (:ask 40 ?v) :- (:shows ?v)))
+  "The default audience rules: the view that caused the message is asked when
+it shows the node, else whoever shows it. Nobody is owed a reported value.")
+
+(defparameter +echo-per-view-rule+
+  '(stack-logic:rule (:echo-to ?v) :- (:echo ?s ?h ?p) (:shows ?v) (/= ?v ?s))
+  "The audience rule of :ECHO :PER-VIEW: a reported value is owed to everyone
+who shows the node but the one who reported it.")
+
+(defparameter +ask-rules+
+  '((stack-logic:rule (:ask-rank ?r) :- (aggregate :min ?r ?x (:ask ?x ?y)))
+    (stack-logic:rule (:ask-turn ?n ?v) :- (:ask-rank ?r) (:ask ?r ?v) (:turn ?v ?n))
+    (stack-logic:rule (:ask-first ?v)
+                      :- (aggregate :min ?n ?x (:ask-turn ?x ?y)) (:ask-turn ?n ?v)))
+  "The selection among the (:ask RANK V) the audience rules derive: the lowest
+rank, and within it the first turn. Fixed, in the base of every run.")
+
+(defun ui-audience-rules (&key (echo :run))
+  "A fresh list of the default audience rules of a run, as logic-protocol rule
+forms (slice UV): who is owed a reported value, and which view is asked.
+ECHO :RUN (the default): nobody is owed a value a view, the display or an
+agent reported, as in 0.5.0. ECHO :PER-VIEW: the same rules and one more,
+last: the value is owed to every other audience that shows the node. Anything
+else is a TYPE-ERROR. A run takes them as :AUDIENCE-RULES."
+  (check-type echo (member :run :per-view))
+  (copy-tree (if (eq echo :per-view)
+                 (append +audience-rules+ (list +echo-per-view-rule+))
+                 +audience-rules+)))
+
+(defun %derives-p (rules relation)
+  "Does a rule form of RULES have RELATION as the relation of its head? Read
+from the forms, once, when a run is made: what no rule derives is not asked."
+  (and (cl:some (lambda (rule)
+                  (and (consp rule) (consp (cdr rule)) (consp (second rule))
+                       (eq relation (first (second rule)))))
+                rules)
+       t))
+
 (defun %view-options (&key (commit-history 32) away-timeout offline-rules
                         (event-rules (ui-event-rules)) stale-rules
-                        restoration view-rules (choose-rules (ui-choose-rules)))
-  "The UD, UR and UL options of a run, checked -> the initargs of UI-RUN that
-hold them. A bad value is a TYPE-ERROR; a logic backend without the features
-the rules need is a UI-ERROR; a bad rule set signals logic-protocol's own
-conditions, with their restarts. In the calling thread of RUN-UI and
-MAKE-UI-RUN. VIEW-RULES and CHOOSE-RULES (slice UL) go into the base beside
-the event rules, so one program serves the event rules, the chooses and
-UI-QUERY. RESTORATION: an alist (view . record), checked as a report is."
+                        restoration view-rules (choose-rules (ui-choose-rules))
+                        (view-class :full) (audience-rules (ui-audience-rules))
+                        (view-access :act))
+  "The UD, UR, UL and UV options of a run, checked -> the initargs of UI-RUN
+that hold them. A bad value is a TYPE-ERROR; a logic backend without the
+features the rules need is a UI-ERROR; a bad rule set signals logic-protocol's
+own conditions, with their restarts. In the calling thread of RUN-UI and
+MAKE-UI-RUN. VIEW-RULES and CHOOSE-RULES (slice UL) and AUDIENCE-RULES with
+the selection rules of :ask (slice UV) go into the base beside the event
+rules, so one program serves the event rules, the chooses, the audiences and
+UI-QUERY. RESTORATION: an alist (view . record), checked as a report is.
+VIEW-ACCESS: a level or a policy, as AGENT-ACCESS-POLICY takes them."
   (check-type commit-history (integer 0))
   (check-type away-timeout (or null (real (0))))
   (check-type event-rules list)
   (check-type view-rules list)
   (check-type choose-rules list)
+  (check-type view-class (and symbol (not null)))
+  (check-type audience-rules list)
   (%check-offline-rules offline-rules)
   (%check-declarations stale-rules +stale-rules+)
   (%check-logic-backend)
-  (let ((paths (%offline-paths offline-rules)))
+  (let ((paths (%offline-paths offline-rules))
+        (rules (append event-rules view-rules choose-rules audience-rules +ask-rules+)))
     (list :commit-history commit-history
           :away-timeout away-timeout
           :offline-rules offline-rules
@@ -810,7 +975,13 @@ UI-QUERY. RESTORATION: an alist (view . record), checked as a report is."
           :view-rules view-rules
           :choose-rules choose-rules
           :restoration (%restoration-table restoration)
-          :base (%make-base (append event-rules view-rules choose-rules))
+          :view-class view-class
+          :audience-rules audience-rules
+          :view-access view-access
+          ;; the TYPE-ERROR of a bad level is AGENT-ACCESS-POLICY's
+          :view-policy (agent-access-policy view-access)
+          :echo-ruled (%derives-p rules :echo-to)
+          :base (%make-base rules)
           :rules-program (stack-logic:make-program
                           :rules +run-rules+
                           :facts (%run-facts offline-rules paths)))))
@@ -838,36 +1009,50 @@ away: :QUEUE, :DROP or :BLOCK. Any thread."
                                  when (%class-matches-p class declared)
                                    collect `(:isa ,declared))))))
 
-(defun %resync-kind (run commit)
+(defun %resync-kind (run commit &optional (kept (- (%run-commit run)
+                                                   (length (%run-commit-log run)))))
   "UI thread: :OPS when RUN still keeps every commit after COMMIT (an integer,
-or NIL: the view has nothing), else :TREE."
-  (let ((now (%run-commit run)))
-    (%answer '?kind
-             (%answers (%run-rules-program run) '(:resync ?kind)
-                       (list* `(:commit ,now)
-                              `(:kept ,(- now (length (%run-commit-log run))))
-                              (and commit `((:has ,commit))))))))
+or NIL: the view has nothing), else :TREE. KEPT (slice UV): the commit from
+which the asker's ops are kept, when that is later than the run's (a view
+attached since: UI-RESYNC's :VIEW)."
+  (%answer '?kind
+           (%answers (%run-rules-program run) '(:resync ?kind)
+                     (list* `(:commit ,(%run-commit run))
+                            `(:kept ,kept)
+                            (and commit `((:has ,commit)))))))
 
 (defun %cancel-set (run view)
   "UI thread, after VIEW (an id) was given up on: (handle event) of each
-request to cancel, in tree order."
-  (let ((mirror (%run-mirror run))
-        (facts (list `(:detached ,view)))
+request to cancel, in tree order (the run's mirror, then the class mirrors).
+Slice UV: a request is cancelled when no view that is left shows its node:
+(:view-shows ID HANDLE) per view left and request in its tree."
+  (let ((facts (list `(:detached ,view)))
+        (requests '())
         (order 0))
-    (labels ((walk (mnode)
+    (labels ((walk (class mnode)
                (let ((h (mnode-handle mnode))
                      (node (mnode-node mnode)))
                  (incf order)
-                 (loop for (class . event) in +request-events+
-                       when (typep node class)
+                 (loop for (request . event) in +request-events+
+                       when (typep node request)
                          do (push `(:node ,order ,h) facts)
-                            (push `(:isa-node ,h ,class) facts)
+                            (push `(:isa-node ,h ,request) facts)
+                            (pushnew (cons class h) requests :test #'equal)
                             (when (node-handler node event)
                               (push `(:handler ,h ,event) facts)))
-                 (mapc #'walk (mnode-children mnode)))))
-      (when mirror
-        (mapc #'walk (mirror-roots mirror))))
-    (loop for (id . link) in (%view-links run)
-          do (push `(:view ,id ,link) facts))
+                 (dolist (child (mnode-children mnode))
+                   (walk class child)))))
+      (let ((mirror (%run-mirror run)))
+        (when mirror
+          (dolist (root (mirror-roots mirror))
+            (walk nil root))))
+      (loop for (class . entry) in (%run-class-mirrors run)
+            do (dolist (root (mirror-roots (%class-mirror-mirror entry)))
+                 (walk class root))))
+    (when requests
+      (dolist (left (%run-views run))
+        (loop for (class . h) in requests
+              when (and (eq class (%view-mclass left)) (%view-holds-p run left h))
+                do (push `(:view-shows ,(%view-id left) ,h) facts))))
     (loop for answer in (%answers (%run-rules-program run) '(:cancel ?order ?h ?n) facts)
           collect (list (cdr (assoc '?h answer)) (cdr (assoc '?n answer))))))

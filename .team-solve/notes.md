@@ -1,198 +1,217 @@
-# Notes: slice UL (ui-protocol 0.6.0), team-solve ledger
+# Ledger: slice UV, several views per run (ui-protocol 0.7.0)
 
-Run: team-solve-20261224204000
-Lane: ui-ul-6b1d, branch agent/ui-ul-6b1d, contract commit e9a88fd
-Queue item: egao1980/cl-stack#1118 (with egao1980/ui-protocol#32 and #29)
-Plan: .team-solve/plan.md. Rules: .team-solve/lane-rules.md. Contract: .team-solve/task.md and the brief it names.
+Run: `team-solve-20261224222200`
+Lane: `ui-uv-2f8e`, branch `agent/ui-uv-2f8e`, contract head `5e2f131`. Queue item: egao1980/cl-stack#1102.
 
-How to write here: insert at your own section with a small patch. Never overwrite or reflow this file,
-never touch another role's section, never remove a marker comment. Parallel agents write at distinct places.
+How to write here: insert a small patch at your own marker or under your own heading. Never overwrite or rewrite
+this file, never touch another agent's section. The plan is `.team-solve/plan.md`; the rules are
+`.team-solve/lane-rules.md`. The ledger of the previous slice is `.team-solve/archive-ul-0.6.0/` and is not this run's.
+
+Planner's note: the planner read source and tests through lisp-code only and opened no image. The baseline numbers
+(433 tests, 40 failing, all in the seven UV suites) are task.md's; the solver confirms them in W0.
 
 ## Proposal A
 
-### A: one normalised tree in the core, two hooks, everything else reads ops + old/new mirror (Design 1)
+Ideator A (starts from Design 1 of the plan). Insert right after the marker; leave the marker in place.
 
-Start kept: Design 1 for keys, choose and movers. Left in one place: restoration, view facts and revalidation live in
-the run (`src/views.lisp`, `src/rules.lisp`, a new `src/choose.lisp` after `rules`), since none touches the diff.
-Checked in a live image against logic-protocol 0.8.1 exports (no source edit, image killed): the calls of answer 4.
-Nothing was timed; the solver measures.
+### Proposal A: the commit log is the source; `ui-resync … :view` is the one function that knows what a view is owed
 
-**Shape.** `%reconcile mirror tree hooks` = `%normalise` then `%diff`. HOOKS is a plist `(:filter F :resolve R)`;
-`reconcile` passes `:resolve` = a function that signals `ui-tree-error :choose` (node the choose). New structures:
+Layer: all of it in `src/` (protocol); `headless/` only asks through exports. No new export, no new dependency, no
+new backend generic function. Read: the brief's UV parts, all seven suites, `run/views/rules/choose/agent/reconcile`
+and `headless` through lisp-code. Tried on image `ui-uv-2f8e-ideate-a` (killed): the rule forms of 4 and the policy
+requests of 5 give the answers the suites expect on the published logic-protocol and policy-protocol.
+
+**Change to Design 1.** Projecting an old log entry for a subtree later is not exact (a node that left since has no
+key any more). So the entry carries the projection, made at the commit with both mirrors at hand, once per distinct
+`(mclass . root)` *in use* (views not given up), not per view. Nothing is kept per view or per group outside the log,
+and it goes when the entry goes: Design 2's exactness without its group state.
+
+**1. Data.**
+
+- `ui-run`, new slots: `view-class` (symbol, `:full`), `audience-rules`, `view-access` (as given) and `view-policy`
+  (`(agent-access-policy view-access)`, made once in `%view-options`, so a bad value is the `type-error`);
+  `next-handle` (the one counter); `class-mirrors`: ordered alist `(class . %class-mirror)`,
+  `(defstruct %class-mirror mirror tree made)` (MADE: the commit it was made at); `owed`: reported values of the batch
+  being made, `((handle prop value source mclass) …)`, last per `(handle prop)`; `extras`: alist `(n . %extra)`, only
+  for kept commits that have more than the display's ops; `last`: the entry of the commit just made (the push reads it
+  when `:commit-history` is 0); `end-frames`: alist `(view-id . ops)`, non-NIL only inside the end path.
+- `%run-commit-log` keeps its shape `(n . ops)`: OPS is what the display was given (`backend-set` ops of reported
+  values owed to `:display`, then the reconcile's ops), so 0.5.0's `ui-resync`, `%ops-since`, `%resync-kind` and the
+  DROPPED of `%base-commit` read it as before. It now gets an entry for every commit, also with OPS NIL.
+- `(defstruct %extra skip mirrors subtrees echoes)`: SKIP, how many leading display-echo ops the log entry has;
+  MIRRORS `((class . ops) …)`; SUBTREES `(((mclass . root) . ops) …)`, a key for every root in use at that commit
+  (ops may be NIL); ECHOES `((handle prop value audience) …)`, AUDIENCE a list of view ids and `:display`.
+- `%view`, new slots: `root`, `transport`, `mclass` (NIL: the run's mirror; else its listed class, decided at the
+  attach), `since` (the run's commit at the attach), `pushed` (the commit of the last frame handed to its transport).
+- Mirrors and mnodes do not change. `(%mirror-for run mclass)` and its `setf` are the only way to a mirror by class.
+
+**2. One commit** (`%commit-tree run tree &optional decided (class-trees :kept)`; `%render` passes the fresh class
+trees, `%revalidate` is not touched and so re-reconciles the kept ones):
+
+1. `%call-view` calls `(ui-view-as program model (ui-run-view-class run))`; `%render` then calls it once per class
+   mirror, each inside the same `retry-view` / `use-previous-view` loop (`use-previous-view`: that mirror is kept).
+2. `%owed-echoes run`: NIL at once when `(%run-owed run)` is NIL; else one audience query per pending value (4) →
+   `%extra` echoes, those with an empty audience dropped.
+3. One `%choice-resolver`; `%reconcile` of the run's mirror (with `%support-filter`), then of each class mirror in
+   order (no filter), each through `(%reconcile-next run mirror tree filter resolve)`: a shallow `copy-mirror` with
+   `next` = `next-handle` only when they differ, and `next-handle` takes `mirror-next` of the result.
+4. A commit when `(or ops (some class ops) echoes)`. `%note-commit run parts echoes` (PARTS: `(mclass ops old new)`,
+   the run's first): the number, the log entry, the `%extra` (only if a class part, a root in use or an echo exists),
+   the projections (`%project ops old new root`, below), one `%base-commit` for all parts, `%restoration-follow` per
+   part that has ops.
+5. Display: `backend-set` for each echo owed to `:display` on a node of the run's mirror, then `%apply-ops` with the
+   reconcile's ops, then `backend-commit` (a headless view asks here and gets its frame, also an empty one, because
+   the number moved).
+6. `(when (%run-views run) (%push-frames run))`: each connected view with a transport, in attach order, is handed
+   `(transport-frame tr run id :ops (%view-frame-ops run view entry) n)`; views a `detach-view` named are given up
+   after the loop.
+7. The batch reset and the report as today: `committed` stays the reconcile's ops of the run's mirror.
 
 ```lisp
-(defstruct (nnode (:constructor %nnode (key node children &key run row choice))))   ; normalised new node
-(defstruct (mnode (:constructor %mnode (handle key class props node children &optional parent row))))
-(defstruct (mirror (:constructor %mirror (next roots index &optional overrides runs))))
-;; mnode-parent: the parent's handle (0 for a root); mnode-row: the row index under a collection, else NIL
-;; mirror-runs: EQUAL table run-key name -> mnode. Both filled by RECORD, which already makes every mnode.
+(defun %view-frame-ops (run view n ops extra)   ; the ops of commit N as VIEW is owed them; UI-RESYNC folds it
+  (append (and extra (loop for (h prop value audience) in (%extra-echoes extra)
+                           when (member (%view-id view) audience :test #'equal)
+                             collect (list :set h prop value)))
+          (cond ((%view-root view) (cdr (assoc (%view-group view) (%extra-subtrees extra) :test #'equal)))
+                ((%view-mclass view) (cdr (assoc (%view-mclass view) (and extra (%extra-mirrors extra)))))
+                (t (nthcdr (if extra (%extra-skip extra) 0) ops)))))
+
+(defun ui-resync (run commit &key view)
+  (%check-ui-thread run 'ui-resync)
+  (check-type commit (or null integer))
+  (cond ((%run-ended-p run) (values :end (cdr (assoc view (%run-end-frames run) :test #'equal)) (%run-commit run)))
+        ((null view) <the 0.5.0 body, unchanged>)
+        (t (let* ((v (%known-view run view))
+                  (kind (%resync-kind run commit (%view-kept run v))))   ; rule 3, with the view's (:kept K)
+             (values kind
+                     (if (eq kind :ops) (%view-ops-since run v commit) (copy-tree (%view-mount-ops run v)))
+                     (%run-commit run))))))
 ```
 
-`%normalise` walks the new tree in the 0.5.0 order (a parent's sibling pass, then each child in order, depth first)
-and returns the nnode roots, the table NEW-RUNS (name -> nnode) and, by a final tree walk, the choice records in tree
-order. `%sibling-pass parent nodes path` keeps the 0.5.0 sequence and adds four steps (marked +):
- 1. placement checks of the plain children (0.5.0)
- 2. keys: `%effective-key node position`; + a `choose` gets its `:key` or `(choose POSITION)`; + under a
-    `collection`, a row whose key is not explicit: `ui-tree-error :row-key`, node the row
- 3. `%first-duplicate` -> `ui-duplicate-key :duplicate-key` / `use-positions` (0.5.0; a choose then gets `(choose p)`)
- 4. + each `choose`, with its final key: `(funcall resolve choose (append path (list key)))` -> node or NIL, then the
-    placement check of the chosen node. Position counts every written child, so a choose that mounts nothing shifts
-    no positional key.
- 5. the filter (0.5.0), keys kept
- 6. + run keys of the surviving children go into NEW-RUNS; a name already there (another parent, since step 3 took
-    the siblings): `ui-duplicate-key :duplicate-run-key`, key path PATH, key the form, restart `use-plain-keys`.
- `%sibling-pass` stays callable as `%siblings` for `src/a11y.lisp` (same return for a tree without choose).
-A tree with no run key, collection or choose passes through steps 1, 2, 3, 5 only: the 0.5.0 conditions in order.
+`%view-kept`: the run's kept number for a whole view of the run's mirror (0.5.0 exactly); `(max kept since)` for a
+class or a subtree view, because entries before its attach hold nothing for it. `%view-mount-ops`: `%mount-ops` of the
+view's mirror, or for a root the creates and inserts of the node there and `(:insert 0 R 0)` (NIL when none);
+`%mount-ops` gets an optional mnode for that. `%project ops old new root` (R0, R1: the handle at ROOT before, after):
+both NIL → NIL; R0 only, or R0 ≠ R1 → `(:remove 0 R0) (:destroy R0)`, then the mount of R1 if any; R1 only → its
+mount; the same → the ops whose node is under R (parent chain, memoised per commit: `:create :set :insert` in NEW,
+`:remove :destroy` in OLD); a mover that arrives from outside is its mount, one that leaves gets `(:destroy H)` after
+its remove.
 
-**1. The linear diff.** Invariant: before the new child at index i is handled, L = (the mnodes of new children
-0..i-1) ++ (the kept old children not met yet, in old order). 0.5.0 keeps this by construction: taking a kept child
-out of the tail keeps the tail's order, and every insert goes to index i, in front of the tail. So `(nth i l)` is
-always the head of the tail, and "L[i] is not N's node" is "N's old node is not the first kept child still waiting".
+**3. Paths.** `%link-changed` is split: `%link-told` (`backend-view-link`, then `transport-link`, then the view
+facts) and the rest (restoration, `view-event` messages, `%revalidate`).
+
+- Attach `(ui-attach-view run &key id (class :full) principal root transport)`: type checks (ROOT a proper non-empty
+  list or NIL, TRANSPORT a `ui-transport` or NIL); a live id → back, the new keys ignored, no access check; else the
+  access check (5, `use-value` gives another root); `mclass` from `(ui-view-classes program)`, asked here; the class
+  mirror made if absent (one `ui-view-as`, `%reconcile-next` from `%empty-mirror`, its facts with `(:mirror H CLASS)`,
+  `made` = the commit; no commit); the view with `since` = `pushed` = the commit; `%link-told :connected`;
+  `transport-frame … :tree mount-ops n`; the rest.
+- Away: `%link-told :away`, the rest. Nothing is pushed while away.
+- Back `(ui-view-back run view &key commit)` and a send: `%link-told :connected`; with a transport the frame
+  `(ui-resync run (or commit pushed) :view id)` answers, `pushed` = n; the rest.
+- Detach, timeout: the view leaves the table; `%link-told :detached`; the rest; `%cancel-requests`; its class mirror
+  is dropped when no view of the class is left (its facts go, also `(:handler-set …)` of `made`; no commit).
+- End, in `%quit`: before the mirror is emptied, `end-frames` ← `(id . removes-and-destroys of what it shows)` per
+  connected view (nothing when there is no view); the existing removes, `%base-quit` (plus `:mirror`), the empty
+  mirrors, `backend-commit`, report; `%run-end :done`; then `%end-views`: `transport-frame … :end ops n` per connected
+  transport view in attach order; then per view in attach order a quiet give-up (`%link-told :detached` only: no
+  message, no cancel form, no revalidation), its `end-frames` entry dropped after it; then `backend-quit`.
+  `%abort`: `%run-end :aborted`, `%end-views` with no frames.
+
+**4. Rules** (data; Lisp builds facts and takes the answer).
 
 ```lisp
-(diff-children (parent olds news path)             ; NEWS: nnodes
-  (let ((new-by-key (%key-table news))             ; EQUAL table key -> nnode
-        (old-by-key (make-hash-table :test 'equal)) (waiting '()) (met (make-hash-table :test 'eq)))
-    (dolist (o olds)                               ; 1. removals, old order
-      (let ((n (gethash (mnode-key o) new-by-key)))
-        (if (and n (eq (mnode-class o) (%node-class (nnode-node n))))
-            (progn (setf (gethash (mnode-key o) old-by-key) o) (push o waiting))
-            (take-away parent o))))                ; movers: answer 2
-    (setf waiting (nreverse waiting))
-    (loop for n in news for i from 0
-          for o = (gethash (nnode-key n) old-by-key)
-          collect (cond (o (loop while (and waiting (gethash (first waiting) met)) do (pop waiting))
-                           (if (eq o (first waiting))
-                               (pop waiting)
-                               (progn (emit :remove parent (mnode-handle o))
-                                      (emit :insert parent (mnode-handle o) i)
-                                      (setf (gethash o met) t)))
-                           (diff-node o n parent path))
-                        ((mover-of n) (move-in parent n i path))      ; answer 2
-                        (t (let ((m (build n parent path))) (emit :insert parent (mnode-handle m) i) m))))))
+;; audience rules: (ui-audience-rules) is a copy of the first two; :echo :per-view appends the third
+(rule (:ask 20 ?v) :- (:causing ?v) (:shows ?v))
+(rule (:ask 40 ?v) :- (:shows ?v))
+(rule (:echo-to ?v) :- (:echo ?s ?h ?p) (:shows ?v) (/= ?v ?s))
+;; fixed, in the base beside them (as +run-rules+ is fixed): lowest rank, then the display, then attach order
+(rule (:asked ?v) :- (aggregate :min ?r ?x (:ask ?x ?y)) (:ask ?r ?v))
+(rule (:ask-order ?o ?v) :- (:asked ?v) (:order ?v ?o))
+(rule (:ask-first ?v) :- (aggregate :min ?o ?x (:ask-order ?x ?y)) (:ask-order ?o ?v))
+;; two more default event rules (+event-rules+)
+(rule (:refused ?e 10 :gone) :- (:outside ?e))
+(rule (:refused ?e 15 :denied) :- (:denied ?e))
+;; the request rule, +run-rules+ 4, replaces (:left 1)
+(rule (:shown ?h) :- (:shows ?v ?h))
+(rule (:cancel ?order ?h ?n) :- (:detached ?v) (not (:shown ?h)) (:node ?order ?h) (:isa-node ?h ?c)
+                                (:asks ?c ?n) (:handler ?h ?n))
 ```
-Each kept child is popped once: O(siblings). Judges: every golden list of `reconcile-test`, `many-siblings-same-ops`,
-the three ratios of `reconcile-scale-test`. `%first-duplicate keys`: one pass counts each key in an EQUAL table, a
-second pass returns the first key in sibling order whose count is above 1: the same key 0.5.0 names
-(`many-siblings-same-duplicate`). Below about 16 siblings the 0.5.0 list code may stay (a table per three-child parent
-costs more than `assoc`): one threshold constant; the brief's "window of 20" row is what decides it.
 
-**2. Movers.** An old mnode M is a mover when `(gethash name NEW-RUNS)` is an nnode of M's class
-(`(gethash name (mirror-runs old))` gives M). TAKEN is an EQ set of handles for this reconcile.
-- `take-away parent o` (rule 1): O a mover: unless taken, `(:remove parent h)`, mark; no `:destroy`. Else `rescue o`:
-  walk O's old subtree in old order, not below a mover; each mover not yet taken: `(:remove (mnode-parent m) h)`,
-  mark; then `(:remove parent h) (:destroy h)`. The walk only enters children in SHELTER, the set of ancestors'
-  handles of the old run-keyed nodes that are movers (built once from `mnode-parent` chains, movers x depth), so a
-  destroy of a subtree without movers costs what it did in 0.5.0.
-- `move-in parent n i path` (rule 2, in DIFF-CHILDREN and in BUILD's child loop): unless taken,
-  `(:remove (mnode-parent m) h)`, mark; `(:insert parent h i)`; `diff-node m n`. Taken once holds by the set (rule 3).
-- Another class (rule 4): no mover, so the old one is destroyed by rule 1 of the reconciler and the new one built.
-- A run-keyed child that its own parent's DIFF-CHILDREN keeps never reaches these two functions: the 0.5.0 ops
-  (`move-among-siblings-is-the-old-move`).
-- `use-plain-keys` sets a flag in `%normalise`: NEW-RUNS is emptied and no longer filled, so `%diff` has no mover and
-  no second condition; keys stay the forms, so a node under its old parent is kept (`duplicate-run-key` expects
-  `(:create 5 …) (:insert 4 5 0)`). `mirror-runs` then holds the first node of a name in tree order.
-- Cycle `old @a(@b)`, `new @b(@a)`: traced by hand, each is taken once and the diff terminates. Deferred by
-  decision 26; not built for, not broken.
-Judges: `run-key-test` goldens (later, earlier, new, removed parent, other class, duplicates).
+- The base is `event ++ view ++ choose ++ audience ++ the three fixed rules`.
+- Echo: `(%answers base '(:echo-to ?v) (list* '(:echo SOURCE H PROP) shows))`, SHOWS `(:shows V)` for each view not
+  given up whose tree holds H and `(:shows :display)` when the run's mirror does. `ui-dispatch` records the pending
+  value only when some rule of the base has the head `:echo-to` (a flag made once in `%view-options`): with the
+  default rules there is no query and no `owed`.
+- Ask `(ui-request-view run key-path &key view (cause *ui-event-view*))`: SHOWS as the brief says (connected views,
+  one `%mirror-lookup` per mirror, the root's chain for a subtree view); VIEW given → it, when it is in SHOWS, else
+  NIL; else `(%answer '?v (%answers base '(:ask-first ?v) facts))` with `(:shows V)`, `(:order :display 0)`,
+  `(:order V i)` in attach order and `(:causing CAUSE)` only for a non-NIL cause (NIL is no logic constant).
+- `:outside`: `%judge-and-apply` assumes `(:outside ID)` when the handle is in some mirror (`%handle-mirror`, one
+  hash lookup per mirror) and not in the sender's tree. `ui-refusal-text :gone` words it when the proof rests on
+  `:outside` (as the `:stale` method picks its text); the event fact is appended to BECAUSE when the proof lacks it.
+- `:denied`: assumed after the evaluation of 5. Text: `denied: view 3 may not click main/save`.
+- Request: `%cancel-set` walks every mirror and assumes `(:shows V H)` per view left and request node H in its tree.
+- Resync kind: rule 3 as it is; only the `(:kept K)` fact is the view's.
 
-**3. Trap 1: who walks an old subtree on `:destroy`.**
-| Place | With a mover |
-|---|---|
-| `%base-commit` `:destroy` via `%subtree-handles` (`src/rules.lisp`) | the one real bug: skip every handle that `(%mirror-node new h)` still has. The gone ones also lose `(:run-key h name)`, `(:total h n)`, `(:row c h i)`, each built from the OLD mnode (key, props, parent, row): no read of the base |
-| `%commit-changes` | walks no subtree; gains `:moved` at an `:insert` of a handle OLD has under another parent (`mnode-parent`), `:from` its old path |
-| `%commit-plist` | `:closed` also gets that old path. Placed at the `:insert` op, as `:moved` is; the brief says "in op order among the `:destroy`s" and the one test has no destroy: owner to confirm insert vs `:remove` |
-| `%resolve-echoes run old` | the old path is right for an echo reported on the old tree; no change |
-| headless `backend-destroy`, `%view-apply` `forget`, a native backend | safe by op order: the rescue `:remove` precedes the `:destroy`, so the mover is no longer below. A view resyncing by ops replays the same order |
-| `%cancel-set`, `ui-deliver` (`:gone` is `(:mounted h)`) | read the new mirror / the base: covered by the first row |
-One helper `%moves ops old new` -> `((h old-path new-path) …)` feeds `:moved`, `:closed` and restoration.
+**5. Access.** `%decide` (src/agent.lisp) gets `&key policy context` and is the one evaluation for agents and views:
+`stack-policy:evaluate-policy`, `make-policy-request`, `decision-effect`; nothing copied. Attach:
+`(%decide run "read" root nil :policy (%run-view-policy run) :context '((view-class C) (principal NAME) (kind KIND)))`;
+not `:permit` → `ui-view-denied` (run, view: the id asked for, decision) inside a loop with `use-value`. Event, only
+for a node in the sender's tree: `(%decide run (string-downcase name) path role …)`; not `:permit` → `(:denied ID)`.
 
-**4. Choose** (`src/choose.lisp`; decisions are logic-protocol calls, Lisp only builds facts and substitutes).
-- The run's resolver (`%choice-resolver run reuse`) is called at step 4 with the choose and its key path; C is
-  `(ui-path-string path)`. Per alternative I: `(stack-logic:query base `(and ,@body) :limit 1)` with `?VIEW` (by
-  name, any package) replaced through `substitute-bindings` by `:display`; no `:when`: eligible. Then
-  `(stack-logic:query base `(:chosen ,C ?i) :assume facts)` with FACTS the `(:alternative C I)` and `(:eligible C I)`;
-  the first answer (logic-protocol's order) is mounted; none: NIL. Verified: gives `((?i . 0))` on the test's rules.
-- `:view-rules` and `:choose-rules` go into `%make-base` beside the event rules.
-- The record `(path C names chosen bodies)` goes on the nnode; the run keeps the list (`%run-choices`) per reconcile.
-- `:because` (in `ui-choices`, UI thread through `ui-call`): `copy-program` of the base, `add-rules` of
-  `(rule (:eligible C I) :- (:alternative C I) body…)` per alternative, `explain copy (:chosen C I) :assume
-  alternatives`, `proof-base-facts`, minus the `:alternative` facts. Verified: `((:view-fact :display :width 800))`
-  for the wide case and nothing left for the alternative without `:when`.
-- Construction check `:when`: `stack-logic:rule-unsafe-variables` on the body after the `?view` substitution
-  (verified: `(?x)` for a variable only a negation binds); `aggregate-literal-p` refuses aggregates.
-- `:depends`, as rules over facts about rule forms. A rules-only program per run (`%run-depends`), made once from
-  `(ui-run-view-rules)`, the choose rules and the event rules through `parse-rule`, `rule-head`, `rule-body`,
-  `atom-relation`, `atom-args`, `builtin-literal-p`: `(:reads HEAD REL)`, `(:reads-name HEAD REL NAME)` when the name
-  argument of `:fact` (first) or `:view-fact` (second) is a constant, `(:reads-whole HEAD REL)` otherwise,
-  `(:derived REL)` per head, `(:own :alternative)`, `(:own :eligible)`. Per choose, assumed: the same three kinds with
-  C as the head for its `:when` literals (negated ones too), and `(:reads C :chosen)`.
-  ```lisp
-  (rule (:reach ?c ?r) :- (:reads ?c ?r))
-  (rule (:reach ?c ?r) :- (:reach ?c ?h) (:reads ?h ?r))
-  (rule (:base ?r) :- (:reads ?h ?r) (not (:derived ?r)) (not (:own ?r)))
-  (rule (:depends-whole ?c ?r) :- (:reads-whole ?c ?r) (:base ?r))
-  (rule (:depends-whole ?c ?r) :- (:reach ?c ?h) (:reads-whole ?h ?r) (:base ?r))
-  (rule (:depends-name ?c ?r ?n) :- (:reads-name ?c ?r ?n) (:base ?r) (not (:depends-whole ?c ?r)))
-  (rule (:depends-name ?c ?r ?n) :- (:reach ?c ?h) (:reads-name ?h ?r ?n) (:base ?r) (not (:depends-whole ?c ?r)))
-  (rule (:concerned ?c) :- (:touched ?r ?n) (:depends-name ?c ?r ?n))
-  (rule (:concerned ?c) :- (:touched ?r ?n) (:depends-whole ?c ?r))
-  ```
-  The answers become `(REL)` / `(REL NAME)` and go through `sort-facts`. Judges: `depends-names-base-facts`
-  (`((:fact) (:mounted) (:view-fact :width))`), `view-rules-and-choose-rules`.
-- Revalidation (`%revalidate run touched principal view`): `(:concerned ?c)` with `(:touched REL NAME)` and the kept
-  chooses' facts assumed; each concerned choose is decided again; no index differs: nothing. Else
-  `%batch-note run principal view`, then `%commit-tree run (%run-tree run)` with a resolver that reuses the kept
-  index of the chooses not concerned. `%commit-tree` is the middle of today's `%render` (reconcile, `%note-commit`,
-  `%apply-ops`, `backend-commit`, the report, clearing the batch slots); `%render` = `%call-view` + `%commit-tree` +
-  posts and subscriptions. Callers: `ui-set-view-fact` (not when the value is `equal` to the held one), and
-  `%link-changed` / `ui-attach-view` / `%give-up` for `(:view)`, `(:link)` and the view's `:view-fact`s. Inside a
-  dirty batch nothing is done: the batch's render decides (`set-fact` runs in `%execute`, before it).
+**6. Traps.**
 
-**5. Collections.** `collection` in `src/nodes.lisp`; `%normalise` gives each row nnode its index (offset + position
-as written, or the nth of indices), `record` copies it to `mnode-row`, so a row the filter dropped shifts none.
-- Facts in `%base-commit`: a collection is *touched* when an op creates it, sets its `:offset`, `:indices` or
-  `:total`, or inserts/removes under it (`mnode-parent` of the op's handle in OLD or NEW). Per touched collection:
-  the row facts of its OLD mnode against those of its NEW mnode in an EQUAL table, only the difference asserted and
-  retracted; `(:total h n)` likewise. Cost: the window per touched collection, nothing for the others, never the
-  total. No rule joins rows at query time. Judges: `collection-facts`, `row-that-left-is-gone`.
-- `:range`: `(:range . :on-range)` in `+event-slots+` / `+handler-props+`, `:range` in `+offline-default-drop+`, no
-  entry in `%echo-prop` (so no `:target` fact and no stale rule). The agent action after `:activate`.
-- `:outside-window` (`src/agent.lisp`, where a path fails to resolve): the deepest mounted prefix is a collection
-  whose total is not the number of its rows; `ui-error-collection` is that prefix. Raised before the log, as `:missing`.
-- `ui-row`: the collection's mnode by `%mirror-lookup`, then its children by `mnode-row`.
+1. `%reconcile-next` threads `next-handle` through every reconcile, the making of a class mirror included; `%quit`
+   keeps `(%empty-mirror next-handle)`.
+2. A view's event resolves in `(%mirror-for run (%view-mclass view))`; `ui-dispatch`, `%event-facts` and the trial take
+   the sender's mirror (from `*%view*`). `ui-handle-key`, `%node-text`, `%shown-value` use `%handle-mirror`. Native
+   dispatch, agents and reports stay on the run's mirror.
+3. 2.4's condition replaces `(when ops`. `ui-ops`, the report and `ui-changes-since` see the run's ops only; such a
+   commit is an entry with no change, as a no-op batch already reports to an observed run.
+4. 1 and `%view-frame-ops`. `(ui-resync run commit)` reads the unchanged log.
+5. No commit; `(:handler-set H EV made)`, retracted with the mirror. An event of the view names a commit ≥ `made`.
+6. The frame step is in `%commit-tree` (2.5, 2.6). One resolver per commit for every mirror; its records of all
+   mirrors go to `%run-choices`, so a revalidation re-reconciles the kept class trees too.
+7. Pending only with an `:echo-to` rule; the query at the commit, once per `(handle prop)`; `backend-set` in 2.5; SKIP
+   keeps the display's op in the 0.5.0 log; the audience is in the `%extra` for a resync. Default rules: no op, no
+   frame, no number changes.
+8. 3, End: frames, then quiet give-ups through `%link-told`, the away views too.
+9. The headless view asks: its `backend-view-link :after` method, hearing `:detached` while its own link is
+   `:connected` and `(ui-quit-p run)`, calls `(ui-resync run commit :view id)` and takes the answer as its last
+   frame. The run answers `(:end OPS N)` then because the view's `end-frames` entry lives until its give-up is over;
+   afterwards, and for an away or unknown view, `(:end nil N)`. A headless view has no transport.
+10. `backend-commit` keeps its test (`view commit < run commit`) and asks with `:view`; every commit calls it.
+11. A record follows the moves of the mirror its view shows; the record of a view not attached follows the run's.
+    `%restoration-follow` gets the ids to rewrite; with no class mirror it is 0.6.0's.
+12. 3, Attach: keys ignored, no access check, `%back` (a transport gets its frame from `pushed`).
+13. `:outside` is assumed first and the policy is not asked then; ranks 10 and 15 order the rest; a non-permit of any
+    kind is `(:denied ID)`. The display and agents never reach this code.
+14. `%transport-call` (the `%backend-op` pattern: `handler-bind` to `ui-transport-error`, `restart-case` with
+    `continue` and `detach-view`) wraps both generic functions, outside every op. `detach-view` in the push loop only
+    marks; the give-up runs after the loop, and `pushed` is set before each call, so a commit made by a give-up
+    neither skips nor repeats a frame.
+15. Nothing is asked of a backend: `backend-view-link` and `backend-commit` as they are.
 
-**6. Restoration** (`src/views.lisp`). `%run-restoration`: EQUAL table view -> ordered list of `(key-path . state)`;
-it is never removed with a view. One check function for a report and for `:restoration`. `%hand-record run view`
-calls `backend-view-restoration` with a copy when the record is not empty, from: `ui-attach-view` (a new id after its
-`backend-view-link`; a live id again), `%link-changed` on `:away` -> `:connected` after `backend-view-link`,
-`ui-hand-off` for TO, `%run-start` after the first mount for `:display`. Moved nodes: after a commit, for each entry
-the longest old path of `%moves` that is a prefix of its key path is replaced by the new path, in one pass over the
-original paths (a mover inside a mover would otherwise lose its entries to the outer rewrite). Hand-off: TO's entries
-in place with FROM's state where FROM has the key path, then FROM's other entries in FROM's order.
+**7. Cost.** No view, no class, default rules, per batch: three NIL tests (`class-mirrors`, `owed`, `views`), one slot
+write, one `ui-view-as` (its default method is the `ui-view` call). No query, no `%extra`, no copy of a mirror. Per
+commit otherwise: one view call and one reconcile per mirror; one projection per distinct root in use, linear in the
+ops of the commit; one list per connected transport view. Per reported value with an `:echo-to` rule: one query.
 
-**7. ui-protocol#32.** One write, at the end of `%act` after its own checks: `(let ((outcome '(:refused :stale)))
-(unwind-protect (… setf outcome …) (%log-act run fields outcome)))`. The default covers an unanswered
-`ui-stale-change` (a non-local exit) and `use-current`; `rebase` and `force` set what the judgement ended with.
+**8. Not expressible / exports.** Nothing. No export is missing.
 
-**8. Quadratic on the commit path besides the diff (read from the source).**
-- `%commit-changes` and `%commit-plist`: `(assoc handle paths)` per op, so ops x ops for a commit of many `:set`s or
-  `:destroy`s. Fix: EQ tables handle -> path.
-- `%base-commit`: `%changed-facts` is one logic query per `:set` op. Linear only if the Datalog backend indexes the
-  first argument. To measure; if it scans: one `(:changed ?h ?p ?n ?a)` read per commit into a table.
-- headless `backend-insert` / `backend-remove` and `%view-apply`: `append` + `subseq` / `remove` per op: a first mount
-  of N siblings conses N²/2. Fix: children in an adjustable vector (append O(1), middle insert a `replace`).
-- `%apply-ops`: `member` over SKIPPED per op; a table when it is not empty.
-- `%mirror-lookup`: `find` per level, linear per lookup: left.
+**9. Risks.** (a) The log entry for a commit with no display op: UA's watches and `ui-changes-since` (`agent-*`,
+`changes-*` suites). (b) `%base-commit` split per part: UL's row and collection facts. (c) `%link-changed` split and
+the end path: UD `view-*`, UR `outbox-*`, `stale-rule-test`. (d) Movers across a subtree root: no sealed test; the
+reviewer's case. (e) `%run-end` now comes before the give-ups: a `ui-call :wait t` pending at a quit fails as before.
 
-**9. Risks and gaps.**
-- No blocking gap found in logic-protocol 0.8.1. Known: `explain` wants a ground atom, hence the copy. Observed:
-  `proof-base-facts` lists assumed facts (`(:alternative C 0)`), so they are removed by relation, as the brief says.
-- Unsure: the place of a move in `:closed` (answer 3); run keys registered after the filter (a dropped node holds no
-  run key) versus before; a relation that is both a rule head and asserted counts as derived in `:depends`;
-  the cost of `query … :assume` on a base of 10000 rows, which every choose decision pays twice.
-- `mnode` and `mirror` grow by two and one slot: `%mnode` / `%mirror` callers outside `reconcile.lisp`
-  (`%quit`, `%mount-ops` users) must be checked with `source-find-references` before the edit.
+**Invariant.** For a connected view V and every commit n: the frame V gets (pushed or asked) is
+`(ui-resync run (1- n) :view V)`, and its `:tree` frame followed by its frames is `%view-mount-ops` now, less what V
+reported itself. Handles are disjoint across mirrors; the log has one entry per kept commit; `(:mounted H)` holds iff
+some mirror has H; after the end no view is left and `ui-resync` answers `:end`.
+
+**For the owner.** Closing the only window root of a class mirror from a view of that class quits the run, as it does
+today for a view of the run's mirror. The proposal keeps that; say if a class view's close should only detach it.
 
 <!-- proposal-a -->
 
@@ -206,151 +225,165 @@ in place with FROM's state where FROM has the key path, then FROM's other entrie
 
 ## Proposal B
 
-### B: the plan is data, the run interprets it (Design 2, with one key rule)
+Ideator B (starts from Design 2 of the plan). Insert right after the marker; leave the marker in place.
 
-Family: a different representation, not a hook. The obvious design (Design 1) gives `%reconcile` a resolver
-closure that calls from the pure core into the run's fact base. Here the core never calls out. It is split into two
-pure functions over a first-class value, and a `choose` is left in that value as data for the run to fill:
+### B: journals written at the commit (a representation, not a new generic)
+
+Family. The obvious shape (Design 1) keeps one commit log and lets `ui-resync … :view` project it when asked. B is
+Design 2 turned into a **representation**: what a view is owed is *stored*, per shown thing, at the commit, while the
+old and the new mirror are both in hand. `ui-resync`, the transport push, the `:end` frame and the headless ask only
+read. No new generic function, no new export, no channel class. Everything is protocol `src/`, except the last
+paragraph of 3 (headless). Tried on image `ui-uv-2f8e-ideate-b` (killed): the rule forms of 4 and the policy probe of 5.
+
+**1. Data.**
+- `ui-run` slots added: `view-class`; `next-handle` (the one counter); `sides`, a list in creation order of
+  `(%side class mirror tree journal)`, one per class mirror; `lenses`, a list of `(%lens side root top journal count)`,
+  one per distinct (mirror, root) with ROOT non-NIL (SIDE NIL: the run's mirror; TOP: handle at ROOT now or NIL; COUNT:
+  views not given up); `owed`, newest first, `(n (h prop value . audience) …)`; `ending`, an alist id → end ops, set
+  only inside `%quit`; `audience-rules`, `view-access`, `echo-ruled` (does any audience rule have the head `:echo-to`:
+  read once from the rule forms when the run is made).
+- A journal is `(since . log)`, LOG `((n . ops) …)` newest first, dense from SINCE+1, cut to `commit-history`. Three
+  owners: the run (`%run-commit-log`, as today, now dense: `(n)` for a commit with no op of its own, which
+  `%base-commit`'s `kept = n - (length log)` already assumes), a side, a lens. A view with no root reads its
+  mirror's journal: no lens is made for it, so UD views cost nothing new.
+- `%view` slots added: `root`, `transport`, `side` (NIL: the run's mirror), `lens` (NIL: the whole mirror), `pushed`
+  (commit of the last frame handed to its transport).
+
+**2. One commit** (`%commit-tree run tree &optional decided`; `%render` is unchanged but for `%call-view`, which
+calls `(ui-view-as program model (ui-run-view-class run))`).
+1. `owed` ← `(%owed run)`: NIL at once unless `echo-ruled` and an echo is numbered `commit+1`. Else one query per
+   pending echo (4) → `(h prop value . audience)`, VALUE by `%current-prop` in the mirror that holds H.
+2. Reconcile the run's mirror, then each side in order, each seeded with `next-handle` (`copy-mirror` + `setf
+   mirror-next` only when they differ, so a run with no side copies nothing) and writing it back. A side's tree is
+   `ui-view-as` on a fresh render (same `retry-view` / `use-previous-view` restarts) and its kept `tree` on a
+   revalidation; the same `resolve` closure of `%choice-resolver`, no support filter; `%run-choices` stays the run's.
+3. Commit iff `(or ops side-ops owed)`: `%note-commit` logs `(n . (display-echo-ops ++ ops))`, calls `%base-commit`
+   with the reconcile ops only, then `(%base-side run side n ops old new)` per side (the same delta code, factored
+   out of `%base-commit`, plus `(:mirror H CLASS)` on a create and its retraction on a destroy), each side's and each
+   lens's journal entry (`%project`, below), `(push (cons n owed) owed-journal)`.
+4. `%restoration-follow` per mirror, over the records of that mirror's views (the run's mirror: all the others).
+5. Backend: `backend-set` for each owed op whose audience has `:display` (through `%apply-ops`, so skips hold), then
+   `%apply-ops` of the run's ops, then `backend-commit`. A headless view asks here.
+6. `(%push-frames run n)`: a snapshot of `%run-views`; each still-connected view with a transport, in attach order,
+   gets `(transport-frame tr run id :ops (%view-ops run view n) n)`, then `pushed` ← n. `detach-view` only marks the
+   view; the marked ones are given up after the loop.
+7. Batch end and report as today, from the run's own reconcile ops.
 
 ```lisp
-;; src/reconcile.lisp
-(defstruct (nnode (:constructor %nnode (key node class children parent)))  ; one normalised node
-  key node class children parent)      ; CHILDREN a simple-vector; NODE is a CHOOSE for a pending place
-(defstruct (plan (:constructor %plan (roots pending run-keys plain)))
-  roots pending run-keys plain)        ; PENDING: choose nnodes in tree order; RUN-KEYS: name -> nnode (equal)
-(defun %normalise (tree filter) ...)   ; -> plan. The ONLY place keys, checks, conditions and the filter live
-(defun %normalise-under (parent-nnode key node filter) ...) ; -> nnode: one chosen node, placed under KEY
-(defun %diff (mirror plan choices) ...); -> (values ops mirror). CHOICES: eq table pending nnode -> nnode | :none
-(defun reconcile (mirror tree)         ; pure, public, unchanged signature
-  (let ((plan (%normalise tree nil)))
-    (when (plan-pending plan) (error 'ui-tree-error :reason :choose :node (nnode-node (first (plan-pending plan)))))
-    (%diff mirror plan nil)))
-;; src/choose.lisp (new, after rules.lisp): the run's part
-(defun %decide-plan (run plan) ...)    ; -> choices table + the list ((path-string index nnode) ...) = %run-choices
+(defun %view-ops (run view n)   ; one commit as VIEW is owed it; UI-RESYNC appends these for COMMIT+1 .. now
+  (append (loop for (h prop value . audience) in (cdr (assoc n (%run-owed run)))
+                when (member (%view-id view) audience :test #'equal) collect (list :set h prop value))
+          (copy-tree (cdr (assoc n (cdr (%view-journal run view)))))))
+
+(defun %project (lens ops old new)   ; OLD, NEW: the lens's mirror before and after -> the lens's ops
+  ;; TOP changed (came, went, another handle): (:remove 0 old-top) (:destroy old-top), then
+  ;; (%mount-ops new (list new-top)): %MOUNT-OPS gains an optional root list and so ends in (:insert 0 H 0).
+  ;; Same TOP: keep an op when its subject is under TOP by the parent chain (MNODE-PARENT; NEW for :create :set
+  ;; :insert, OLD for :remove :destroy): O(ops x depth), never a walk of the subtree.
+  ;; A mover (%MOVED-P) coming in from outside: its mount ops from NEW before its :insert, and the later ops
+  ;; under it dropped; one leaving: (:destroy h) after its (:remove p h).
+  …)
 ```
+`(ui-resync run commit &key (view nil view-p))`: ended run → `(values :end nil n)`; inside `%quit`, a view in
+`ending` → `(values :end ops n)`; no VIEW → 0.5.0's body on the run's journal; VIEW → `%known-view` (so
+`ui-unknown-view` and its `use-value`), then `:ops` with the `%view-ops` of each commit after COMMIT, or `:tree`
+with `(%mount-ops mirror roots-the-view-shows)`. The kind is the existing rule 3 of `+run-rules+`, asked with
+`(:kept (max run-floor journal-since))`: no new rule.
 
-Design 2's weakness (keys computed twice) is gone: the run never computes a key, it reads `nnode-key` up the
-`parent` chain of a pending nnode (`%nnode-path`), so `use-positions` and the filter are already applied.
-What it buys over Design 1: (a) the run keeps `%run-plan` beside `%run-tree`, so revalidation re-decides chooses on
-the kept plan and calls `%diff` again WITHOUT normalising again: no placement check, `ui-duplicate-key`,
-`use-positions` or support-filter restart fires a second time outside a batch (Design 1 must re-run its first pass or
-cache it); (b) all pending chooses of one nesting level are decided by ONE assumed query; (c) `reconcile` is pure by
-construction, with no "resolver that signals". Cost: one more struct per node per commit (the 0.5.0 `%siblings`
-already conses a pair per node), and a condition inside a chosen alternative's subtree fires after the rest of the
-tree's pass (level order), not in preorder. No 0.5.0 tree has a choose, so decision 5 holds; if a sealed choose test
-pins preorder, fall back to calling `%decide-plan` per pending nnode from `%normalise` (that is Design 1).
+**3. Attach, away, back, detach, end.** `%link-changed` is split: `(%link-told run view link)` = `backend-view-link`,
+`transport-link`, the view facts → the changed keys; the rest (restoration hand-over, `view-event` messages,
+`%revalidate`) stays in `%link-changed`, which calls it first.
+- Attach (new id): type checks (`root` a proper non-empty list, `transport` a `ui-transport` or NIL), access (5),
+  then the side: made when CLASS is in `(ui-view-classes program)` and is not the run's class and has none
+  (`ui-view-as`, reconciled from `(%empty-mirror next-handle)`, node facts with `(:handler-set H EV now)` and
+  `(:mirror H CLASS)`, journal `(now)`: no commit, no backend op), the lens found or made, the view pushed on
+  `%run-views`; `%link-told :connected`; the transport's `:tree` frame, `pushed` ← now; then the rest. The frame goes
+  before `%revalidate` so a commit made there cannot reach the transport first.
+- Away: `%link-told :away`, nothing pushed. Back (`ui-view-back run view &key commit`, or a send): `%link-told
+  :connected`, then for a transport `(ui-resync run (or commit pushed) :view id)` → `transport-frame`, then the rest.
+- Detach / timeout: `%give-up` as today (told `:detached`, the `:detach` message, the cancel forms), then the lens
+  count; a lens at 0 goes; a side with no view left goes with its facts (the `:mirror` relation gives its handles)
+  and its journal. No commit.
+- End (`%quit`): `ending` ← id → `(:remove 0 h) (:destroy h)` of the roots each *connected* view shows (computed
+  before anything is emptied); the run's removes, `%base-quit`, sides dropped; `backend-commit`; `transport-frame …
+  :end ops n` per connected transport view; `(%give-up-all run)` = for every view, away ones too: out of
+  `%run-views`, timer off, `:detached`, `%link-told` only (no message, no cancel form, no revalidation); `ending` ←
+  NIL; `%run-end`; `backend-quit`. `%abort`: `%give-up-all` only.
+- Headless (uses exports only): `make-headless-view … :root` passes it and reads `ui-view-root`; `%view-take-frame`
+  calls `(ui-resync run commit :view id)`; `backend-commit` asks **every** connected view and keeps the answer
+  unless it is `(:ops nil N)` with N the view's own commit. That is how the view takes `(:end OPS 1)` at the quit's
+  `backend-commit` (trap 9) with no transport of its own; afterwards the answer is `(:end nil 1)`.
 
-**1. Linear diff.** `%normalise` is the 0.5.0 `%siblings` per parent in DFS preorder (the order 0.5.0 calls it:
-placement checks, keys, row-key check when the parent is a `collection`, duplicate condition, filter, then run-key
-registration), so conditions and restarts come in the same sequence. `%first-duplicate`: one pass counts keys in an
-`equal` table, a second pass in sibling order returns the first key with count > 1 (same key as `member k rest`).
-Greedy placement invariant (proved by induction on i from the 0.5.0 text): after new child i, L[0..i] is final and
-L[i+1..] is the kept old children not yet placed, in old order. So "L[i] is N's node" == "N's old node is the first
-kept old child not yet placed". Keep `kept` as a vector in old order, a `placed` eq table and a cursor that skips
-placed entries (amortised O(n)); a build never moves the cursor. Lookups: `equal` table key -> new nnode per parent,
-key -> old mnode per parent; below 8 siblings keep the lists (table setup would cost the 20-row window its 0.06 ms).
-Judges: `reconcile-test` golden lists, `many-siblings-same-ops`, `many-siblings-same-duplicate`, the three ratios.
+**4. Rules, as data** (all in the run's base, queried through `%answers`).
+```lisp
+;; +event-rules+, two more
+(rule (:refused ?e 10 :gone) :- (:outside ?e))
+(rule (:refused ?e 15 :denied) :- (:denied ?e))
+;; (ui-audience-rules): the two :ask rules; :echo :per-view appends the third
+(rule (:ask 20 ?v) :- (:causing ?v) (:shows ?v))
+(rule (:ask 40 ?v) :- (:shows ?v))
+(rule (:echo-to ?v) :- (:echo ?s ?h ?p) (:shows ?v) (/= ?v ?s))
+;; internal, added to the base beside them: the order within a rank is a rule too
+(rule (:ask-best ?r) :- (aggregate :min ?r ?x (:ask ?x ?y)))
+(rule (:ask-turn ?n ?v) :- (:ask-best ?r) (:ask ?r ?v) (:turn ?v ?n))
+(rule (:asked ?v) :- (aggregate :min ?n ?x (:ask-turn ?x ?y)) (:ask-turn ?n ?v))
+;; +run-rules+ 4, the request rule: (:left 1) is replaced
+(rule (:shown ?h) :- (:view-shows ?v ?h))
+(rule (:cancel ?order ?h ?n) :- (:detached ?v) (not (:shown ?h)) (:node ?order ?h) (:isa-node ?h ?c)
+                                (:asks ?c ?n) (:handler ?h ?n))
+```
+- Echo: assume `(:echo SOURCE H PROP)`, `(:shows V)` per view not given up whose tree holds H, `(:shows :display)`
+  when the run's mirror holds it; query `(:echo-to ?v)`. Checked: `:display`, integer and string ids mix under `/=`.
+- Ask: assume `(:shows V)` per *connected* view with a node at KEY-PATH in its tree, `:display` likewise,
+  `(:turn :display 0)`, `(:turn V i)` by attach order, `(:causing C)` only when C is not NIL (NIL is no logic
+  constant: `logic-syntax-error`); query `(:asked ?v)`. Checked: default → `:display`, a cause → the cause, the
+  phone rule → the phone, nothing shown → no answer. `:view` given: that designator when it is among the `:shows`.
+- `(:outside ID)`: assumed in `%judge-and-apply` when the base has `(:mounted H)` and the sender's tree does not
+  hold H (the view's mirror index, then the parent chain to its lens's TOP). `ui-refusal-text :gone` reads it.
+- `(:denied ID)`: assumed when the node is in the sender's tree and the decision of 5 is no permit.
+- Request rule: `(:view-shows V H)` per view left (connected or away, as UD counted) and per request node of each
+  mirror; `%cancel-set` walks every mirror that has a view.
 
-**2. Movers.** `mirror` gains two slots after `overrides` (BOA optionals, so `%mirror next roots index` callers
-stand): `run-keys` (equal table name -> handle) and `parents` (eql table handle -> parent handle, 0 for roots),
-filled in `record`, which already visits every node. `%diff` starts with `movers` = names in both
-`(mirror-run-keys old)` and `(plan-run-keys plan)` with `eq` classes, unless `(plan-plain plan)`; empty: every mover
-branch is skipped and the code path is 0.5.0's. A `taken` eql table gives "taken out once". Removals: old child not
-kept and a mover: `(:remove parent h)` unless taken; not a mover: when untaken movers remain, walk its old subtree in
-old order, not below a mover, emit `(:remove (gethash h parents) h)` each, then remove and destroy. New child (in
-DIFF-CHILDREN and BUILD) not kept whose run key is in `movers`: remove from the old parent unless taken, `:insert`,
-DIFF-NODE. `:duplicate-run-key` is signalled in `%normalise` at registration, i.e. after that parent's sibling
-duplicate check: two siblings give the 0.5.0 condition first, `use-positions` rekeys them, nothing is registered.
-`use-plain-keys` sets `plain`, stops registering and signalling for the rest of the pass. Judge: `run-key-test`.
+**5. Access.** `%decide` gains the policy and extra context as arguments; agents call it as today, views with
+`(agent-access-policy (ui-run-view-access run))` and the context `(run NAME) (view-class CLASS) (principal NAME)
+(kind KIND)`, plus `(role ROLE)` for an event. Attach: action `"read"`, resources `(list (ui-path-string root))` or
+none. Event: `(string-downcase name)` on the node's path string. The answer is read with
+`stack-policy:decision-effect` (probe: `:permit`, `:forbid`, `:no-decision`; context keys match by name, so
+ui-protocol's own symbols satisfy the sealed policy). No permit at an attach: `ui-view-denied` inside a
+`restart-case` with `use-value` (another root, checked again in the same loop that serves `ui-unknown-view`).
 
-**3. Trap 1, every walk of an old subtree on `:destroy`.** One helper replaces them all:
-`(%destroyed-handles ops old new)` -> handles below each `:destroy` root in OLD that `(%mirror-node new h)` does not
-have. Users: `%base-commit` (`%subtree-handles`: facts of a mover stay), `%commit-plist` and `%commit-changes` (the
-mover is `:moved` / under `:closed` with its old path from `(gethash h (mirror-parents old))`, never `:removed`),
-`%resolve-echoes` (path in NEW), headless `backend-destroy` and `%view-apply` `forget` (safe as they are: the op
-order removes the mover from the native child list before the destroy; pin with the reviewer's extra case),
-`%cancel-set` and `%mount-ops` (walk the NEW mirror only: nothing to do). Queued events are by handle: untouched.
+**6. Traps.** 1 `next-handle`, seeded and written back around every reconcile, at a side's first mount and in
+`%quit`. 2 A view's event looks in the view's own mirror only (O(1)); `ui-handle-key` tries the run's mirror, then
+the sides (per mirror, not per node); native `ui-dispatch` never searches. 3 The log is dense; reports, watches and
+`%run-changes` are computed from the run's own ops, so a side's commit is an empty change for them, like a no-op
+batch today. 4 Journals per owner, plus `owed`; without `:view` the answer is the run's journal as before. 5 N is
+the run's commit at the attach; the facts go with the side. 6 The frame step is in `%commit-tree`; one resolver.
+7 2.1 and 2.5; with the default rules `echo-ruled` is false and no line of 0.6.0's path changes. 8 `%give-up-all`.
+9 `ending` and `ui-resync`, above; a headless view has no transport. 10 One `backend-commit` per commit, one frame
+taken. 11 Per mirror (2.4). 12 A live id is back as it was: new keys ignored, no access check. 13 `:outside` and
+`:denied` are exclusive by construction, and rank 10 < 15. 14 `%transport-call` wraps both generics: `handler-bind`
+on `error` signals `ui-transport-error` under `restart-case` with `continue` and `detach-view`; detaches are
+deferred to the end of the loop, so no frame is skipped or repeated and no commit nests. 15 No backend generic
+function is added or changed.
 
-**4. Choose** (all calls checked on logic-protocol 0.8.1 / datalog 0.8.1 in a live image).
-- Construction check `:when`: `(parse-rule `(rule (:eligible) :- ,@body))` and `rule-unsafe-variables`, the
-  conditions mapped to `ui-tree-error :when` (`?VIEW` substituted first, so it counts as bound).
-- Decide, per level of pending nnodes: C = `(ui-path-string (%nnode-path p))`. Eligibility is one read per
-  alternative on the standing base, no assume: `(query base `(and ,@(substitute-bindings body view-binding)))`
-  (QUERY takes `(and LIT...)`; non-NIL = eligible; `?VIEW` found by `symbol-name`, bound to `:display`). Then one
-  `(query base '(:chosen ?c ?i) :assume facts)` with every level's `(:alternative C I)` and `(:eligible C I)`;
-  answers come sorted, so the first per C is the lowest index. Chosen nodes go through `%normalise-under` (placement
-  rule of the choose's parent, key = the choose's key); their pending chooses are the next level. No `cond` decides.
-- `:because` (only in `ui-choices`, a read): `copy-program`, `add-rules` one rule per alternative
-  `(rule (:eligible C I) :- (:alternative C I) ,@body)`, `explain` the ground `(:chosen C I)` with the
-  `:alternative` facts assumed, `proof-base-facts` minus `:alternative`. Tried: gives
-  `((:view-fact :display :width 800))` for the brief's example.
-- `:depends` as logic-protocol rules over facts about the rule forms (tried: gives the sealed
-  `((:fact) (:mounted) (:view-fact :width))`). Facts from `parse-rule` / `rule-head` / `rule-body` /
-  `atom-relation` / `atom-args` of `(program-rules base)` and of each `:when`: `(:head REL)`,
-  `(:reads-name FROM REL NAME)` for `:view-fact` / `:fact` with a constant name, else `(:reads-all FROM REL)`,
-  `(:choose C)`, `(:reads-all C :chosen)`, `(:assumed :alternative)`, `(:assumed :eligible)`. Rules, a constant:
+**7. Cost.** No view, no side, default rules: per batch two empty `dolist`s, one `eq` on `echo-ruled`, one compare
+of `next-handle`; no `ui-view-as` beyond the run's, no query. Per commit: one reconcile and one base delta per
+mirror; per lens O(its mirror's ops × depth); per connected view one `append`. Nothing is per node per view.
+`ui-view-offline-rules` and `%cancel-set` walk a tree, on demand only.
 
-  ```lisp
-  (rule (:reads ?a ?r) :- (:reads-all ?a ?r))        (rule (:reads ?a ?r) :- (:reads-name ?a ?r ?n))
-  (rule (:reach ?c ?c) :- (:choose ?c))              (rule (:reach ?c ?r) :- (:reach ?c ?q) (:reads ?q ?r))
-  (rule (:depends ?c ?r) :- (:reach ?c ?q) (:reads-all ?q ?r) (not (:head ?r)) (not (:assumed ?r)))
-  (rule (:depends-name ?c ?r ?n) :- (:reach ?c ?q) (:reads-name ?q ?r ?n) (not (:head ?r)) (not (:depends ?c ?r)))
-  ```
-  The meta program is built once per plan with chooses and kept on the run (`%run-depends`); `sort-facts` orders it.
-- Revalidation: `%base-update` returns logic-protocol's DELTA of the model (`update`'s value, today dropped).
-  `ui-set-view-fact`, attach and link transitions pass the changed fact to `%revalidate run fact principal`: the
-  chooses whose `%run-depends` entry covers it (`(REL NAME)` or `(REL)`) are decided again on `%run-plan`; equal
-  to `%run-choices`: return. Else `%diff` old mirror, the kept plan, the new choices, then the tail of `%render`
-  (`%note-commit` ... report) with `%run-batch-by` bound to the reporting view's principal (`+display-principal+`
-  for `:display`). No `ui-update`, no `ui-view`. Optional sharpening, same results: skip when `delta-relations`
-  holds none of the relations the choose reads directly (800 -> 900 leaves `:wide` out of the delta).
-- Judges: `choose-test`, all 23; `reconcile-does-not-choose`.
+**8. Gaps.** None found in logic-protocol or policy-protocol. No export is missing.
 
-**5. Collections.** The diff sees a stack. `%normalise`: a child of a `collection` without an explicit key is
-`ui-tree-error :row-key` with the row, at the key step. Facts in `%base-commit`, from ops only, through NEW's
-`parents` table: `:create` of a collection: `(:total h n)`; `:set h :total`: replace; `:set h :offset|:indices`:
-replace the `(:row h r i)` of h's rows (window-sized); `:insert p r i` where p is a collection: assert the row fact
-(index from the collection node and the row's position in the new mnode, read once per collection per commit into a
-table, not `position` per op); `:destroy`: `%destroyed-handles` retracts `(:row ? r ?)` read back as
-`%changed-facts` does. `:range`: a line in `+handler-props+`, a member of `+offline-default-drop+`, and no entry
-in `%echo-prop`, so no stale rule can match. `:outside-window` in `%act-facts` and the rooted `%read-tree`: when
-`%locate` fails, the deepest mounted prefix that is a collection with total unknown or /= its row count.
-Judge: `collection-test`.
+**9. Against Design 1, and risks.** For: the projection is exact with no history problem (a node that left a
+subtree since); a resync and a push read the same stored ops; an away view costs its lens's journal only. Against:
+state per (mirror, root) to make and drop, memory with many distinct roots (bounded by `commit-history`), and the
+`ending` window makes `ui-resync` answer differently for the length of one `backend-commit`. Most likely to break:
+`resync-test` and `view-link-test` (the dense log and `(:kept K)`), `fact-base-test` (`%base-commit` split),
+`outbox-test` and the three UR echo tests (the echo path), `choose-test` and `restoration-test` (commits from
+`%revalidate` during an attach), any sealed test that compares `(ui-event-rules)` with a literal list.
 
-**6. Restoration** (new `src/restoration.lisp`; never touches the diff). Run slot `%run-restoration`: `equal`
-table view -> alist. `%check-entries` (type-error before any write), `ui-report-restoration` (replace in place,
-append, remove), `ui-hand-off` (TO's alist with FROM's entries laid over, then FROM's rest), `%hand-restoration
-run view` = `backend-view-restoration` with `copy-tree` when not empty, called from `ui-attach-view` and `%back`
-right after `%link-changed`, from `ui-hand-off` for TO, and from `%run-start` after the first mount for
-`:display`. Moved nodes: after a commit with movers, for each `(old-path . new-path)` from `%commit-plist`'s
-`:moved` data, rewrite the entries whose key path has old-path as a prefix (records x movers, zero work otherwise).
-
-**7. ui-protocol#32.** In `%act`: delete the `stack-log:info "ui-act"` before the loop. One local `(log! outcome
-&optional reason)` is called at the five exits that passed the checks: `null outcome` -> `"ui-act"` info;
-symbol or non-`:stale` outcome -> refused with that reason; `use-current` -> `:stale`; `force` denied ->
-`:denied`; and a `handler-bind`-free unwind of an unanswered `ui-stale-change` -> `:stale` via `unwind-protect`
-flag `logged`. `%known-view` picks the text from whether the id is in the run's given-up set.
-
-**8. Quadratic today besides the diff (read from the source).**
-- `%commit-plist`, `%commit-changes`, `%resolve-echoes`: `%commit-paths` returns an alist and each op does
-  `assoc handle paths`: O(ops^2), plus a walk of the whole mirror. Fix: path of a handle by walking
-  `(mirror-parents m)` upward (`%mirror-path`), O(depth) per op; tree order for `:changed` from one walk that
-  fills a table.
-- headless `backend-insert` / `backend-remove` and `%view-apply`: `subseq` + `append` / `remove` per op, so a
-  first mount of n siblings is O(n^2). Fix: child lists as adjustable vectors with a fill pointer; readers coerce.
-- `%current-prop`: `assoc ... :test equal` over all overrides per prop of every diffed node. Fix: overrides as an
-  `equal` table copied by `%mirror-echo` only when written, or a per-reconcile table built once.
-- `%apply-ops` `skip-p` is `member` over failed creates: linear in failures only, leave.
-- `%changed-facts` is one indexed query per `:set`: follows the ops, leave.
-
-**9. Risks and gaps.** (i) Level-order conditions inside alternatives, above. (ii) `%diff` twice on one plan must
-not mutate nnodes: `choices` is a separate table for that reason. (iii) Eligibility costs one query per alternative
-per commit; if that shows in the collection numbers, cache by `(program-time base)`. (iv) Gap, logic-protocol:
-`explain` takes no rule assumptions, hence the `copy-program` per `ui-choices` call (O(base)); proposed export:
-`(explain program atom :assume facts :with-rules rules)` or `query`/`explain` accepting `(and ...)` goals with a
-proof. (v) Gap: no exported "relations a rule set reaches"; the meta rules above are 6 rules and stay in
-`src/choose.lisp` behind `%depends-program`; proposed export `(rule-dependencies program relation)`. (vi) Not
-measured: `copy-program` cost, and the 20-row window with tables; the solver measures both.
+**For the owner.** A run made with its own `:event-rules` that lack the two new rules refuses neither `:outside`
+nor `:denied`: the contract puts both in the default rules only. B builds that; adding them to the base
+unconditionally would be the safer reading.
 
 <!-- proposal-b -->
 
@@ -364,99 +397,92 @@ measured: `copy-program` cost, and the 20-row window with tables; the solver mea
 
 ## Solver decision
 
-(baseline counts, the chosen design and why, measurements, library gaps, rules kept behind one function,
-sealed tests that could not pass, final counts)
+The design chosen, what was taken from each proposal, the W0 baseline, then two or three lines per package.
 
-### Baseline (connection `ui-ul-6b1d-solve`, SBCL 2.6.11, head e9a88fd, before any edit)
+**W0 baseline** (image `ui-uv-2f8e-solve`, before any edit, `rove:run :ui-protocol/tests`): 433 tests, 393 pass,
+40 fail, all in the seven UV suites (view-class 9, subtree-view 6, echo 6 of 7, quit-frame 4, transport 8,
+view-access 5, request-view 2). `echo-is-for-the-run-by-default` passes, as task.md says.
 
-Whole suite through `rove:run-suite`: 97 cases fail, all in the six UL suites (the names task.md gives); the other
-289 (283 of 0.5.0 and the six UL controls) pass.
+**Chosen: Proposal A** (the commit log is the source; `ui-resync … :view` is the one function that knows what a
+view is owed; a subtree's projection is made at the commit and kept *in the log entry's extra*, so nothing is kept
+per view or per group outside the log). All of it in `src/`; `headless/` asks through exports.
 
-### Decision: Proposal A (one normalised tree in the core, hooks), with three things from B
+Why A over B. Both make the projection at the commit, with the old and the new mirror at hand, so both are exact.
+They differ in where the result lives: B keeps a journal per side and per lens, with a count per lens, made and
+dropped with views; A keeps one `%extra` beside the log entry and it leaves with the entry. A has no state whose
+lifetime is a view's, so nothing to get wrong at detach, away, back or the end, and `commit-history` bounds it
+without a second cut. A's `(max kept since)` covers the commits before a view's attach, which is what B's journal
+`since` did.
 
-- **Taken from A.** `%reconcile mirror tree hooks` = normalise, then diff. The normalising pass is the one place that
-  computes keys; it runs per parent in the 0.5.0 order (placement, keys, row keys, `ui-duplicate-key`, then the
-  chooses of that parent through the `:resolve` hook, the filter, the run keys). `reconcile` passes a resolver that
-  signals `ui-tree-error :choose`. `mnode` gains `parent` and `row`, `mirror` gains `runs` (BOA optionals, so the
-  0.5.0 constructors' callers stand). The diff keeps the 0.5.0 greedy placement through A's invariant ("N's old node
-  is the first kept child still waiting") with a cursor over the kept children. Movers, `taken once`, the rescue
-  before a destroy, `use-plain-keys` as A writes them. The meta program for `:depends`, restoration in the run, one
-  log record at the end of `%act`.
-- **Taken from B.** (1) One helper for trap 1: the handles below a `:destroy` in OLD that NEW no longer has; the fact
-  base, the report and the changes all read it, so a rescued mover is never treated as destroyed. (2) Paths by the
-  parent chain (`mnode-parent`) in place of `assoc` over an alist of every path. (3) The headless child lists stop
-  consing a list per op.
-- **Rejected from B.** The plan as a first-class value with pending chooses decided per level. It changes the order
-  in which conditions inside an alternative fire (level order, not preorder) and needs a second struct layer and a
-  choices table through the diff for one gain (revalidation without normalising again). A's resolver is called at
-  the choose's place in preorder, which is what "resolved where the reconciler computes keys" says. Cost accepted:
-  revalidation normalises the kept tree again, so a tree condition answered by a restart in the batch that made the
-  tree would be signalled again by a commit that a fact change causes; the kept tree is one that already reconciled,
-  and a revalidation that signals leaves the mounted choice as it is (written under "Risks" below when measured).
-- **Rejected from both.** A threshold below which the 0.5.0 list code stays: one code path, measured first.
+Taken from A: the slots (`view-class`, `audience-rules`, `view-access` + the policy made once, `next-handle`,
+`class-mirrors`, `owed`, `extras`, `last`, `end-frames`); `%extra` (skip, mirrors, subtrees, echoes); the unchanged
+shape `(n . ops)` of the commit log, with the display's echo ops first; `%link-told` split out of `%link-changed`;
+the end path (`%run-end`, then the `:end` frames of the transport views, then quiet give-ups) and trap 9: a
+headless view asks `(ui-resync run commit :view id)` from `backend-view-link` when it hears `:detached` on a run
+that is `:done`, and the run answers `(:end OPS N)` while the view's `end-frames` entry lives; `%decide` with
+`:policy` and `:context`; the event fact added to BECAUSE when the proof rests on `:outside` or `:denied` only.
 
-### What was built (and where it differs from the decision above)
+Taken from B: the flag `echo-ruled` read once from the rule forms (no audience query and no `owed` with the
+default rules); the transport's `:tree` frame at the attach goes before `%revalidate`, so a commit made there
+cannot reach the transport first; `(:view-shows V H)` as the name of the request rule's fact (it is in the run's
+internal program, and `:shows` with one argument is the audience rules' in the base); `detach-view` only marks the
+view inside the push loop and the give-up runs after it; the name `:turn` for the order of the `:ask` selection.
 
-- W1 to W7 are done; nothing is committed (the coordinator commits). Changed: `src/nodes.lisp`, `conditions.lisp`, `reconcile.lisp`, `rules.lisp`, `run.lisp`, `views.lisp`, `engine.lisp`, `commands.lisp`, `backend.lisp`, `agent.lisp`, new `src/choose.lisp` (last component of `ui-protocol`), `headless/headless.lisp`, `gallery/gallery.lisp`, `ui-protocol.asd` (0.6.0, description names UL; the tests form is untouched), `README.md`.
-- `%render` is now UI-VIEW plus `%commit-tree`, the one place a tree becomes a commit; revalidation calls `%commit-tree` with the kept tree.
-- The resolver gets a third argument, the choose's place (sibling positions from the root). The sibling pass of a parent runs before its children's, so the calls are not in tree order; `ui-choices` sorts the records by place.
-- **Not done from the decision:** the headless child lists still cons per op (`backend-insert`, `backend-remove`, `%view-apply` in `headless/headless.lisp`). It costs O(siblings) per insert or remove op, so a commit with few ops is unaffected and the three sealed ratios pass; a first mount of N siblings is still quadratic in the headless backend.
-- **One small-list branch exists after all:** `%first-duplicate` scans the list for 8 keys or fewer and uses a table above. The diff itself has one code path.
+Rejected:
+- B's headless `backend-commit` that asks every connected view and drops `(:ops nil N)` answers: it changes the
+  rule "a frame when the view is behind" to carry the `:end` frame, and makes `ui-resync` answer differently for
+  the length of the quit's `backend-commit`. A's window is per view and ends with that view's give-up.
+- A's "the choose records of all mirrors go to `%run-choices`": `ui-choices` is a 0.6.0 name about the run's own
+  mirror (decision 20). Each class mirror keeps its own records; `%revalidate` reads them all.
+- A's `use-previous-view` "per class mirror keeps that mirror" is kept, but a `%previous` tree is simply a mirror
+  that is not reconciled in that commit: there is no early exit, so an owed reported value still goes out.
+- Skipping the policy for `:view-access :act` in Lisp: every event of a view is one policy evaluation, the level
+  is data.
 
-### Measurements (live image, SBCL 2.6.11, Windows, headless, average per commit)
+The fixed selection rules of `:ask` (`:ask-rank`, `:ask-turn`, `:ask-first`) are in the base beside the audience
+rules; the request rule and `:view-shows` are in the run's internal program (`+run-rules+`).
 
-| Tree | one row's prop changes | the window moves by one row |
-|------|------------------------|-----------------------------|
-| `stack` of all 1000 text rows | 1.25 ms | 1.06 ms (two rows' props) |
-| `stack` of all 10000 text rows | 14.8 ms | 18.8 ms (two rows' props) |
-| `collection`, 20 of 1000 | 0.10 ms | 0.14 ms |
-| `collection`, 20 of 10000 | 0.13 ms | 0.13 ms |
+**As built** (all packages written, then one forced reload on the image: no warning; suite 433 pass, 0 fail).
 
-My "one row's prop" case changes the text of two adjacent rows, so the collection figures are above the brief's 0.06 / 0.09 ms; they do not depend on the total. The 0.5.0 column was not measured again.
+- W1/W2 conditions, generics, the run: `src/conditions.lisp` (`ui-view-denied`, `ui-transport-error`),
+  `src/commands.lisp` (`ui-view-classes`, `ui-view-as`), `src/run.lisp` (the UV slots; the slot A calls `last` is
+  `last-commit`; `%class-mirror`, `%extra`, `%mirror-of`, `%handle-mirror`, `%reconcile-next`, `%view-tree`,
+  `%commit-tree`, `%note-commit`, `%owe`, `%quit`, `%abort`, `ui-dispatch` on the sender's mirror).
+- W3 fact base: `src/rules.lisp`. `%base-commit` is now `%base-part` per mirror plus `%base-apply`; `%base-mount` and
+  `%base-unmount` for a class mirror; `(:outside ?e)` and `(:denied ?e)` in `+event-rules+`; section 5, the audience
+  rules (`ui-audience-rules`, `+ask-rules+`, `%derives-p`); `%view-options` takes the three options; `%cancel-set`
+  with `(:view-shows V H)`.
+- W4 transports: `src/transport.lisp` (new): `ui-transport`, `transport-frame`, `transport-link`,
+  `%transport-call` (wraps into `ui-transport-error`, restarts `continue` and `detach-view`), `local-transport`.
+- W5/W6 views and frames: `src/views.lisp` (`%view` slots, `%link-told`, `%attach-root`, `%sender-facts`,
+  `ui-resync … :view`, `ui-view-back … :commit`, `ui-view-root`, `ui-view-transport`, `%restoration-follow` per
+  mirror), `src/frames.lisp` (new): mirrors made and dropped, `%project`, `%commit-extra`, `%view-frame-ops`,
+  `%view-resync`, `%push-frames`, `%end-frames`, `%end-views`, `ui-view-offline-rules`.
+- W7 audiences: `src/audience.lisp` (new): `%owed-echoes`, `ui-request-view`.
+- W8 access: `%decide` in `src/agent.lisp` takes `:policy` and `:context`; the attach and each event of a view are
+  one `evaluate-policy` each.
+- W9 engine and headless: `make-ui-run`, `run-ui`, `make-headless-ui` take the options; `ui-handle-key` answers for
+  any mirror; `make-headless-view … :root`, `headless-view-root`, the view asks `ui-resync … :view`, takes the
+  `:end` frame from `backend-view-link`. `%revalidate` (`src/choose.lisp`) also looks at the chooses of class
+  mirrors.
+- W10: `ui-protocol.asd` 0.7.0 with the three new files; README section "Several views per run" with an example
+  evaluated on the image; headers in each file.
 
-Ratios, 1600 against 200 keyed `text-input`s (the tests pin under 16): a whole headless commit with one prop changed 6.8; `reconcile` alone with one prop changed 6.5; `reconcile` alone with eight siblings out at the front and eight in at the end 9.1. One run each, 200 to 300 repetitions.
+**Cost** (image, sbcl 2.6.11, headless, a two-node window, 2000 batches each of one `:set`): 44.5 µs per batch
+with no view; 64.8 µs with three views (a plain one, a subtree, a `:compact` class with a local transport).
+`reconcile-scale-test` passes with its own ratios. Not measured: the same batch on 0.6.0 (one image, one checkout),
+so "no slower than 0.6.0 without views" is argued (three NIL tests per batch, see the header of `src/run.lisp`),
+not shown.
 
-### Rules: what is behind one function
-
-- The decision of a choose is `%choose-index` (`src/choose.lisp`): eligibility is `stack-logic:query` of the `:when` body (`(and literal…)`, `?VIEW` substituted by `:display`) on the run's base; the choice is `query` of `(:chosen C ?i)` with `(:alternative C I)` and `(:eligible C I)` assumed. Lisp only takes the lowest index of the answers, as the contract says.
-- `:depends` is a query of a second logic program (`+depends-rules+`, six rules) over facts about the rule forms (`(:reads H R)`, `(:names H R N)`, `(:covers H R)`, `(:derived R)`), built once per run from `program-rules` of the base. `:because` is `explain` on a `copy-program` of the base with each alternative's body added as the rule of its `(:eligible C I)`, then `proof-base-facts` without `:alternative`.
-- Kept in Lisp, on purpose small: `+named-facts+` (which argument of `:fact` and `:view-fact` is the name), `+assumed-relations+`, and `%concerned-p` (a changed key matches `(REL NAME)` or `(REL)` of `:depends`: two `member` calls).
-- No new rule table or `cond` chain was added to `rules.lisp`, `views.lisp` or `agent.lisp` for UL; the event rules are unchanged.
-
-### Gaps in other libraries
-
-None blocked the work; everything used is exported by logic-protocol 0.8.1 (`query`, `explain`, `copy-program`, `add-rules`, `parse-rule`, `program-rules`, `rule-head-atoms`, `rule-body`, `atom-relation`, `atom-args`, `aggregate-body`, `builtin-literal-p`, `aggregate-literal-p`, `logic-atom-p`, `logic-constant-p`, `rule-unsafe-variables`, `proof-base-facts`, `sort-facts`, `program-base-facts`, `update`). Two things a caller would like, as proposals for the owner, not worked around:
-
-- logic-protocol: a query for several patterns in one call under one `:assume`. Deciding a choose is one query per alternative with a `:when` plus one for `(:chosen …)`.
-- logic-protocol: an exported reader for "the relations a rule's body reads" (atoms under negation and inside aggregates included). `%literal-atoms` in `src/choose.lisp` walks literals with the exported predicates; I did not see an aggregate in a test, so that branch (`aggregate-body`) is unexercised.
-
-### Sealed tests that could not pass
-
-None.
-
-### Open points for the reviewer
-
-- `a11y-violations` on a tree that holds a `choose` signals `ui-tree-error :choose` (it has no run to decide with), like `reconcile`. The contract does not say; the alternative is to check every alternative.
-- A `choose` without `:key` directly under a `collection` signals `:row-key` with the choose as node.
-- After `use-plain-keys` nothing moves in that reconcile, and the new mirror's run table holds the first node built for each name, so `ui-run-key-path` answers for that one. Not covered by a test beyond the op list.
-- `ui-act`: when the path is mounted at the check but gone when the action is performed, the refusal is `:missing`, not `:outside-window`.
-- Revalidation is skipped while a batch is waiting to render (`%run-dirty`): its commit decides. A `ui-set-view-fact` from a `:call` thunk inside a step, with nothing dirty, commits at once and restores the batch's principals afterwards.
-- On a view's give-up its `:view-fact`s are retracted without a `view-fact` subscription message (the contract names only changes through `ui-set-view-fact`).
-- `%mirror-lookup` is still linear in the siblings per path element; `%commit-plist` walks the new mirror for an observed report (linear in the tree, as in 0.5.0); `%changed-facts` asks the base once per `:set`.
-- A restoration entry rewritten after a move can land on a key path another entry already has; both stay.
-- Compile: a forced fresh load of `ui-protocol`, `/headless`, `/gallery` gives no warning beyond the two "could not be inlined" style notes on `%ticket-agent` and `%view-principal` (the second existed in 0.5.0 for `%sender`; `%link-changed` did not add a new kind).
-
-### Final counts
-
-Fresh image (the connection was killed and spawned again under the same name, source registry form of lane-rules.md, forced load): `rove:run :ui-protocol/tests` gives **386 tests: 386 passed, 0 failed, 0 skipped**. Baseline was 289 passing, 97 failing. The README example of the new section was evaluated in that fresh image before the tests were loaded; its printed results are the ones in the README.
-
-### What a cl-stack-demos demo should show
-
-1. The `notes` program of the README: an editor with `(run-key "editor")` moves between two stacks; print the ops of the commit (`(:remove 2 3) (:insert 4 3 0)`, no `:destroy`, no `:create`), the handle before and after, and `ui-changes-since` with its `:moved` entry.
-2. Restoration: report a caret for the editor, move it, read the record (the entry has the new path); attach two headless views, `headless-view-note` on one, `ui-hand-off` to the other, `headless-view-restoration` of the receiver; a second run made with `:restoration` from the first run's `(ui-restoration run :display)`.
-3. The `:catalog` gallery program: `ui-tree-text` with `:depth 1` (`rows 0-19 of 5000`), `ui-row` before and after `(ui-act … :range :value (40 20))`, the `:outside-window` refusal with `ui-error-collection`, and the op count of a window shift against the 5000 items.
-4. Choose: `:view-rules` with `:wide`, `ui-set-view-fact` 800 then 500, `ui-choices` each time (`:chosen`, `:depends`, `:because`), the commit number going up only when the choice changes, and a count of `ui-view` calls that does not move.
-5. Scale: the table above, measured by the demo (a stack of 10000 rows against a collection of 20 of 10000).
+**Left open, for the review to look at** (no sealed test covers them):
+- `%project` (`src/frames.lisp`): a node that leaves the subtree and a child of it that stays inside in the same
+  commit relies on the reconciler emitting the child's remove before the parent's. Written to be safe in the
+  orders I could think of; not exercised.
+- Restoration records of a view that is shown a class mirror follow that mirror's movers only; records of a
+  subtree view are not rewritten relative to its root.
+- A view attached before commit N that asks a resync from before its attach gets `:tree` (`since`), also when it
+  is shown the run's whole mirror.
+- `%quit` runs `%run-end`, then the views' end, then `backend-quit`; `%abort` the same without frames.
 
 
 
@@ -468,68 +494,46 @@ Fresh image (the connection was killed and spawned again under the same name, so
 
 ## Review
 
-(findings by severity, each with file, form, evidence; the last line is the verdict)
+Numbered findings (file, form, what is wrong, a reproduction, severity), then the verdict line.
 
-Reviewer, fresh context (connection `ui-ul-6b1d-review`, killed). Full text: `.team-solve/review.md`.
+Reviewer, fresh context, image `ui-uv-2f8e-review` (killed). The full text is `.team-solve/review.md`.
 
-**Test status.** `test-status.txt` is `0`. `test-output.log` (21:26:15, after the last source write) is a fresh
-`cl-repo test` on SBCL 2.6.11: `✓ 386 tests completed`, `All 386 tests passed.`, `PASS ui-protocol`; ratios as
-printed 7.8 / 8.0 / 8.0; two "could not be inlined" style warnings, nothing undefined. `tests/` and the three
-`package.lisp` files are untouched. **No repair is needed for the test status.**
+**Captured test-op.** `test-status.txt` is `0`. `test-output.log` ends with `✓ 433 tests completed`,
+`Summary: All 433 tests passed.`, `PASS ui-protocol` (fresh SBCL 2.6.11 image through `cl-repo`). No failed test, no
+contract-hash message. Compile: 2 STYLE-WARNINGs, "could not be inlined" for `%TICKET-AGENT` and for `%VIEW-ID`,
+`%VIEW-PRINCIPAL`, `%VIEW-MCLASS`: the two kinds 0.6.0 had. **No test-driven repair is needed.**
 
-**Findings (against the brief, task.md and the lane rules; no sealed test fails on them).**
+The reproductions below are the reviewer's own (a program written for the review, exports only); they are not in
+the test log and no sealed test covers them.
 
-- **F1, major, measured.** `headless/headless.lisp`: `backend-insert` (`append` + `subseq` + `nthcdr` per op),
-  `backend-remove` (`remove` per op) and the `:insert` / `:remove` branches of `%view-apply` are quadratic in
-  the siblings. task.md item 2 names "the headless backend applying ops". N `backend-insert` calls under one
-  parent: 200: 0.18 ms, 1600: 9.9 ms, 6400: 180 to 211 ms (54 times for 8 times the siblings). A headless commit
-  that inserts N keyed text rows: 1.37 / 24.3 / 264 ms at 200 / 1600 / 6400, while `reconcile` alone is
-  0.090 / 0.73 / 4.5 ms. Linear controls: one prop of every row set 1.26 / 11.3 / 60.8 ms; every row removed and
-  destroyed 2.46 / 21.8 / 117 ms (so `%base-commit`, `%changed-facts` and `%commit-changes` are not the cause).
-- **F2, major, reproduced.** `src/views.lisp` `%restoration-follow` rewrites the records op by op in place, so
-  an entry of a mover below another mover keeps the outer mover's new prefix. Old `w/a/@A/@B`, new `w/b/@A`
-  and `w/c/@B`, ops `(:remove 2 3) (:insert 5 3 0) (:remove 3 4) (:insert 6 4 0)`: the entry reported at
-  `("w" "a" (:run-key "A") (:run-key "B"))` ends at `("w" "b" (:run-key "A") (:run-key "B"))`, where nothing is
-  mounted; `(ui-run-key-path "B")` is `("w" "c" (:run-key "B"))`. Brief: "an entry at or under the old key path
-  of a moved node gets the new path".
-- **F3, medium, from the source.** `src/choose.lisp` `%revalidate` commits through `%commit-tree`, whose new
-  `%choice-resolver` decides every choose of the tree again (and the changed one twice). task.md item 6: "only
-  the chooses that read the fact are asked again". No input with a different mounted result was found.
-- **F4, low.** `src/reconcile.lisp` `%current-prop`: `assoc` over all echoes per prop of every diffed node;
-  quadratic only when a batch echoes values for a number of siblings that grows with N. As 0.5.0.
-- **F5, low.** `src/agent.lisp` `%act`: `became` starts as `:performed`, so a perform step that signals is
-  logged as `"ui-act"`. Untested; for the owner.
-- **Lane rules.** No use of another system's internals found (headless: `stack-ui:` with one colon; no
-  `find-symbol` in `headless/`, `gallery/`, `src/choose.lisp`; the one in `src/run.lisp` `%ui-class-for` is the
-  system's own package and is in 0.4.0). No hand-rolled choice: `%choose-index` is two `stack-logic:query`
-  calls and the lowest answer, as the brief says; `%concerned-p`, `+named-facts+`, `+assumed-relations+` are the
-  small Lisp parts. No 0.5.0 signature changed beyond new keywords and optional BOA slots. No edit under `tests/`.
-- **Promised, not tested** (16 items, listed in review.md): nested movers; the headless cost of many inserts;
-  "only the chooses that read the fact"; the default `backend-view-restoration` method; the published webview
-  and ui-spec on 0.6.0; `ui-run-key-path` after `use-plain-keys`; `:duplicate-run-key` when the first node is
-  deeper; a `choose` under a `collection` or dropped by the filter; `a11y-violations` with a `choose`; an agent
-  `:range` with `:commit` / `:saw`; `:depth` with `:indices`; the Scale table; the log of an action whose batch
-  signals; the `view-fact` subscription on give-up; `:restoration` through `run-ui`; the README example.
+1. **must-fix.** `src/frames.lisp`, `%project`, the `:remove` branch. `(:destroy CHILD)` is emitted right after the
+   `:remove` of a node that moved out of the subtree. The reconciler removes a parent from its place before it
+   removes that parent's children from it, and `:destroy` is recursive for a view. A child that stays inside the
+   subtree is destroyed with the parent that left. This is the solver's first open point; the order is the other one.
+   Reproduction: window `"w"`, stack `"a"`, stack `"p"` with stack `"inner"`; items are stacks keyed
+   `(run-key NAME)` with a text `"t"`, and may hold items; a headless view with `:root '("w" "a")`. Before: `g1` in
+   `a`, `g2` in `g1`. After: `g1` in `inner`, `g2` in `a`.
+   - run's ops: `(:remove 2 5) (:remove 5 10) (:insert 2 10 0) (:insert 9 5 0)` (2 `a`, 5 `g1`, 10 `g2`, 9 `inner`)
+   - view's frame: `(:ops ((:remove 2 5) (:destroy 5) (:remove 5 10) (:insert 2 10 0)) 3)`
+   - run's subtree: `("a" ((:run-key "g2") ("t")))`; view's snapshot: `("a" (NIL))`
 
-**Repair instructions (one round, then the mandatory test-op).**
+   Random placements (five run-keyed items, two of them groups; 400 seeds of 40 batches; three live subtree views
+   and three that drop and return): 358 seeds reach a wrong view; all 914 mismatches are this case. With flat items
+   (300 seeds of 40): none.
+2. **should-fix.** task.md "What to build" 10: `ui-view-root`, `ui-view-transport` (`src/views.lisp`) and the reader
+   `headless-view-root` have no docstring. The new readers `ui-run-view-class`, `ui-run-audience-rules`,
+   `ui-run-view-access`, `ui-error-transport`, `ui-error-operation`, `ui-error-decision` have none as functions, like
+   0.6.0's readers.
+3. **note, no repair.** `%view-resync` answers `:tree` for a commit from before the view's attach also for a whole
+   view of the run's mirror, where the brief's wording would allow `:ops`. `:tree` is always correct. For the owner.
 
-1. F1, `headless/headless.lisp`: `backend-insert`, `backend-remove` and `%view-apply` `:insert` / `:remove`
-   stop consing a list per op (append at the end O(1) amortised, a middle insert one pass at most). Every reader
-   of a child list (`backend-destroy`, `ui-snapshot`, `%form-fields`, `headless-view-snapshot`, `%view-handle`,
-   the two `forget`s) sees the same order as now. Check: N inserts under one parent at 200 / 1600 / 6400 give a
-   ratio near 8 for 8 times the siblings.
-2. F2, `src/views.lisp` `%restoration-follow`: collect the moves of the commit first (old path and new path from
-   the two mirrors), then rewrite each entry once, from its original path, by the longest old path that is a
-   prefix of it. Check with the case of F2: the second entry ends at `("w" "c" (:run-key "B"))`, the first at
-   `("w" "b" (:run-key "A"))`.
-3. F3: let the revalidation commit reuse the kept index of the chooses that are not concerned (Proposal A,
-   answer 4); if it is not done in this round, say so under "Repair" with the reason. Nothing `choose-test` sees
-   may change.
-4. F4, F5: no change asked; list them for the owner.
-5. Lisp only through lisp-code, nothing under `tests/`, then the test-op (`check-feature.sh`): 386 passing.
+Checked, nothing found: headless uses `stack-ui:` exports only; the audience and the asked view are queries on the
+run's base, the default owes a reported value to nobody (decision 11); `%transport-call` and its two restarts;
+`ui-protocol.asd` 0.7.0, no new third-party dependency; the three changed signatures. Not checked: the README
+example again, the cost figures again, the published backends and `ui-spec` on 0.7.0.
 
-Verdict: status 0, 386 of 386 pass, no repair needed for the test status; F1 and F2 (major) and F3 (medium) go
-to the one repair round; the run is not complete before the test-op after that round passes.
+**Verdict:** test-op PASS (status 0, 433 of 433). One must-fix (1) and one should-fix (2) for the one repair round;
+the mandatory test-op after it decides. Not complete before that command passes.
 
 
 
@@ -541,27 +545,52 @@ to the one repair round; the run is not complete before the test-op after that r
 
 ## Repair
 
-(what changed per review finding, final counts)
+Per must-fix finding: the number, the change, the case that proves it, the suite total.
 
-Repair worker, fresh context. No lisp-image connection was opened; no source was read or written.
+### Repair instructions (from the reviewer; the repair agent writes its own entry below)
 
-- **No repair was made.** The initial `test-status.txt` is `0` (386 of 386 in `test-output.log`, per the review), and
-  the repair step's rule for a zero status is to leave the sources unchanged. `src/`, `headless/`, `gallery/`,
-  `tests/`, `task.md` and the brief are as the solver left them.
-- **Left open for the owner, not fixed here** (full text in `review.md`):
-  - F1 (major): `headless/headless.lisp` `backend-insert`, `backend-remove` and `%view-apply` `:insert` / `:remove`
-    still cons a list per op; a commit of N inserts under one parent is quadratic in the headless backend
-    (task.md item 2).
-  - F2 (major): `src/views.lisp` `%restoration-follow` rewrites op by op, so an entry of a mover below another
-    mover ends at a path where nothing is mounted.
-  - F3 (medium): `src/choose.lisp` `%revalidate` commits through `%commit-tree`, which decides every choose again,
-    not only the concerned ones (task.md item 6). Left because no source was changed in this round.
-  - F4, F5 (low) and the review's notes: unchanged.
-- **Final counts:** unchanged from the review: 386 passed, 0 failed. The next test-op is the verdict.
+The test-op status is 0: no failing test to repair. The round is for the review's findings. Do not edit `tests/`,
+`task.md` or the brief. Lisp through lisp-code only; one image `ui-uv-2f8e-repair`, killed at the end.
+
+- **Finding 1, `src/frames.lisp`, `%project`.** In the `:remove` branch, do not emit `(:destroy CHILD)` at once for a
+  node that moved out of the subtree (`(and (%mirror-node new child) (not (is-in child)))`). Collect those handles
+  and emit their `(:destroy H)` after the last op of the frame, in the order of their removes. Tried by the reviewer
+  as a redefinition in the review image only: the 400 seeds of 40 batches then give no mismatch, live views and
+  resync. Update the docstring ("A node that moved out is destroyed for the view, after its remove") and the file
+  header if it says the same.
+  Prove it on the image with the reviewer's case, through exports only: a program whose window `"w"` has a stack
+  `"a"` and a stack `"p"` with a stack `"inner"`, items as stacks keyed `(run-key NAME)` holding a text `"t"` and
+  their own items; a headless view with `:root '("w" "a")`; from `g1` in `a` with `g2` in `g1` to `g1` in `inner`
+  with `g2` in `a`. Expected: `headless-view-snapshot` of the view equals the list of the node at `("w" "a")` in
+  `ui-snapshot`, here `("a" ((:run-key "g2") ("t")))` by key. Also the other way round (`g1` back into `a`, `g2`
+  into `inner`) and with the view dropped before and returned after (resync).
+- **Finding 2.** Add docstrings to `ui-view-root` and `ui-view-transport` (`src/views.lisp`) and to the reader
+  `headless-view-root` (its slot's `:documentation`, or the generic function's, as the file does for its other
+  readers). The six run and condition readers: only if the repo gives 0.6.0's readers one.
+- Finding 3: nothing to do.
+- Then the whole suite on the image (433 expected to pass), a forced reload with no new warning, and record the
+  change, the case and the total here. The coordinator's test-op is the verdict.
+
+### Repair entry (repair agent)
+
+No source changed. `test-status.txt` was `0`, and the repair step's prompt says to leave the sources unchanged in that
+case. No image was opened and no test was run in this step.
+
+**Findings 1 (must-fix, `%project`) and 2 (should-fix, docstrings) are still open.** The step prompt and the reviewer's
+instructions above disagree about a zero status; the prompt was followed. A passing test-op does not cover finding 1:
+no sealed test exercises it. The coordinator decides who applies the two fixes.
 
 
 
 
+
+
+
+
+
+## Gaps in other libraries (for the coordinator to file)
+
+What is missing, where, and the proposed export. One entry per gap; add below.
 
 
 

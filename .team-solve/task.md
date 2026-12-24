@@ -1,37 +1,81 @@
 ---
 system: ui-protocol
 test-system: ui-protocol/tests
-brief: ../lane-cl-stack-ui-ul-6b1d/docs/capabilities/ui.md
+brief: ../lane-cl-stack-ui-uv-2f8e/docs/capabilities/ui.md
 ---
 
-# Slice UL: windowed collections, choose, restoration and re-parenting (ui-protocol 0.6.0)
+# Slice UV: several views per run (ui-protocol 0.7.0)
 
-Queue item: egao1980/cl-stack#1118. Folded in: egao1980/ui-protocol#32 (the agent log, two texts), egao1980/ui-protocol#29 (the reconciler is quadratic in the siblings).
+Queue item: https://github.com/egao1980/cl-stack/issues/1102 (lane `ui-uv-2f8e`).
+Every agent that works here also follows `.team-solve/lane-rules.md`.
 
-The contract is the brief's sections **"UL contract"**, **"UL contract decisions"** and **"Tests (slice UL, headless)"** (after "Tests (slice UR, headless)"), with "The reconciler", "UD contract", "UR contract" and "From the Flutter read-through" (F1, F4, F5, F11, F12) as background, plus the tests under `tests/`. Locked decisions stay locked. The brief wins over this file where they differ.
+## The contract
 
-The new names are already exported from `src/package.lisp` and `headless/package.lisp`; nothing behind them exists yet. The six new suites hold 103 cases. 97 fail now, all because the feature is missing (an undefined function, a view that calls one, an unknown keyword, a wrong value): `run-key-test` (20), `restoration-test` (18), `collection-test` (28), `choose-test` (23), three of `reconcile-scale-test` (the ratios: 0.5.0 gives 30 to 58 where the bound is 16) and five of `act-log-test`. Six pass on 0.5.0 and must keep passing: `many-siblings-same-ops` and `many-siblings-same-duplicate` (the op order and the duplicate key a linear reconciler has to keep), `rebase-accepted-is-logged-as-performed`, `force-permitted-is-logged-as-performed`, `performed-action-is-logged-once` (the controls of #32) and `sole-window-handles-close`. The 283 cases of 0.5.0 pass and must keep passing, untouched.
+In the brief (`docs/capabilities/ui.md`, a long file: read these parts, not all of it):
 
-## Deliver
+- "Several views" with its three subsections **"UV contract"**, **"UV contract decisions"** and
+  **"Tests (slice UV, headless)"**: this is what to build. The decisions are locked.
+- What it stands on: "UD contract", "UR contract", "UL contract" (and their decisions) for views, links,
+  the outbox, resync, the fact base, the event rules, restoration, `choose` and the view facts.
 
-1. **Run keys.** `run-key`, `run-key-p`, `run-key-name`; the reconcile rules of the brief (a mover is taken out once, rescued before its old parent is destroyed, inserted in place of a create, then diffed); `ui-duplicate-key` with reason `:duplicate-run-key` and the restart `use-plain-keys`; the fact `(:run-key H NAME)`; `ui-run-key-path`; `@name` in `ui-path-string` and `ui-tree-text`; `:run-key` in the agent node; the old path under `:closed` in a commit report; `:moved` in `ui-changes-since`.
-2. **A linear reconciler** (#29). The same ops as 0.5.0, in the same order, with the same conditions and restarts in the same order; keyed lookup and the duplicate check by table. Nothing else on the commit path may be quadratic in the siblings (the fact base update, the headless backend applying ops, the commit report).
-3. **Restoration.** `ui-report-restoration`, `ui-restoration`, `ui-forget-restoration`, `ui-hand-off`, the command `hand-off`; the backend generic function `backend-view-restoration` with a default method that does nothing, called when and only when the brief says; the `:restoration` option on `make-ui-run`, `run-ui` and `make-headless-ui`; entries of a re-parented node get its new path. In `ui-protocol/headless`: `headless-view-note`, `headless-view-restoration`.
-4. **Collections.** The class and constructor `collection` (a subclass of ui `stack`, role `:list`), `collection-total`, `collection-offset`, `collection-indices`; its props in the brief's order; the construction checks and the row key check with their reasons; the event `:range` with its handler prop `:on-range`, its offline default `:drop`, and no echo; the facts `(:total H N)` and `(:row COLLECTION-H ROW-H INDEX)`, kept up to date from each commit at a cost that follows the ops; in the agent tree `:total`, `:offset` or `:indices`, and `:index` per row; the rows note and `#INDEX` in `ui-tree-text`; `ui-row`; the action `:range`; the reason `:outside-window` with `ui-error-collection`.
-5. **Gallery.** The program `:catalog` in `ui-protocol/gallery` with its script, checks and agent script, exactly as the brief and `gallery-catalog` give them; `(gallery-names)` keeps the seven names, `(gallery-names :all t)` adds `:catalog`.
-6. **Choose.** `choose`, `choose-alternatives`, `alternative`, `alternative-node`, `alternative-name`, `alternative-when`, with the checks; resolved by the run where the reconciler computes keys; `reconcile` alone refuses a tree with a `choose`. Facts: `ui-set-view-fact`, `ui-view-facts`, the command `set-fact`, the subscription `view-fact`, and the run's `(:view VIEW CLASS)` and `(:link VIEW LINK)`. Rules: the `:view-rules` and `:choose-rules` options on `make-ui-run`, `run-ui` and `make-headless-ui`, `ui-run-view-rules`, `ui-choose-rules`, `ui-run-choose-rules`. Revalidation: a fact change is no message; only the chooses that read the fact are asked again; a commit only when a choice changed, attributed as the brief says. `ui-choices` with `:depends` read from the rules and `:because` from logic-protocol's proof.
-7. **ui-protocol#32.** One log record per `ui-act`, by the final outcome; the text of `ui-unknown-view` for an id the run gave up on. Item 3 of the issue needs no code: `(:handler H :close)` for the only window root is the contract, and has its test.
-8. **Documentation.** The file headers that state the rules cover the new behaviour: `src/nodes.lisp` (the new nodes, their props and checks), `src/reconcile.lisp` (the algorithm with movers, written as exactly as the 0.5.0 header writes DIFF-CHILDREN), `src/run.lisp`, `src/rules.lisp` (the new facts and how each is kept), `src/views.lisp`, `src/commands.lisp`, `src/backend.lisp`, `src/agent.lisp`, `src/conditions.lisp`, `headless/headless.lisp`, `gallery/gallery.lisp`. The README gets a section for UL (run keys, a collection with `:range` and an agent that asks for a range, a `choose` over a view fact with `ui-choices`, a restoration record with a hand-off), with a short example on the headless backend that was actually run in a fresh image: its printed results are the ones the comments show. The status line and the system table name UL and 0.6.0.
-9. **Version.** `ui-protocol.asd`: `:version "0.6.0"` for the systems that carry one, and the description names UL. Add a CHANGELOG entry only if the repository has a CHANGELOG (it has none now: the README carries the status).
+The seven suites are the acceptance tests (`tests/view-class-test.lisp`, which also holds their helpers,
+`subtree-view-test`, `echo-test`, `quit-frame-test`, `transport-test`, `view-access-test`,
+`request-view-test`). Baseline at the seal: 433 tests, 40 fail (all UV cases), 393 pass
+(the 392 of 0.6.0 main and `echo-is-for-the-run-by-default`, which pins the default and passes by design).
 
-## Constraints
+Done when every test of `ui-protocol/tests` passes, in a fresh process.
 
-- **0.5.0 keeps working.** The published `ui-backend-webview` 0.1.0 and `ui-spec` 0.1.0 run against this system unchanged. Every exported 0.5.0 name keeps its signature and behaviour; new keyword arguments are the only changes to them. A tree with no run key, no `collection` and no `choose`, in a run made without the new options, gives the ops, the plists and the facts of 0.5.0 (the brief names the exceptions: the log of `ui-act`, one text, the facts about UD views). No prop order of an existing class changes. A backend that defines no `backend-view-restoration` method works; one that renders a `collection` as the stack it is works.
-- **Rules go through the logic family** (workspace rule `rules-and-logic`, cl-stack `docs/capabilities/logic.md`). Which alternative is eligible, which one wins, what a choose depends on and why it was chosen are logic-protocol queries, rules and proofs over the run's fact base: no hand-written `cond` / `case` chain or precedence code decides a choice. The default choose rules are the two rule forms of the brief, as data. If the published family (logic-protocol 0.8.1, logic-backend-datalog 0.8.1) cannot express something, do not work around it: keep that rule minimal behind one function and name it in `notes.md` so it can be filed. Known: `explain` takes a ground atom only, so the proof behind `:because` is taken on a copy of the base (`copy-program`, `add-rules`).
-- **Public interface only** (workspace rule `public-api-only`). `ui-protocol/headless` and `ui-protocol/gallery` use only what `ui-protocol` exports. Of logic-protocol, policy-protocol, canvas-protocol and the other dependencies use only exported symbols. No `pkg::name`, no `find-symbol`.
+## What to build (ui-protocol 0.7.0)
+
+1. **Mirrors per view class.** `ui-view-classes`, `ui-view-as`, the run option `:view-class`
+   (`ui-run-view-class`), `ui-run-mirrors`. One handle sequence and one commit number per run. The fact
+   base holds the nodes of every mirror, `(:mirror H CLASS)` for the nodes of the others.
+2. **Frames per view.** `(ui-resync run commit &key view)`; one frame per commit for every connected view,
+   also with no op; `:end` on a run that has ended.
+3. **Subtree views.** `ui-attach-view … :root`, `ui-view-root`; the projection of the view's mirror; an
+   event outside the sender's tree is `:gone` by a rule on `(:outside ID)`; a request is cancelled when no
+   view that shows it is left.
+4. **Reported values.** `ui-audience-rules`, `:audience-rules`, `ui-run-audience-rules`; the echo op of
+   the commit being made, owed to its audience only, in a resync too. The default owes it to nobody:
+   **per-view echo stays opt-in** (decision 11; the owner decides the default, do not flip it).
+5. **The end of a run.** The `:end` frame, then every view given up; no message after the quit.
+6. **Transports.** `ui-transport`, `transport-frame`, `transport-link`, `:transport`,
+   `ui-view-transport`, `ui-view-back … :commit`, `ui-transport-error` with `continue` and `detach-view`;
+   `local-transport`, `make-local-transport`, `local-transport-take`; `ui-view-offline-rules`.
+7. **Which view is asked.** `ui-request-view` and the `:ask` rules.
+8. **Access per view.** `:view-access`, `ui-run-view-access`, `ui-view-denied` with `use-value`, the
+   `:denied` refusal by a rule on `(:denied ID)`.
+9. **The headless view** follows all of it: `make-headless-view … :root`, `headless-view-root`, its own
+   frames through `ui-resync … :view`, the `:end` frame, key paths of its own tree in `headless-view-fire`.
+10. Version 0.7.0 in `ui-protocol.asd` (the description names UV), new source files listed there; a
+    README section with one example that was evaluated; docstrings on every new exported name.
+
+The exports are already in `src/package.lisp` and `headless/package.lisp`. A name the implementation needs
+and that is not exported yet is added there and named in `notes.md`.
+
+## Rules of this slice
+
+- **0.6.0 keeps working.** Every exported 0.6.0 name keeps its signature and behaviour; new keyword
+  arguments and options are the only changes. The brief names the three exceptions (a run that ends gives
+  its views up; `ui-resync` on an ended run; the request rule). The published `ui-backend-webview`,
+  `ui-backend-tui`, `ui-backend-iup` and `ui-spec` run on it unchanged: a backend that knows nothing of
+  transports, mirrors or audiences works. Every sealed suite (U0, UA, UD, UR, UL) passes unchanged.
+- **Rules go through the logic family** (workspace rule `rules-and-logic`). Who is owed a reported value,
+  which view is asked, `:outside` and `:denied` are logic-protocol rule forms as data, beside those of
+  `src/rules.lisp`, queried on the run's fact base; access is a policy-protocol evaluation, as
+  `src/agent.lisp` does it. No hand-written `cond` / `case` chain or precedence code decides any of them.
+  Lisp builds facts and takes the answer. If the published family cannot express something, keep it
+  minimal behind one function and name it in `notes.md` to be filed.
+- **Public interface only.** `ui-protocol/headless` and `ui-protocol/gallery` use only what `ui-protocol`
+  exports; of the dependencies only exported symbols. No `pkg::name`, no `find-symbol`.
 - **No new third-party dependency.** cl-stack protocols and backends are allowed.
-- **Errors are conditions and restarts** (skill `cl-stack-conditions`); inside the run a refusal is data. A restoration report, a hand-off and a fact that changes no choice cause no message, no `ui-view` call and no commit.
-- **Cost follows the window.** The mirror, the ops, the commit report and the fact base update of a commit in a collection cost what the window and the ops cost, whatever the total. The table in the brief was measured with a throwaway prototype; do not make it worse by an order of magnitude. Measure the same cases and put the numbers in `notes.md`.
-- **Tests are the spec.** Do not edit `tests/`, this file or the brief; do not delete or skip assertions. No real sleeps and no network in what you add. `reconcile-scale-test` times real work on this thread: keep it as it is.
-- The `.asd` test system already has the Rove floors (`rove` 0.15.1, `rove-fixtures` 0.1.2) and the new files: leave them.
-- Leave no build files under `tests/`.
+- **Errors are conditions and restarts** (skill `cl-stack-conditions`); inside the run a refusal is data.
+  The run never blocks on a view or a transport.
+- **Cost.** A run with no view, no class of its own and the default rules pays nothing measurable for
+  UV: no second `ui-view-as` call, no audience query when nobody reported a value. Per commit the work is
+  per mirror and per connected view, not per node per view. Keep the three ratios of
+  `reconcile-scale-test` passing; put what you measured in `notes.md`.
+- **Tests are the spec.** Do not edit `tests/`, this file or the brief; do not delete or skip assertions.
+  No real sleeps and no network in what you add. Leave no build files under `tests/`.
+- Not in this slice: `query` itself, a choice or a collection window per view (cl-stack#1132), anything
+  in another repository.

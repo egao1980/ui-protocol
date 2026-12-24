@@ -1,0 +1,130 @@
+(in-package #:ui-protocol/tests)
+
+;;; echo-test (slice UV, .team-solve/task.md; brief: "UV contract", "Reported
+;;; values"). Who is owed a value another one reported is decided by the run's
+;;; audience rules, a logic-protocol rule set. The default rules owe it to
+;;; nobody (0.5.0); (ui-audience-rules :echo :per-view) owes it to every other
+;;; audience of the node. Helpers: view-class-test, outbox-test.
+
+(defun per-view ()
+  (ui-audience-rules :echo :per-view))
+
+(deftest audience-rules-are-data
+  (ok (consp (ui-audience-rules)) "the default rule set, as logic-protocol rules")
+  (ok (equal (ui-audience-rules) (ui-audience-rules)))
+  (ok (not (eq (ui-audience-rules) (ui-audience-rules))) "a fresh list")
+  (ok (equal (ui-audience-rules) (ui-audience-rules :echo :run)))
+  (ok (equal (ui-audience-rules) (butlast (per-view)))
+      ":per-view is the default rules and one more")
+  (ok (signals (setf *uv-sink* (ui-audience-rules :echo :loud)) 'type-error))
+  (with-desk (run '())
+    (ok (equal (ui-audience-rules) (ui-run-audience-rules run)) "a run's rules: the default ones"))
+  (with-desk (run '() :audience-rules (per-view))
+    (ok (equal (per-view) (ui-run-audience-rules run)))))
+
+(deftest echo-is-for-the-run-by-default
+  (with-desk (run '())
+    (let ((ada (make-headless-view run))
+          (bo (make-headless-view run)))
+      (ui-ops run :clear t)
+      (ok (equal '(:id 1 :status :applied)
+                 (headless-view-fire ada '("main" "name") :change "Ada")))
+      (ui-step run)
+      (ok (equal "Ada" (desk-name run)))
+      (ok (eql 1 (ui-run-commit run)) "0.5.0: the model took the value: no op, no commit")
+      (ok (null (ui-ops run)))
+      (ok (equal "" (view-prop bo "name" :value))))))
+
+(deftest echo-per-view
+  (with-desk (run '() :audience-rules (per-view))
+    (let* ((ada (make-headless-view run))
+           (bo (make-headless-view run))
+           (name (desk-handle run "name")))
+      (clear-frames ada bo)
+      (ui-ops run :clear t)
+      (ok (equal '(:id 1 :status :applied)
+                 (headless-view-fire ada '("main" "name") :change "Ada")))
+      (ok (eql 1 (ui-run-commit run)) "nothing happens before the batch")
+      (ui-step run)
+      (ok (eql 2 (ui-run-commit run)) "a reported value that someone is owed makes the commit")
+      (ok (equal `((:ops ((:set ,name :value "Ada")) 2)) (headless-view-frames bo))
+          "the other view gets the value as an op")
+      (ok (equal '((:ops nil 2)) (headless-view-frames ada))
+          "the view that reported it gets no op for it")
+      (ok (equal `((:set ,name :value "Ada")) (ui-ops run))
+          "the backend's own display is an audience too")
+      (ok (equal "Ada" (view-prop bo "name" :value)))
+      (ok (equal `((:changed ,name :value 2 "view-1")) (facts-about run :changed name))
+          "the number UR gave the reported value is that commit's"))))
+
+(deftest echo-of-the-display
+  (with-desk (run '() :audience-rules (per-view))
+    (let ((view (make-headless-view run))
+          (name (desk-handle run "name")))
+      (clear-frames view)
+      (ui-ops run :clear t)
+      (fire-step run '("main" "name") :change "Typed")
+      (ok (equal `((:ops ((:set ,name :value "Typed")) 2)) (headless-view-frames view))
+          "a value the display reported reaches the views")
+      (ok (null (ui-ops run)) "and not the display"))))
+
+(deftest echo-of-one-batch-the-last-report-wins
+  (with-desk (run '() :audience-rules (per-view))
+    (let* ((ada (make-headless-view run))
+           (bo (make-headless-view run))
+           (cy (make-headless-view run))
+           (name (desk-handle run "name")))
+      (clear-frames ada bo cy)
+      (headless-view-fire ada '("main" "name") :change "A")
+      (headless-view-fire bo '("main" "name") :change "B")
+      (ui-step run)
+      (ok (equal "B" (desk-name run)))
+      (ok (eql 2 (ui-run-commit run)) "one batch, one commit")
+      (ok (equal `((:ops ((:set ,name :value "B")) 2)) (headless-view-frames cy))
+          "one op per node and prop: the last value reported")
+      (ok (equal `((:ops ((:set ,name :value "B")) 2)) (headless-view-frames ada))
+          "the earlier reporter is owed the later value")
+      (ok (equal '((:ops nil 2)) (headless-view-frames bo))))))
+
+;;; A resync leaves out what the view itself reported; the ops are kept with
+;;; their audience.
+(deftest echo-in-a-resync
+  (with-desk (run '() :audience-rules (per-view))
+    (let* ((ada (make-headless-view run))
+           (bo (make-headless-view run))
+           (name (desk-handle run "name")))
+      (headless-view-fire bo '("main" "name") :change "Bo")
+      (headless-view-drop bo)
+      (ui-step run)
+      (headless-view-fire ada '("main" "name") :change "Ada")
+      (ui-step run)
+      (ok (eql 3 (ui-run-commit run)))
+      (ok (equal (list :ops `((:set ,name :value "Ada")) 3)
+                 (multiple-value-list (ui-resync run 1 :view (headless-view-id bo))))
+          "the ops since, without the view's own report")
+      (ok (equal (list :ops `((:set ,name :value "Bo") (:set ,name :value "Ada")) 3)
+                 (multiple-value-list (ui-resync run 1)))
+          "without a view: what the display was given")
+      (clear-frames bo)
+      (headless-view-return bo)
+      (ok (equal `((:ops ((:set ,name :value "Ada")) 3)) (headless-view-frames bo)))
+      (ok (equal "Ada" (view-prop bo "name" :value))))))
+
+;;; A program's own rule. (:view VIEW CLASS) is the fact ui-protocol 0.6.0
+;;; keeps for each view.
+(deftest echo-rules-of-the-program
+  (let ((rules (append (ui-audience-rules)
+                       '((rule (:echo-to ?v)
+                          :- (:echo ?s ?h ?p) (:shows ?v) (/= ?v ?s) (not (:view ?v :monitor)))))))
+    (with-desk (run '() :audience-rules rules)
+      (ok (equal rules (ui-run-audience-rules run)))
+      (let ((ada (make-headless-view run))
+            (wall (make-headless-view run :class :monitor))
+            (bo (make-headless-view run)))
+        (clear-frames ada wall bo)
+        (headless-view-fire ada '("main" "name") :change "Ada")
+        (ui-step run)
+        (ok (equal "Ada" (view-prop bo "name" :value)))
+        (ok (equal "" (view-prop wall "name" :value))
+            "a monitor is owed no reported value")
+        (ok (equal '((:ops nil 2)) (headless-view-frames wall)))))))

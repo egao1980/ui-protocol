@@ -66,11 +66,25 @@
 ;;; may send :SAW with it; it reads why an event was refused with UI-EXPLAIN.
 ;;; The run's fact base (UI-FACTS, UI-QUERY) is read on the UI thread.
 
+;;; Slice UV (0.7.0): MAKE-UI-RUN also takes :VIEW-CLASS, :AUDIENCE-RULES and
+;;; :VIEW-ACCESS, as RUN-UI does. UI-HANDLE-KEY answers for a handle of any
+;;; mirror of the run. A backend that serves views itself attaches each with
+;;; a transport (UI-ATTACH-VIEW's :TRANSPORT, src/transport.lisp) and is
+;;; pushed their frames; one that knows nothing of transports, mirrors or
+;;; audiences works as in 0.6.0: no backend generic function was added or
+;;; changed. A backend that asks for its views' frames in BACKEND-COMMIT, as
+;;; 0.4.0 allows, asks with (ui-resync run commit :view id), and hears the end
+;;; of the run as a :DETACHED link: while BACKEND-VIEW-LINK is on the stack
+;;; for that, the same call answers the view's (:end OPS N) frame.
+
 (defun make-ui-run (program backend &key name (agent-access :read)
                                       (commit-history 32) away-timeout offline-rules
                                       (event-rules (ui-event-rules)) stale-rules
                                       restoration view-rules
-                                      (choose-rules (ui-choose-rules)))
+                                      (choose-rules (ui-choose-rules))
+                                      (view-class :full)
+                                      (audience-rules (ui-audience-rules))
+                                      (view-access :act))
   (check-type backend ui-backend)
   (%make-run program backend :name name :agent-access agent-access
                              :view-options (%view-options :commit-history commit-history
@@ -80,7 +94,10 @@
                                                           :stale-rules stale-rules
                                                           :restoration restoration
                                                           :view-rules view-rules
-                                                          :choose-rules choose-rules)))
+                                                          :choose-rules choose-rules
+                                                          :view-class view-class
+                                                          :audience-rules audience-rules
+                                                          :view-access view-access)))
 
 (defun ui-run-start (run)
   (check-ui-thread run 'ui-run-start)
@@ -130,4 +147,5 @@
 
 (defun ui-handle-key (run handle)
   (check-ui-thread run 'ui-handle-key)
-  (%mirror-handle-key (%run-mirror run) handle))
+  ;; slice UV: a handle of any mirror of the run
+  (%mirror-handle-key (%handle-mirror run handle) handle))

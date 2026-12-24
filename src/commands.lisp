@@ -102,6 +102,29 @@
 (defgeneric ui-view (program model)
   (:documentation "-> a WINDOW, a TRAY or a list of them. Pure."))
 
+;;; Slice UV (0.7.0): a tree per view class. UI-VIEW keeps its two arguments;
+;;; the class is the third argument of UI-VIEW-AS, and a program lists the
+;;; classes it has a tree of its own for.
+
+(defgeneric ui-view-classes (program)
+  (:documentation "-> the view classes (symbols) PROGRAM has a tree of its own
+for, each a class UI-VIEW-AS has a method for. A view of a listed class that is
+not the run's own is shown the mirror of its class. Default: none. Asked when
+a view attaches.")
+  (:method (program)
+    (declare (ignore program))
+    '()))
+
+(defgeneric ui-view-as (program model class)
+  (:documentation "-> the roots PROGRAM shows a view of CLASS (a symbol), as
+UI-VIEW returns them. Pure. The default method is (ui-view PROGRAM MODEL),
+whatever the class; a program specializes on the class with an EQL
+specializer. The run calls it once per mirror after a batch, its own class
+first.")
+  (:method (program model class)
+    (declare (ignore class))
+    (ui-view program model)))
+
 (defgeneric ui-subscriptions (program model)
   (:documentation "-> a list of subscriptions. Pure."))
 

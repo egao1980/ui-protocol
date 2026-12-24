@@ -144,6 +144,27 @@
    ;; restarts of UI-STALE-CHANGE (slice UR)
    #:use-current
    #:rebase
-   #:force))
+   #:force
+   #:ui-view-classes
+   #:ui-view-as
+   #:ui-run-view-class
+   #:ui-run-mirrors
+   #:ui-view-root
+   #:ui-view-transport
+   #:ui-audience-rules
+   #:ui-run-audience-rules
+   #:ui-run-view-access
+   #:ui-view-denied
+   #:ui-request-view
+   #:ui-view-offline-rules
+   #:ui-transport
+   #:transport-frame
+   #:transport-link
+   #:ui-transport-error
+   #:ui-error-transport
+   #:detach-view
+   #:local-transport
+   #:make-local-transport
+   #:local-transport-take))
 
 (in-package #:ui-protocol)

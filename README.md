@@ -11,9 +11,9 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 | `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations, run keys, restoration records and the hand-off, windowed collections, `choose` with facts about views |
 | `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals and restoration records |
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
-| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL) |
+| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL, UV) |
 
-Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
+Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
 
 ## Agent access
 
@@ -246,6 +246,78 @@ Slice UL (0.6.0) is for a tree whose shape changes while the program runs: a nod
 - **Collections.** `(collection rows &key total offset indices on-range …)` is a `stack` that shows a window on a list: the tree, the ops and the fact base hold the rows the program materialised, not the list. Rows have explicit keys (item identities), so a row that stays in the window keeps its handle. A view asks for rows with the event `:range offset count`, which sends the `:on-range` handler with the two numbers; the program decides what to show. For an agent: `:total`, `:offset` or `:indices` and each row's `:index` in `ui-tree`, `(ui-row collection-path index)`, the action `:range` with `:value (offset count)`, and the refusal `:outside-window` (with `ui-error-collection`) for a row that is not materialised. Facts: `(:total H N)`, `(:row COLLECTION-H ROW-H INDEX)`.
 - **Choose.** `(choose (list (alternative node :when body :name name) …) :key key)` fills one place in a child list with the alternative the run's rules choose. `:when` is a logic-protocol body over the run's facts; `?view` stands for the view the choice is made for (`:display` in 0.6.0). Facts come from views (`(ui-set-view-fact run view name value)` gives `(:view-fact VIEW NAME VALUE)`), from the program (the command `(set-fact name value)` gives `(:fact NAME VALUE)`) and from the run (`(:view VIEW CLASS)`, `(:link VIEW LINK)`). `:view-rules` on the run derive relations such as `:wide`; `:choose-rules` (default `(ui-choose-rules)`: the lowest eligible index) say which eligible alternative wins. A fact that changes a choice makes a commit without calling `ui-update` or `ui-view`; one that changes no choice makes none. That commit decides again only the chooses whose `:depends` covers the fact; the others keep their choice until a batch's commit, which decides them all. `a11y-violations`, which has no run, checks every alternative's node at the choose's key path. `(ui-choices &key run)` says what was chosen, what the choice depends on and the facts it stands on. A program that wants a view's fact in its model subscribes with `(view-fact name message)`.
 - **Other changes in 0.6.0** (ui-protocol#32). `ui-act` writes one log record per call, by what became of the action: `"ui-act"` when it was performed, `"ui-act refused"` with `:reason` when the policy or the event rules refused it. `ui-unknown-view` says "gave up the view" for an id the run had and gave up on. `(gallery-names :all t)` adds `:catalog`; `(gallery-names)` keeps the seven names of 0.5.0.
+
+## Several views per run
+
+Slice UV (0.7.0) lets one run serve views that differ: a view class with a tree of its own, a view of one subtree, a view that is pushed its frames through a transport, a view that may only read. Everything is an addition to 0.6.0, with three changes at the end of a run (below). Rules: the headers of `src/run.lisp`, `src/frames.lisp`, `src/audience.lisp`, `src/transport.lisp`, `src/views.lisp` and section 5 of `src/rules.lisp`.
+
+```lisp
+(defclass memo () ())
+(defmethod stack-ui:ui-init ((p memo)) (values "" nil))
+(defmethod stack-ui:ui-update ((p memo) text message)
+  (values (if (eq (first message) :typed) (second message) text) nil))
+(defmethod stack-ui:ui-view ((p memo) text)
+  (stack-ui:window
+   (list (stack-ui:text-input "note" :key "note" :value text :on-change '(:typed))
+         (stack-ui:text (format nil "~D characters" (length text)) :key "count"))
+   :key "w" :title "Memo"))
+(defmethod stack-ui:ui-view-classes ((p memo)) '(:compact))
+(defmethod stack-ui:ui-view-as ((p memo) text (class (eql :compact)))
+  (stack-ui:window (list (stack-ui:text text :key "note")) :key "w" :title "Memo"))
+
+(defvar *memo* (stack-ui-headless:make-headless-ui (make-instance 'memo) :name "memo"))
+(defvar *pipe* (stack-ui:make-local-transport))
+(defvar *phone* (stack-ui:ui-attach-view *memo* :class :compact :transport *pipe*))
+(defvar *count* (stack-ui:ui-attach-view *memo* :root '("w" "count")))
+
+(stack-ui:ui-run-mirrors *memo*)
+;; => (:FULL :COMPACT)
+(stack-ui:local-transport-take *pipe*)
+;; => (:LINK 1 :CONNECTED)
+(stack-ui:local-transport-take *pipe*)              ; the tree of the :compact mirror
+;; => (:FRAME 1 :TREE
+;;     ((:CREATE 4 UI-PROTOCOL:WINDOW ((:TITLE . "Memo") …))
+;;      (:CREATE 5 UI-PROTOCOL:TEXT ((:STRING . "") (:ENABLED . T) (:VISIBLE . T) (:A11Y)))
+;;      (:INSERT 4 5 0) (:INSERT 0 4 0))
+;;     1)
+(stack-ui:ui-resync *memo* nil :view *count*)       ; one node, as the view's one root
+;; => :TREE
+;;    ((:CREATE 3 UI-PROTOCOL:TEXT
+;;      ((:STRING . "0 characters") (:ENABLED . T) (:VISIBLE . T) (:A11Y)))
+;;     (:INSERT 0 3 0))
+;;    1
+
+(stack-ui-headless:ui-fire *memo* '("w" "note") :change "hi")
+(stack-ui-headless:ui-step *memo*)
+(stack-ui:local-transport-take *pipe*)              ; one commit, one frame per view
+;; => (:FRAME 1 :OPS ((:SET 5 :STRING "hi")) 2)
+(stack-ui:ui-resync *memo* 1 :view *count*)
+;; => :OPS
+;;    ((:SET 3 :STRING "2 characters"))
+;;    2
+(stack-ui:ui-request-view *memo* '("w" "count"))
+;; => :DISPLAY
+(stack-ui:ui-request-view *memo* '("w" "count") :cause *count*)
+;; => 2
+
+(stack-ui:ui-stop *memo*)
+(stack-ui:local-transport-take *pipe*)
+;; => (:FRAME 1 :END ((:REMOVE 0 4) (:DESTROY 4)) 2)
+(stack-ui:local-transport-take *pipe*)
+;; => (:LINK 1 :DETACHED)
+(stack-ui:ui-views *memo*)
+;; => NIL
+```
+
+- **Mirrors and view classes.** `(ui-view-classes program)` lists the classes the program has a tree of its own for; `(ui-view-as program model class)` returns it (default: `ui-view`). `:view-class` on the run (default `:full`) is the class of the run's own mirror: what the display, the agent functions and a view of an unlisted class are shown. A view of a listed class is shown the mirror of its class, made with the first such view and dropped with the last; neither is a commit. `(ui-run-mirrors run)`. Handles are one sequence per run and commits one number: a batch is a commit when any mirror has ops. The fact base holds every mirror; a node of another mirror has `(:mirror H CLASS)`.
+- **Frames.** `(ui-resync run commit &key view)` answers what that view is owed: the ops of its mirror, inside its root, without the values it reported. Every connected view is owed one frame per commit, `(:ops OPS N)`, also with no op.
+- **Subtree views.** `(ui-attach-view run … :root key-path)`: the node mounted at the path is the view's one root (inserted under 0 at 0); nothing mounted there is an empty tree, and the view waits. `(ui-view-root run view)`. A view's event on a node that is mounted but not in its own tree is refused `:gone` (`(:outside ID)`). A pending request is cancelled when a detach leaves no view that shows its node.
+- **Reported values.** Who else is owed a value a view, the display or an agent reported is decided by the run's audience rules (`:audience-rules`, default `(ui-audience-rules)`: nobody, as in 0.5.0). `(ui-audience-rules :echo :per-view)` owes it to every other audience that shows the node, as the op `(:set H PROP VALUE)` in the commit being made, in that audience's frames only. A program writes its own `(:echo-to ?v)` rules over `(:echo SOURCE H PROP)`, `(:shows V)` and the facts of the base.
+- **Which view is asked.** `(ui-request-view run key-path &key view cause)` → a view id, `:display` or NIL, by the `:ask` rules of the audience rules: the view that caused the message when it shows the node, else the display, then the views in attach order.
+- **The end of a run.** A run that ends (`:quit`, `ui-stop`, its only window closed) owes each connected view one last frame, `(:end OPS N)`, then gives every view up: links read `:detached`, `ui-views` is empty, no `:detach` message and no cancel form follows. From then on `ui-resync` answers `(values :end nil N)` and `ui-deliver` refuses with `:detached`. `abort-run` does the same without the `:end` frame. These three are the changes to 0.6.0 behaviour.
+- **Transports.** A view attached with `:transport` (a `ui-transport`) is pushed its frames: `(transport-link transport run view link)` after each transition, `(transport-frame transport run view kind ops commit)` with `:tree` at the attach, `:ops` after each commit (after `backend-commit`, in attach order), the resync when the view is back (`(ui-view-back run view :commit n)`), and `:end`. Both run on the UI thread and must not block. An error in a method is `ui-transport-error` with the restarts `continue` and `detach-view`; the commit stands. `(make-local-transport)` and `(local-transport-take transport &key timeout)` are the in-process transport: a thread-safe queue of `(:link VIEW LINK)` and `(:frame VIEW KIND OPS COMMIT)`. The other way a transport calls `ui-deliver` through `ui-call`. `(ui-view-offline-rules run view)` gives the offline rules of a view's tree as `((HANDLE EVENT RULE) …)`.
+- **Access per view.** `:view-access` on the run: `:none`, `:read`, `:act` (the default) or a policy-protocol policy. Attaching is the action `"read"` on the root, with the context `(run NAME)`, `(view-class CLASS)`, `(principal NAME)`, `(kind KIND)`; anything but a permit is `ui-view-denied` (restart `use-value`: another root). Each event of a view is the action of its name on its node's path, with `(role ROLE)`; anything but a permit refuses it with `:denied` (`(:denied ID)`, rank 15).
+- **Headless.** `make-headless-ui` takes the three options; `make-headless-view` takes `:root` (`headless-view-root`). A headless view asks for its own frames, takes the `:end` frame, and `headless-view-fire` takes a key path of the view's own tree.
 
 Writing a backend: implement the `backend-*` generic functions (`src/backend.lisp`). Drive the run through the exported run-engine interface in `src/engine.lisp`: `make-ui-run`, `ui-run-start`, `ui-run-step`, `ui-run-wait`, `ui-run-enqueue-call`, `ui-run-live-p`, `ui-run-state`, `ui-run-ui-thread`, `check-ui-thread`, `ui-handle-key`, `backend-clock` and `backend-wake`. `ui-protocol/headless` uses nothing else. For agent access a backend may specialize `backend-perform` (native state follows an agent's action, then the next method dispatches), `backend-wait` (how time passes) and `backend-capture`.
 

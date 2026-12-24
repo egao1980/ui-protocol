@@ -1,172 +1,98 @@
-# Review: slice UL (ui-protocol 0.6.0)
+# Review: slice UV, several views per run (ui-protocol 0.7.0)
 
-Reviewer: fresh context, connection `ui-ul-6b1d-review` (spawned, killed, pid 64668 gone).
-Run: team-solve-20261224204000, head e9a88fd plus the uncommitted implementation.
+Run `team-solve-20261224222200`, lane `ui-uv-2f8e`, reviewer in a fresh context (image `ui-uv-2f8e-review`, killed).
+Read: `task.md`, `notes.md`, `lane-rules.md`, the brief's "Several views" (UV contract, decisions, tests),
+`test-status.txt`, `test-output.log`, and the implementation through lisp-code (`src/frames.lisp`,
+`src/audience.lisp`, `src/transport.lisp`, the outline of `src/views.lisp`, the UV forms of `headless/headless.lisp`).
 
-## Test status (from the captured test-op, not from the solver's notes)
+## The captured test-op
 
-- `.team-solve/test-status.txt`: `0`.
-- `.team-solve/test-output.log` (written 21:26:15, after the last source write at 21:21:14): a fresh
-  `cl-repo test` image on SBCL 2.6.11; it compiles every file of the three systems and ends with
-  `✓ 386 tests completed`, `All 386 tests passed.`, `PASS ui-protocol`.
-- 386 test names are in the log: the 283 of 0.5.0 and the 103 of the six UL suites.
-- The three ratio cases as the log prints them: commit 7.8, reconcile 8.0, window shift 8.0 (bound 16).
-- Compile: two STYLE-WARNINGs only (`%TICKET-AGENT` and `%VIEW-PRINCIPAL` "could not be inlined"), no
-  undefined function or variable.
-- `git status --short tests` is empty: no edit and no build file under `tests/`. `src/package.lisp`,
-  `headless/package.lisp`, `gallery/package.lisp` are unchanged (no export added or removed).
-- No contract-hash failure appears in the log.
+- `test-status.txt`: `0`.
+- `test-output.log` (3933 lines, `cl-repo` test of `ui-protocol` in a fresh SBCL 2.6.11 image): ends with
+  `✓ 433 tests completed`, `Summary: All 433 tests passed.`, `PASS ui-protocol`. No `✗` line, no failed test, no
+  contract-hash message.
+- Compile: `caught 2 STYLE-WARNING conditions`, both "could not be inlined because the structure definition … was not
+  yet seen": `%TICKET-AGENT` (compiling `run`) and `%VIEW-ID`, `%VIEW-PRINCIPAL`, `%VIEW-MCLASS` (compiling `views`).
+  The same two kinds were in the 0.6.0 ledger (`archive-ul-0.6.0/review.md`); UV adds two accessor names to the
+  second. No full warning, nothing undefined. The two `redefining UI-UPDATE … in DEFMETHOD` warnings are the tests'
+  own (`update-error-retry-message`, `update-error-skip-message`).
 
-**No repair is needed for the test status.** The findings below are against the brief, task.md and
-the lane rules; none makes a sealed test fail. F1 and F2 are for the one repair round.
+**The sealed contract passes: no failing test, so no test-driven repair is needed.**
 
 ## Findings
 
-### F1 (major, task.md item 2 not met, measured): the headless backend applying ops is quadratic in the siblings
+Reproductions are the reviewer's own, on image `ui-uv-2f8e-review`, with a program written for the review through
+the exports of `ui-protocol` and `ui-protocol/headless` only. They are not in the test log and no sealed test covers
+them.
 
-- `headless/headless.lisp`, `(defmethod stack-ui:backend-insert ((b headless-backend) …))`: `append` of
-  `subseq 0 index` and `nthcdr index` per op: O(index) per insert.
-- `headless/headless.lisp`, `(defmethod stack-ui:backend-remove …)`: `remove handle` over the child list per op.
-- `headless/headless.lisp`, `%view-apply`, branches `:insert` and `:remove`: the same two expressions.
-- task.md item 2: "Nothing else on the commit path may be quadratic in the siblings (the fact base update,
-  the headless backend applying ops, the commit report)." The solver's notes say it was left undone.
-- Measured in the review image (SBCL 2.6.11, this checkout, public API only):
-  - N `backend-insert` calls under one parent, at index 0..N-1: 200: 0.18 ms; 1600: 9.9 ms; 6400: 180 to 211 ms.
-    8 times the siblings cost 54 times; 4 times cost 18 to 21 times.
-  - a whole headless commit that inserts N keyed `text` rows under one stack (`ui-send`, `ui-step`):
-    200: 1.37 ms; 1600: 24.3 ms; 6400: 264 ms (ratios 17.7 and 10.9), while `reconcile` alone of the same
-    tree is 0.090 / 0.73 / 4.5 ms (8.2 and 6.2).
-  - controls that are linear: a commit that sets one prop of every row 1.26 / 11.3 / 60.8 ms; a commit that
-    removes and destroys every row 2.46 / 21.8 / 117 ms. So `%base-commit` (one `%changed-facts` query per
-    `:set`, per destroyed node), `%commit-changes` and the removals are not the quadratic part.
-- No sealed test sees it: the three ratio cases change one prop or move eight rows.
+### 1. must-fix: `%project` destroys a node that left the subtree before its children are taken out of it
 
-### F2 (major, brief "Restoration", reproduced): an entry of a mover inside a mover gets a path where nothing is mounted
+`src/frames.lisp`, `%project`, the `:remove` branch: `(:destroy CHILD)` is emitted right after the `:remove` of a
+node that moved out of the view's subtree. The reconciler removes a parent from its place *before* it removes that
+parent's children from it, and `:destroy` is recursive for a view (`%view-apply` forgets the children; the run's own
+ops destroy a subtree by its root only). So a child that stays inside the subtree is destroyed with the parent that
+left, and the next ops name a node the view no longer has. This is the case the solver left open in `notes.md`
+("relies on the reconciler emitting the child's remove before the parent's"): the order is the other one.
 
-- `src/views.lisp`, `%restoration-follow`: it rewrites the records op by op, in place. After the outer
-  mover's `:insert` rewrote an entry under it, the inner mover's old path (`%mirror-path old handle`) no
-  longer matches that entry, so the inner mover's entries keep the outer one's new prefix.
-- Brief: "A re-parented node takes its entries with it: in every record, an entry at or under the old key
-  path of a moved node gets the new path."
-- Reproduced with the public API: old `w/a/@A/@B`, new `w/b/@A` and `w/c/@B`; record
-  `((("w" "a" (:run-key "A")) :scroll 1) (("w" "a" (:run-key "A") (:run-key "B")) :caret 2))`.
-  Ops: `(:remove 2 3) (:insert 5 3 0) (:remove 3 4) (:insert 6 4 0)`.
-  After the commit `(ui-run-key-path "B")` is `("w" "c" (:run-key "B"))`, and the record is
-  `((("w" "b" (:run-key "A")) :scroll 1) (("w" "b" (:run-key "A") (:run-key "B")) :caret 2))`:
-  the second entry names a path that is not mounted; by the brief's sentence it is B's new path.
-- Proposal A named this case ("in one pass over the original paths"); the build did not take it.
-- The sealed `record-follows-a-moved-node` has one mover.
+Contract: brief, UV contract, "Subtree views" ("the view is shown the node mounted at ROOT") and "What UV needs from
+UL" ("a node that moves into or out of a view's subtree is, for that view, a mount or a removal").
 
-### F3 (medium, task.md item 6, read from the source): a revalidation commit asks every choose again
+Reproduction. A window `"w"` with a stack `"a"` and a stack `"p"` holding a stack `"inner"`; items are stacks keyed
+`(run-key NAME)` with one text child `"t"`, and an item may hold other items. A headless view with
+`:root '("w" "a")`. Model before: `g1` in `a`, `g2` in `g1`. Model after: `g1` in `inner`, `g2` in `a`.
 
-- `src/choose.lisp`, `%revalidate`: the check before the commit asks only the concerned chooses, but the
-  commit is `(%commit-tree run (%run-tree run))`, and `src/run.lisp` `%commit-tree` makes a new
-  `%choice-resolver` that calls `%choose-index` for every choose of the tree. `%choice-resolver` has no way
-  to reuse a kept index. A changed choose is also decided twice (the check, then the commit).
-- task.md item 6: "only the chooses that read the fact are asked again"; the brief: "the run decides again
-  the chooses whose `:depends` covers the changed fact".
-- Effect: cost (one query per alternative with a `:when` plus one per choose, for every choose), and a
-  choose that is not concerned takes part in a commit attributed to the reporting view. No test counts the
-  decisions. I did not find an input where the mounted result differs; none is claimed.
+- the run's ops of that commit: `(:remove 2 5) (:remove 5 10) (:insert 2 10 0) (:insert 9 5 0)`
+  (2 = `a`, 5 = `g1`, 10 = `g2`, 9 = `inner`)
+- the view's frame: `(:ops ((:remove 2 5) (:destroy 5) (:remove 5 10) (:insert 2 10 0)) 3)`
+- the run's subtree at `("w" "a")`: `("a" ((:run-key "g2") ("t")))`
+- the view's snapshot: `("a" (NIL))`
 
-### F4 (low, commit path): `%current-prop` searches every echo per prop of every diffed node
+Scale: random placements of five run-keyed items (two of them groups) over `a`, `inner` and the groups, 400 seeds of
+40 batches, three live subtree views (`("w" "p")`, `("w" "p" "inner")`, `("w" "a")`) and three that drop and return
+(resync): 358 seeds reach a view whose snapshot is not the run's subtree. All 914 recorded mismatches are this case
+(a node in the subtree before, mounted outside it after, with a descendant of before that is in the subtree after).
+The same test with flat items (no item inside an item), 300 seeds of 40: no mismatch, so moves in and out, a root
+that comes and goes and the resync path are otherwise exact.
 
-- `src/reconcile.lisp`, `%current-prop` (called from `diff-node` in `%reconcile` when the old mirror has
-  overrides): `assoc … :test #'equal` over `mirror-overrides` for each prop of each kept node. With k echoes
-  recorded since the last commit a diff of N siblings costs N x props x k. It is quadratic in the siblings
-  only when a batch echoes a value for a number of siblings that grows with N. As in 0.5.0; Proposal B named it.
+Repair that was tried (redefined in the review image only, the source is untouched): collect the nodes that moved
+out and emit their `(:destroy H)` after the last op of the frame, in the order of their removes, in place of the
+`(out (list :destroy child))` inside the `:remove` branch. With that the 400 seeds of 40 give no mismatch, live and
+resync.
 
-### F5 (low): `%act` writes "ui-act" for a call whose perform step signalled
+### 2. should-fix: new exported names without a docstring (task.md, "What to build" 10)
 
-- `src/agent.lisp`, `%act`: `became` starts as `:performed`, so any non-local exit out of
-  `%on-ui-thread` before an outcome exists (the docstring says: "also when the batch it ran signalled") is
-  logged as performed. The brief says the record is "by what became of the action". No test covers an
-  action whose batch signals; left to the owner.
+`ui-view-root` and `ui-view-transport` (`src/views.lisp`) and the reader `headless-view-root` have no docstring
+(`(documentation … 'function)` is NIL). The readers `ui-run-view-class`, `ui-run-audience-rules`,
+`ui-run-view-access`, `ui-error-transport`, `ui-error-operation`, `ui-error-decision` have none as functions either;
+0.6.0's readers (`ui-run-commit`, `ui-error-run`) are the same, so for those the repo's habit (the slot and the file
+header) may be the answer. The two functions are plainly inside item 10.
 
-### Notes, no change asked
+### 3. note: a whole view of the run's mirror gets `:tree` for a commit from before its attach
 
-- `src/run.lisp` `%apply-ops`: `member` over the skipped handles per op; grows only with failed creates. As 0.5.0.
-- `src/reconcile.lisp` `%mirror-lookup`, `src/agent.lisp` `%window-over`, `ui-row`: `find` over siblings per
-  lookup; reads, not the commit path.
-- `src/run.lisp` `%commit-plist` -> `%commit-paths`: one walk of the new mirror per observed commit; linear.
-- `src/reconcile.lisp` `%first-duplicate`: a list scan for 8 keys or fewer, a table above; bounded.
-- `src/reconcile.lisp` `%normalise`, `register`: "the second" node of a duplicated run key is the second in
-  pass order (a parent's siblings before their children), which is not tree order when the first one in the
-  tree is deeper. The sealed case passes ("the parent of the second one"); the other order is untested and
-  the brief does not say which it means.
+`%view-resync` uses `(max kept since)` for every view. The brief says `:ops` "while the run keeps every commit after
+COMMIT". For a view of the run's whole mirror with no echo owed, the kept log would serve. `:tree` is always a
+correct answer, and only `ui-view-back … :commit` with a number older than the attach reaches it. The solver named
+it. Not a repair; for the owner if the wire (UW) cares.
 
-## Lane rules
+### Checked, nothing found
 
-- **Another system's internals**: none found. `headless/headless.lisp` names every ui-protocol symbol with
-  one colon (`stack-ui:…`) in the forms read (`backend-insert`, `backend-remove`, `backend-destroy`,
-  `backend-view-restoration`, `make-headless-ui`, `%view-apply`, `headless-view-note`,
-  `headless-view-restoration`); `gallery/gallery.lisp` (`catalog` methods, `gallery-names`, `%agent-step`)
-  uses names of the packages it uses. No `find-symbol` in `headless/`, `gallery/` or `src/choose.lisp`
-  (`source-find-references`); the one in `src/run.lisp` `%ui-class-for` reads the system's own package and
-  is in the 0.4.0 checkout too. logic-protocol is used through `stack-logic:` exports only in
-  `src/choose.lisp`. Limit: I read the UL forms and the forms on the commit path, not every form of every file.
-- **Rules through the logic family**: no breach found. `src/choose.lisp`: `%choose-index` decides by
-  `stack-logic:query` (eligibility: the `:when` body; the choice: `(:chosen C ?i)` under the assumed
-  `:alternative` / `:eligible` facts) and takes the lowest answer, which the brief states ("Of several
-  answers the lowest index is mounted"). `:depends` is `+depends-rules+` (six rules) over facts about rule
-  forms; `:because` is `explain` on a `copy-program`. Kept in Lisp and small: `%concerned-p` (two `member`
-  calls matching a changed key against `:depends`; Proposal A had it as a `(:concerned ?c)` rule),
-  `+named-facts+`, `+assumed-relations+`. `%execute` and `%agent-step` are dispatches on a command or event
-  kind, as in 0.5.0.
-- **0.5.0 exports**: `reconcile (mirror tree)` unchanged; `make-headless-ui`, `run-ui`, `%view-options` gained
-  keywords only; `gallery-names` gained `&key all` and returns the seven names without it (test
-  `gallery-catalog`); `%mnode` / `%mirror` grew by optional BOA arguments. The 283 old cases pass. Limit:
-  I could not diff Lisp against 0.5.0 (lane rule), so "no prop order changed" rests on those cases.
-- **`tests/`**: untouched.
-- **Quadratic on the commit path**: F1 (measured), F4 (conditional). The diff, the fact base update and
-  `%commit-changes` measured linear (F1, controls).
+- Public interface: `ui-protocol/headless` has no unexported `ui-protocol` symbol accessible, and its UV forms
+  (`%view-take-frame`, the `backend-view-link :after` method, `%view-apply`) call `stack-ui:` exports only.
+- Rules: the audience of a reported value (`%owed-echoes`) and the view asked (`ui-request-view`) are queries on the
+  run's base (`(:echo-to ?v)`, `(:ask-first ?v)`); `(ui-audience-rules)` is the two `:ask` rules and
+  `:echo :per-view` adds the third, as the brief prints them. The default owes a reported value to nobody
+  (decision 11 stands).
+- Conditions: `%transport-call` signals `ui-transport-error` with `continue` and `detach-view`; `detach-view` only
+  marks the view inside the push loop.
+- `ui-protocol.asd`: version 0.7.0, the description names UV, no new third-party dependency.
+- Signatures: `(ui-resync run commit &key view)`, `(ui-attach-view run &key id (class :full) principal root
+  transport)`, `(ui-view-back run view &key commit)`.
+- `source-check` of `src/frames.lisp`: clean.
+- Not checked: the README example was not evaluated again; the cost figures in `notes.md` were not measured again;
+  the published backends and `ui-spec` were not run on 0.7.0.
 
-## What the brief promises and no test covers
+## Verdict
 
-1. Nested movers: entries of a mover below another mover (F2); golden ops of a mover inside a mover.
-2. The cost of the headless backend for a commit of many inserts under one parent (F1); the three ratio
-   cases cover one changed prop and eight rows.
-3. "Only the chooses that read the fact are asked again" (F3): nothing counts decisions.
-4. `backend-view-restoration` "default method nothing; a backend written for 0.5.0 needs no change": the
-   tests use the headless backend, which has a method.
-5. Published `ui-backend-webview` 0.1.0 and `ui-spec` 0.1.0 "run unchanged on 0.6.0": not run here (other
-   repos); only `gallery-names` is pinned.
-6. After `use-plain-keys`: what `ui-run-key-path` and the fact `(:run-key H NAME)` say for the duplicated
-   name; the test checks the op list only.
-7. `:duplicate-run-key` when the first node in tree order is deeper than the second (see Notes).
-8. A `choose` directly under a `collection` (the row key of the chosen node, its index); a `choose` whose
-   chosen node the support filter drops.
-9. `a11y-violations` on a tree with a `choose` (the solver's open point: it signals `:choose`).
-10. `:range` "no stale rule refuses it": covered for the offline default and the event, not for an agent
-    `ui-act … :range` with `:commit` / `:saw`.
-11. `ui-tree-text` with `:depth` on a collection given by `:indices` ("the offset form counts the children
-    not shown" is tested for the offset form only).
-12. The "Scale" table (`collection`, 20 of 1000 and of 10000): no test; the solver's numbers are in notes.md.
-13. `ui-act` log when the batch of the action signals (F5), and `:outside-window` when the node leaves
-    between the check and the perform (the solver's open point: `:missing`).
-14. The `view-fact` subscription when a view is given up (its facts are retracted with no message).
-15. `:restoration` through `run-ui` (tested through `make-headless-ui` and `make-ui-run`).
-16. The README example ("actually run in a fresh image"): not checked by a test, not re-run by this review.
-
-## Repair instructions (one round; then the mandatory test-op)
-
-1. F1, `headless/headless.lisp`: make `backend-insert`, `backend-remove` and the `:insert` / `:remove`
-   branches of `%view-apply` cost O(1) amortised for an append at the end and no more than one pass for a
-   middle insert, without consing a fresh list per op (the solver's own decision: "the headless child lists
-   stop consing a list per op"). Every reader of the child list (`backend-destroy`, `ui-snapshot`,
-   `%form-fields`, `headless-view-snapshot`, `%view-handle`, `forget`) must see the same order as now. Check
-   with the review's measurement: N inserts under one parent at 200, 1600, 6400; the ratio for 8 times the
-   siblings should be near 8, as `reconcile` alone is. Lisp only through lisp-code; no edit under `tests/`.
-2. F2, `src/views.lisp` `%restoration-follow`: compute every move of the commit first (old path, new path,
-   both from the two mirrors), then rewrite each entry once from its original path by the longest old path
-   that is a prefix of it. Check with the case above: after the commit the second entry's key path is
-   `(ui-run-key-path "B")`, i.e. `("w" "c" (:run-key "B"))`, and the first is `("w" "b" (:run-key "A"))`.
-3. F3: either make the revalidation commit reuse the kept index of the chooses that are not concerned
-   (Proposal A, answer 4), or, if that is not done in this round, write under "Repair" in notes.md that it
-   is left and why, for the owner. Do not change what the sealed `choose-test` sees.
-4. F4, F5 and the notes: no change in this round unless trivial; list them for the owner.
-5. Then run the test-op again (`check-feature.sh`, the coordinator's verdict). The run is not complete
-   before that command passes with 386 passing cases.
-
-Verdict: tests pass (status 0, 386 of 386); no repair needed for the test status; two major findings
-(F1, F2) and one medium (F3) for the repair round; completion only after the next test-op passes.
+Test-op: PASS (status 0, 433 of 433), no test-driven repair needed. Review: one must-fix outside the sealed tests
+(finding 1) and one should-fix (finding 2) for the one repair round; the mandatory test-op after it decides. Not
+complete until that command passes.

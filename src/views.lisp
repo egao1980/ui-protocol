@@ -112,27 +112,70 @@
 ;;;   program adds methods to (src/rules.lisp).
 ;;; An empty UI-DELIVER brings an :AWAY view back like any other.
 
+;;; ---- Slice UV (0.7.0), all additions: several views per run ----
+;;; (ui-attach-view run &key id class principal root transport)
+;;;   CLASS: a view whose class the program lists (UI-VIEW-CLASSES) and that
+;;;   is not the run's own is shown the mirror of its class (src/frames.lisp);
+;;;   any other class is a label, as in UD.
+;;;   ROOT: a key path of the view's mirror (a proper, non-empty list, else
+;;;   TYPE-ERROR), or NIL. The view is shown the node mounted there as its one
+;;;   root; no node there, an empty tree, and the view waits.
+;;;   TRANSPORT: a UI-TRANSPORT or NIL (else TYPE-ERROR): the view is pushed
+;;;   its frames (src/transport.lisp).
+;;;   The attach is the action "read" on the root for the run's :VIEW-ACCESS
+;;;   policy, with the context (run NAME) (view-class CLASS) (principal NAME)
+;;;   (kind KIND). Anything but a permit: UI-VIEW-DENIED, with the restart
+;;;   USE-VALUE (another root, asked again); nothing is attached.
+;;;   A live id that attaches again is back, with what it had.
+;;; (ui-view-root run view) -> the key path, or NIL (also for a view the run
+;;;   does not have). (ui-view-transport run view) -> the transport, or NIL.
+;;; (ui-resync run commit &key view) -> (values kind ops current). Without
+;;;   VIEW it is 0.5.0's. With VIEW (an id the run has, else UI-UNKNOWN-VIEW):
+;;;   the ops of the view's mirror, inside its root, with the reported values
+;;;   the view is owed and without those it reported. Every connected view is
+;;;   owed one frame per commit, also with no op. A run that has ended answers
+;;;   (values :end nil N).
+;;; (ui-view-back run view &key commit): COMMIT is the commit the view says it
+;;;   has; a view with a transport is pushed what it missed since, else since
+;;;   the last frame the run handed to the transport.
+;;; An event of a view names a handle of the view's own tree. The run assumes
+;;; (:outside ID) for a node that is mounted elsewhere (refused :gone) and
+;;; (:denied ID) when the :VIEW-ACCESS policy does not permit the event: the
+;;; action is its name ("click"), the resource the node's path, the context
+;;; the attach's with (role ROLE). An :ask refuses too: nobody is there to ask.
+;;; A request is cancelled when a detach leaves no view that shows its node.
+;;; A run that ends gives its views up (%END-VIEWS, src/frames.lisp).
+
 ;;; ---- Resync ----
 
-(defun %mount-ops (mirror)
+(defun %mount-ops (mirror &optional root skip)
   "The ops of a first mount of MIRROR's tree, in the reconciler's order, with
-the mirror's handles and the current props (echoed values included)."
+the mirror's handles and the current props (echoed values included). ROOT
+(slice UV, an mnode of MIRROR): of the subtree under it alone, ROOT inserted
+at 0 as the one root. SKIP (with ROOT; a function of a handle, or NIL): the
+nodes below ROOT it is true for are left out, each with what is below it; the
+indices are those of the children that are mounted."
   (let ((ops '()))
     (labels ((build (mnode)
-               (let ((h (mnode-handle mnode)))
+               (let ((h (mnode-handle mnode))
+                     (i 0))
                  (push (list :create h (mnode-class mnode)
                              (loop for (prop . nil) in (mnode-props mnode)
                                    collect (cons prop (%current-prop mirror mnode prop))))
                        ops)
-                 (loop for child in (mnode-children mnode)
-                       for i from 0
-                       do (build child)
-                          (push (list :insert h (mnode-handle child) i) ops)))))
-      (when mirror
-        (loop for root in (mirror-roots mirror)
-              for i from 0
-              do (build root)
-                 (push (list :insert 0 (mnode-handle root) i) ops))))
+                 (dolist (child (mnode-children mnode))
+                   (unless (and skip (funcall skip (mnode-handle child)))
+                     (build child)
+                     (push (list :insert h (mnode-handle child) i) ops)
+                     (incf i))))))
+      (cond (root
+             (build root)
+             (push (list :insert 0 (mnode-handle root) 0) ops))
+            (mirror
+             (loop for root in (mirror-roots mirror)
+                   for i from 0
+                   do (build root)
+                      (push (list :insert 0 (mnode-handle root) i) ops)))))
     (nreverse ops)))
 
 (defun %ops-since (run commit)
@@ -141,27 +184,46 @@ the mirror's handles and the current props (echoed values included)."
         when (> n commit)
           append (copy-tree ops)))
 
-(defun ui-resync (run commit)
+(defun ui-resync (run commit &key view)
   (%check-ui-thread run 'ui-resync)
   (check-type commit (or null integer))
-  (let ((kind (%resync-kind run commit)))
-    (values kind
-            (if (eq kind :ops)
-                (%ops-since run commit)
-                (copy-tree (%mount-ops (%run-mirror run))))
-            (%run-commit run))))
+  (cond ((%run-ended-p run)
+         ;; the run gave its views up: (:end nil N) for everyone, but for a
+         ;; view it is giving up right now, which is owed the ops that empty
+         ;; what it shows (a backend that asks from BACKEND-VIEW-LINK)
+         (values :end
+                 (and view (copy-tree (cdr (assoc view (%run-end-frames run)
+                                                  :test #'equal))))
+                 (%run-commit run)))
+        ((null view)
+         ;; 0.5.0: the run's own mirror, what the display was given
+         (let ((kind (%resync-kind run commit)))
+           (values kind
+                   (if (eq kind :ops)
+                       (%ops-since run commit)
+                       (copy-tree (%mount-ops (%run-mirror run))))
+                   (%run-commit run))))
+        (t (%view-resync run (%known-view run view) commit))))
 
 ;;; ---- Views and links ----
 
-(defstruct (%view (:constructor %make-view (id class principal)))
+(defstruct (%view (:constructor %make-view (id class principal
+                                               &optional root transport mclass (since 0))))
   "A view of a run. PRINCIPAL: (KIND NAME), who it acts for. TIMER, STAMP: the
 away timer's token and the cell that names this away (a timer whose stamp is
 no longer the view's does nothing). RESULTS: event id -> the result it got.
 EXPLANATIONS: event id -> (explanation . proof), made when the event was
-judged. Both go with the view."
+judged. Both go with the view. Slice UV: ROOT, the key path of the subtree it
+is shown, or NIL; TRANSPORT, what it is pushed its frames through, or NIL;
+MCLASS, the class of the mirror it is shown when that is not the run's own;
+SINCE, the commit it attached at: no op before it was made for this view;
+PUSHED, the commit of the last frame handed to its transport; DOOMED: the
+restart DETACH-VIEW asked for it to be given up, done when the run is through
+with what it is doing."
   id class principal (link :connected) (timer nil) (stamp nil)
   (results (make-hash-table :test 'equal))
-  (explanations (make-hash-table :test 'equal)))
+  (explanations (make-hash-table :test 'equal))
+  root transport mclass since (pushed nil) (doomed nil))
 
 (deftype %view-designator ()
   '(and (or integer string symbol) (not null) (satisfies stack-logic:logic-constant-p)))
@@ -196,15 +258,30 @@ condition says whether RUN gave the id up or never saw it (ui-protocol#32)."
                          (list (eval (read *query-io*))))
           (setf id other))))))
 
-(defun %link-changed (run view kind link)
-  "UI thread, after VIEW's transition KIND to LINK: tell the backend, keep the
-view's facts (slice UL), hand the backend the view's restoration record when
-the view is there to take it (attached, or back), queue the report for each
-VIEW-EVENT subscription, then decide again the chooses that read what changed
-(src/choose.lisp) -> LINK."
+(defun %link-told (run view link)
+  "UI thread: VIEW has LINK now. Tell the backend, then the view's transport
+(slice UV), and keep the view's facts -> the keys of what changed, for
+%REVALIDATE. No message, no frame, no decision."
   (%backend-op run 'backend-view-link run (%view-id view) link)
-  (let ((changed (%view-link-facts run view link)))
+  (let ((transport (%view-transport view)))
+    (when (and transport
+               (eq :detach (%transport-call run transport (%view-id view)
+                                            'transport-link link))
+               (not (eq link :detached)))
+      (setf (%view-doomed view) t)))
+  (%view-link-facts run view link))
+
+(defun %link-changed (run view kind link &optional commit)
+  "UI thread, after VIEW's transition KIND to LINK: tell the backend and the
+view's transport, keep the view's facts (slice UL), push the frame a view
+with a transport is owed (slice UV: the tree at the attach; what it missed
+when it is back, from COMMIT, else from the last frame it was handed), hand
+the backend the view's restoration record when the view is there to take it
+(attached, or back), queue the report for each VIEW-EVENT subscription, then
+decide again the chooses that read what changed (src/choose.lisp) -> LINK."
+  (let ((changed (%link-told run view link)))
     (when (member kind '(:attach :back))
+      (%push-link-frame run view kind commit)
       (%hand-restoration run (%view-id view)))
     ;; a link report is the run's own message, whoever is on the stack
     (let ((*%view* nil)
@@ -217,6 +294,8 @@ VIEW-EVENT subscription, then decide again the chooses that read what changed
                              (list kind (%view-id view) (%view-class view)))
                      run)))))
     (%revalidate run changed (%view-principal view) (%view-id view)))
+  ;; the restart DETACH-VIEW of a transport error on the way
+  (%reap-doomed run)
   link)
 
 (defun %disarm-away-timer (run view)
@@ -251,21 +330,22 @@ the backend's clock, unless it is back, or away again, by then."
 the rules say is cancelled, in tree order."
   (let ((*%view* nil)
         (*%ticket* nil)
-        (*%sender* nil)
-        (mirror (%run-mirror run)))
+        (*%sender* nil))
     (loop for (handle event) in (%cancel-set run (%view-id view))
-          for mnode = (%mirror-node mirror handle)
+          for mnode = (%mirror-node (%handle-mirror run handle) handle)
           do (ui-send (append (%ensure-list (node-handler (mnode-node mnode) event))
                               '(:cancelled :detached))
                       run))))
 
 (defun %give-up (run view)
-  "UI thread: RUN forgets VIEW -> :DETACHED."
+  "UI thread: RUN forgets VIEW -> :DETACHED. Slice UV: the mirror of its class
+goes with the last view of the class, after the cancels."
   (setf (%run-views run) (remove view (%run-views run)))
   (%disarm-away-timer run view)
   (setf (%view-link view) :detached)
   (%link-changed run view :detach :detached)
   (%cancel-requests run view)
+  (%drop-unused-mirror run (%view-mclass view))
   :detached)
 
 (defun %away-expired (run view stamp)
@@ -285,11 +365,11 @@ the rules say is cancelled, in tree order."
     (setf (%view-link view) :away)
     (%link-changed run view :away :away)))
 
-(defun %back (run view)
+(defun %back (run view &optional commit)
   (unless (eq :connected (%view-link view))
     (%disarm-away-timer run view)
     (setf (%view-link view) :connected)
-    (%link-changed run view :back :connected)))
+    (%link-changed run view :back :connected commit)))
 
 (defun %next-view-id (run)
   (loop for n from 1
@@ -309,9 +389,41 @@ name) with kind :person or :agent is taken as it is; NIL is the view itself,
               :expected-type '(or null string
                                (cons (member :person :agent) (cons string null)))))))
 
-(defun ui-attach-view (run &key id (class :full) principal)
+(defun %view-context (run view-class principal)
+  "The context of a :VIEW-ACCESS request (slice UV): (run NAME), (view-class
+CLASS), (principal NAME), (kind KIND)."
+  (list (list 'run (ui-run-name run))
+        (list 'view-class view-class)
+        (list 'principal (second principal))
+        (list 'kind (first principal))))
+
+(defun %attach-root (run asked class principal root)
+  "UI thread, slice UV: a view of CLASS for PRINCIPAL asks to attach to RUN
+under ROOT (a key path, or NIL: the whole tree); ASKED is the id it asked
+for, or NIL -> the root it may attach under. The attach is the action
+\"read\" on the root for the run's :VIEW-ACCESS policy; anything but a permit
+is UI-VIEW-DENIED, with the restart USE-VALUE: another root, asked again."
+  (loop
+      (unless (and (listp root) (null (cdr (last root))))
+        (error 'type-error :datum root :expected-type '(or null (and list (not null)))))
+      (let ((decision (%decide run "read" root nil
+                               :policy (%run-view-policy run)
+                               :context (%view-context run class principal))))
+        (when (eq :permit (stack-policy:decision-effect decision))
+          (return (copy-list root)))
+        (restart-case (error 'ui-view-denied :run run :view asked :decision decision)
+          (use-value (other)
+            :report "Attach under another root."
+            :interactive (lambda ()
+                           (format *query-io* "Root, a key path (evaluated): ")
+                           (force-output *query-io*)
+                           (list (eval (read *query-io*))))
+            (setf root other))))))
+
+(defun ui-attach-view (run &key id (class :full) principal root transport)
   (%check-ui-thread run 'ui-attach-view)
   (check-type class symbol)
+  (check-type transport (or null ui-transport))
   (loop
     (check-type id (or null %view-designator))
     (let ((view (and id (%find-view run id))))
@@ -333,8 +445,15 @@ name) with kind :person or :agent is taken as it is; NIL is the view itself,
                                 (list (eval (read *query-io*))))
                  (setf id other))))
             (t
-             (let* ((id (or id (%next-view-id run)))
-                    (view (%make-view id class (%principal principal id))))
+             (let* ((asked id)
+                    (id (or id (%next-view-id run)))
+                    (principal (%principal principal id))
+                    ;; slice UV: the run's :VIEW-ACCESS, asked before anything
+                    ;; is attached; USE-VALUE asks again with another root
+                    (root (%attach-root run asked class principal root))
+                    (mclass (%attach-mirror run class))
+                    (view (%make-view id class principal root transport mclass
+                                      (%run-commit run))))
                (setf (gethash id (%run-used-view-ids run)) t
                      (%run-views run) (append (%run-views run) (list view)))
                (%note-principal run (%view-principal view))
@@ -346,13 +465,28 @@ name) with kind :person or :agent is taken as it is; NIL is the view itself,
   (let ((view (%find-view run view)))
     (and view (copy-list (%view-principal view)))))
 
+(defun ui-view-transport (run view)
+  "UI thread: the transport VIEW, a view id of RUN, was attached with, or NIL:
+none, or no such view."
+  (%check-ui-thread run 'ui-view-transport)
+  (let ((view (%find-view run view)))
+    (and view (%view-transport view))))
+
+(defun ui-view-root (run view)
+  "UI thread: the key path of the subtree VIEW, a view id of RUN, is shown (a
+fresh list), or NIL: every root, or no such view."
+  (%check-ui-thread run 'ui-view-root)
+  (let ((view (%find-view run view)))
+    (and view (copy-list (%view-root view)))))
+
 (defun ui-view-away (run view)
   (%check-ui-thread run 'ui-view-away)
   (%away run (%known-view run view)))
 
-(defun ui-view-back (run view)
+(defun ui-view-back (run view &key commit)
   (%check-ui-thread run 'ui-view-back)
-  (%back run (%known-view run view)))
+  (check-type commit (or null integer))
+  (%back run (%known-view run view) commit))
 
 (defun ui-detach-view (run view)
   (%check-ui-thread run 'ui-detach-view)
@@ -371,10 +505,35 @@ name) with kind :person or :agent is taken as it is; NIL is the view itself,
 
 ;;; ---- Events of a view ----
 
+(defun %sender-facts (run view id handle name holds)
+  "UI thread, slice UV: what RUN assumes about the sender of the event ID
+(NAME on the node HANDLE) of VIEW. HOLDS: is the node in the view's own tree?
+(:outside ID) for a node another tree of the run has; (:denied ID) when the
+run's :VIEW-ACCESS policy does not permit the event on a node the view shows:
+the action is the event's name, the resource the node's path, the context the
+view's with (role ROLE). A node no tree has gets neither: it is :gone by the
+rules."
+  (cond (holds
+         (let* ((mirror (%view-mirror run view))
+                (mnode (%mirror-node mirror handle))
+                (decision (%decide run (string-downcase name)
+                                   (%mirror-path mirror handle)
+                                   (node-role (mnode-node mnode))
+                                   :policy (%run-view-policy run)
+                                   :context (%view-context run (%view-class view)
+                                                           (%view-principal view)))))
+           (unless (eq :permit (stack-policy:decision-effect decision))
+             (list (list :denied id)))))
+        ((%handle-mirror run handle)
+         (list (list :outside id)))))
+
 (defun %judge-and-apply (run view event)
   "UI thread: EVENT (a plist) of VIEW, which RUN has -> (values result
 explanation proof). The result is 0.4.0's; the explanation is what UI-EXPLAIN
-gives for it."
+gives for it. Slice UV: the handle names a node of the view's own tree (its
+mirror, under its root). A node that is mounted but not there is assumed
+(:outside ID); for a node that is, the run's :VIEW-ACCESS policy is asked, and
+anything but a permit is assumed (:denied ID). The rules refuse on both."
   (destructuring-bind (&key id commit handle ((:event name)) payload queued
                          ((:saw saw) nil saw-p))
       event
@@ -383,17 +542,20 @@ gives for it."
     (check-type handle integer)
     (check-type name (and symbol (not null)))
     (check-type payload list)
-    (let ((view-id (%view-id view))
-          (principal (%view-principal view)))
+    (let* ((view-id (%view-id view))
+           (principal (%view-principal view))
+           (holds (%view-holds-p run view handle))
+           (mirror (and holds (%view-mirror run view))))
       (multiple-value-bind (facts target)
           (apply #'%event-facts run view-id id handle name (or commit (%run-commit run))
-                 payload :author (second principal) :queued queued
+                 payload :author (second principal) :queued queued :mirror mirror
                  (and saw-p (list :saw saw)))
+        (setf facts (append facts (%sender-facts run view id handle name holds)))
         (multiple-value-bind (reason rank facts)
             (%judge run id facts
                     (lambda ()
                       (multiple-value-bind (kind message)
-                          (%event-message (%run-mirror run) handle name payload)
+                          (%event-message mirror handle name payload)
                         (and (eq kind :message)
                              (%trial run message :view view-id :principal principal)))))
           (flet ((refused (reason because proof)
@@ -548,12 +710,14 @@ empty."
     (when record
       (%backend-op run 'backend-view-restoration run view (copy-tree record)))))
 
-(defun %restoration-follow (run ops old new)
-  "UI thread, with a commit: OPS took the mirror OLD to NEW. In every record
-an entry at or under the old key path of a node that moved to another parent
+(defun %restoration-follow (run ops old new &optional class)
+  "UI thread, with a commit: OPS took a mirror OLD to NEW. In every record an
+entry at or under the old key path of a node that moved to another parent
 gets its new path. The moves are collected first and each entry is rewritten
 once, from the path it had, by the longest old path that leads it: the entry
-of a mover below another mover follows the inner one."
+of a mover below another mover follows the inner one. CLASS (slice UV): the
+class of the mirror, NIL being the run's own; only the records of the views
+that are shown that mirror follow it (a record with no view: the run's)."
   (let ((table (%run-restoration run)))
     (when (plusp (hash-table-count table))
       (let ((moves (loop for op in ops
@@ -565,19 +729,30 @@ of a mover below another mover follows the inner one."
         (when moves
           ;; the longest old path first: the first one that leads an entry is its move
           (setf moves (sort moves #'> :key #'first))
-          (loop for record being the hash-values of table
-                do (dolist (entry record)
-                     (let* ((path (car entry))
-                            (move (find-if (lambda (move)
-                                             (destructuring-bind (depth from to) move
-                                               (declare (ignore to))
-                                               (let ((end (mismatch from path :test #'equal)))
-                                                 (or (null end) (= end depth)))))
-                                           moves)))
-                       (when move
-                         (destructuring-bind (depth from to) move
-                           (declare (ignore from))
-                           (setf (car entry) (append to (nthcdr depth path)))))))))))))
+          (loop for id being the hash-keys of table using (hash-value record)
+                for view = (%find-view run id)
+                when (eq class (and view (%view-mclass view)))
+                  do (dolist (entry record)
+                       (let* ((path (car entry))
+                              (move (find-if (lambda (move)
+                                               (destructuring-bind (depth from to) move
+                                                 (declare (ignore to))
+                                                 (let ((end (mismatch from path :test #'equal)))
+                                                   (or (null end) (= end depth)))))
+                                             moves)))
+                         (when move
+                           (destructuring-bind (depth from to) move
+                             (declare (ignore from))
+                             (setf (car entry) (append to (nthcdr depth path)))))))))))))
+
+(defun %follow-moves (run ops old new parts)
+  "UI thread, with a commit: the restoration records follow the movers of each
+mirror: OPS (the run's own, OLD to NEW) and PARTS, (class ops old new) per
+class mirror (slice UV)."
+  (%restoration-follow run ops old new)
+  (loop for (class class-ops class-old class-new) in parts
+        when class-ops
+          do (%restoration-follow run class-ops class-old class-new class)))
 
 (defun ui-report-restoration (run view entries &key replace)
   (%check-ui-thread run 'ui-report-restoration)

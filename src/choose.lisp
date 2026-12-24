@@ -255,7 +255,9 @@ when a choice differs from the mounted one, reconcile the kept tree and
 commit, for PRINCIPAL through VIEW (an id, or NIL). The commit takes the
 decisions made here and keeps the choice of every choose that does not read
 CHANGED; only a choose the new choice brings into the tree is decided by it.
-A batch that still has to render decides with its own commit."
+A batch that still has to render decides with its own commit. Slice UV: a
+choose of a class mirror that reads CHANGED and would choose otherwise makes
+the commit too; the commit decides the chooses of the class mirrors again."
   (when (and changed
              (%run-live-p run)
              (%run-mirror run)
@@ -271,6 +273,13 @@ A batch that still has to render decides with its own commit."
             (setf differs t))
           (setf (gethash (%choice-string choice) decided)
                 (cons (%choice-choose choice) index))))
+      (loop for (nil . entry) in (%run-class-mirrors run)
+            do (dolist (choice (%class-mirror-choices entry))
+                 (when (and (%concerned-p run choice changed)
+                            (not (eql (%choice-index choice)
+                                      (%choose-index run (%choice-choose choice)
+                                                     (%choice-string choice)))))
+                   (setf differs t))))
       (when differs
         (let ((by (%run-batch-by run))
               (views (%run-batch-views run)))
