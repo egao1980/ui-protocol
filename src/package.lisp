@@ -91,6 +91,41 @@
    #:ui-stale-change-text
    #:ui-stale-change-current
    #:ui-stale-change-commit
+   ;; windowed collections, choose, restoration and re-parenting (slice UL;
+   ;; brief: "UL contract")
+   #:run-key
+   #:run-key-p
+   #:run-key-name
+   #:ui-run-key-path
+   #:collection
+   #:collection-total
+   #:collection-offset
+   #:collection-indices
+   #:ui-row
+   #:choose
+   #:choose-alternatives
+   #:alternative
+   #:alternative-node
+   #:alternative-name
+   #:alternative-when
+   #:ui-set-view-fact
+   #:ui-view-facts
+   #:set-fact
+   #:view-fact
+   #:ui-run-view-rules
+   #:ui-choose-rules
+   #:ui-run-choose-rules
+   #:ui-choices
+   #:ui-report-restoration
+   #:ui-restoration
+   #:ui-forget-restoration
+   #:backend-view-restoration
+   #:ui-hand-off
+   #:hand-off
+   ;; the collection of a :outside-window refusal, and the restart of a
+   ;; duplicate run key (slice UL)
+   #:ui-error-collection
+   #:use-plain-keys
    ;; conditions
    #:ui-error #:ui-tree-error #:ui-duplicate-key #:ui-unsupported-node
    #:ui-update-error #:ui-view-error #:ui-backend-error #:ui-wrong-thread

@@ -340,7 +340,7 @@
   '((:click . on-click) (:change . on-change) (:submit . on-submit) (:toggle . on-toggle)
     (:select . on-select) (:sort . on-sort) (:page . on-page) (:activate . on-activate)
     (:choose . on-choose) (:cancel . on-cancel) (:close . on-close) (:resize . on-resize)
-    (:focus . on-focus) (:drop . on-drop))
+    (:focus . on-focus) (:drop . on-drop) (:range . on-range))
   "Event keyword -> the handler slot it uses (protocol data, src/nodes.lisp header).")
 
 (defun %slot-or-nil (node slot)
@@ -844,3 +844,184 @@ string, or its PRINC text."
 (defun drawing-view (&key key (enabled t) (visible t) a11y)
   (%check-a11y a11y)
   (make-instance 'drawing-view :key key :enabled enabled :visible visible :a11y a11y))
+
+;;; ---- Slice UL (0.6.0): run keys, the windowed collection, choose ----
+;;;
+;;; Run keys. (run-key NAME) -> the key form (:RUN-KEY NAME), given as any
+;;; node's :KEY. NAME is a logic-protocol constant (a string, a number, a
+;;; symbol other than NIL; not a list), compared with EQUAL -> else
+;;; UI-TREE-ERROR, REASON :run-key, NODE the name. The effective key of such a
+;;; node is the whole form, so it never collides with a plain sibling key. A
+;;; node with a run key keeps its handle when the next tree holds the key
+;;; under another parent (src/reconcile.lisp, "Movers"). RUN-KEY-P key: is KEY
+;;; such a form; RUN-KEY-NAME key: its name, or NIL. No class, slot or prop
+;;; changes.
+;;;
+;;; (collection rows &key total offset indices on-range gap direction id attrs
+;;;             key enabled visible a11y)
+;;; A window on a list: a subclass of ui STACK (so a CANVAS:STACK), role :list.
+;;; ROWS are the rows the program materialised, ordinary nodes. Row i has the
+;;; index OFFSET + i (:OFFSET defaults to 0), or (nth i INDICES) when :INDICES
+;;; is given in place of :OFFSET. :TOTAL is the number of items, NIL while it
+;;; is not known. Props, in order:
+;;;   collection     (:gap :direction :total :offset :indices :on-range) C
+;;; :OFFSET is NIL when :INDICES is given. Readers COLLECTION-TOTAL,
+;;; COLLECTION-OFFSET, COLLECTION-INDICES. Checks, UI-TREE-ERROR, in this
+;;; order:
+;;;   :total    TOTAL is not NIL or a non-negative integer (NODE the value)
+;;;   :offset   OFFSET is not a non-negative integer (NODE the value)
+;;;   :indices  INDICES given with OFFSET; not a proper list of strictly
+;;;             increasing non-negative integers; not as many as rows
+;;;   :window   an index at or beyond a known total
+;;;   :handler  ON-RANGE is not handler data
+;;; then :a11y and canvas's own. A row has an explicit key (:KEY, or the
+;;; component id): a row without one is a UI-TREE-ERROR with REASON :row-key,
+;;; signalled by the reconciler, where keys are computed. The event :range
+;;; uses the handler :ON-RANGE (payload OFFSET COUNT; src/run.lisp).
+;;;
+;;; (choose alternatives &key key) is a place in a child list that one of
+;;; ALTERNATIVES fills. It is no node: it has no props and no class in an op.
+;;; The run resolves it where the reconciler computes keys (src/choose.lisp):
+;;; the chosen node is mounted under the choose's key, its :KEY or
+;;; (CHOOSE POSITION); the chosen node's own key is not used.
+;;; (alternative node &key when name): NODE (a node, a string, or NIL: show
+;;; nothing) to mount when WHEN holds. WHEN is a logic-protocol body: one
+;;; literal, or a list of literals (atoms, (not atom), built-ins; no
+;;; aggregates) over the run's facts and derived relations; none: always
+;;; eligible. A symbol named ?VIEW, in any package, stands for the view the
+;;; choice is made for. NAME is a constant; the default is the alternative's
+;;; index in its choose, from 0, given by CHOOSE (which keeps fresh copies of
+;;; its alternatives, so one alternative may stand in two chooses). Readers
+;;; CHOOSE-ALTERNATIVES, ALTERNATIVE-NODE, ALTERNATIVE-WHEN (as written),
+;;; ALTERNATIVE-NAME. Checks, UI-TREE-ERROR:
+;;;   :alternative  an element of a choose that is no ALTERNATIVE; a NODE that
+;;;                 is a CHOOSE or no node; two alternatives of one name
+;;;                 (EQUAL); a NAME that is no constant
+;;;   :when         not such a body; a variable that only a negation or a
+;;;                 built-in binds; an aggregate
+
+(defun run-key (name)
+  (unless (stack-logic:logic-constant-p name)
+    (%tree-error name :run-key))
+  (list :run-key name))
+
+(defun run-key-p (key)
+  (and (consp key)
+       (eq (car key) :run-key)
+       (consp (cdr key))
+       (null (cddr key))
+       (stack-logic:logic-constant-p (cadr key))
+       t))
+
+(defun run-key-name (key)
+  (and (run-key-p key) (cadr key)))
+
+(defclass collection (stack)
+  ((total :initarg :total :initform nil :reader collection-total)
+   (offset :initarg :offset :initform 0 :reader collection-offset)
+   (indices :initarg :indices :initform nil :reader collection-indices)
+   (on-range :initarg :on-range :initform nil))
+  (:documentation "A window on a list: the rows the program materialised."))
+
+(defmethod node-props ((n collection))
+  (%props n :gap (canvas:layout-gap n) :direction (canvas:stack-direction n)
+            :total (collection-total n) :offset (collection-offset n)
+            :indices (collection-indices n) :on-range (%h n 'on-range)))
+
+(defun %index-p (object)
+  (typep object '(integer 0)))
+
+(defun %increasing-indices-p (indices)
+  (and (%proper-list-p indices)
+       (cl:every #'%index-p indices)
+       (loop for (a b) on indices always (or (null b) (< a b)))))
+
+(defun collection (rows &key total offset indices on-range (gap :m) (direction :vertical)
+                          id attrs key (enabled t) (visible t) a11y)
+  (let ((count (length (%flatten rows))))
+    (unless (or (null total) (%index-p total))
+      (%tree-error total :total))
+    (unless (or (null offset) (%index-p offset))
+      (%tree-error offset :offset))
+    (when indices
+      (unless (and (null offset)
+                   (%increasing-indices-p indices)
+                   (= (length indices) count))
+        (%tree-error indices :indices)))
+    (let ((offset (if indices nil (or offset 0))))
+      (when (and total (plusp count))
+        (let ((last (if indices (car (last indices)) (+ offset count -1))))
+          (unless (< last total)
+            (%tree-error last :window))))
+      (%check-handlers on-range)
+      (%check-a11y a11y)
+      (%canvas-node 'collection :children rows :gap gap :direction direction :id id
+                                :attrs attrs :total total :offset offset
+                                :indices (copy-list indices) :on-range on-range :key key
+                                :enabled enabled :visible visible :a11y a11y))))
+
+(defclass alternative ()
+  ((node :initarg :node :initform nil :reader alternative-node)
+   (when :initarg :when :initform nil :reader alternative-when)
+   (name :initarg :name :initform nil :reader alternative-name)
+   (body :initarg :body :initform nil :reader %alternative-body
+         :documentation "WHEN as a list of literals, as written."))
+  (:documentation "One alternative of a CHOOSE: a node (or NIL) and when it is eligible."))
+
+(defclass choose ()
+  ((alternatives :initarg :alternatives :initform nil :reader choose-alternatives)
+   (key :initarg :key :initform nil :reader node-key))
+  (:documentation "A place in a child list that one of its alternatives fills."))
+
+(defun %view-variable-p (object)
+  (and (symbolp object) (string= (symbol-name object) "?VIEW")))
+
+(defun %bind-view (form view)
+  "FORM with every symbol named ?VIEW (in any package) replaced by VIEW."
+  (cond ((%view-variable-p form) view)
+        ((consp form) (cons (%bind-view (car form) view) (%bind-view (cdr form) view)))
+        (t form)))
+
+(defun %when-literals (when)
+  "WHEN (one literal or a list of literals) -> the list of literals, checked."
+  (let ((literals (cond ((and (consp when) (symbolp (car when)) (car when)) (list when))
+                        ((and (%proper-list-p when) (cl:every #'consp when)) when)
+                        (t (%tree-error when :when)))))
+    (let ((rule (handler-case
+                    (stack-logic:parse-rule
+                     `(stack-logic:rule (:eligible) :- ,@(%bind-view literals :display)))
+                  (stack-logic:logic-error () (%tree-error when :when)))))
+      (when (or (stack-logic:rule-unsafe-variables rule)
+                (some #'stack-logic:aggregate-literal-p (stack-logic:rule-body rule)))
+        (%tree-error when :when)))
+    literals))
+
+(defun alternative (node &key when name)
+  (let ((node (if (stringp node) (text node) node)))
+    (unless (or (null node) (and (not (typep node 'choose)) (%alternative-node-p node)))
+      (%tree-error node :alternative))
+    (unless (or (null name) (stack-logic:logic-constant-p name))
+      (%tree-error name :alternative))
+    (make-instance 'alternative :node node :when when :name name
+                                :body (and when (%when-literals when)))))
+
+(defun %alternative-node-p (object)
+  "May OBJECT stand as an alternative's node? Anything that is no CHOOSE and
+no ALTERNATIVE: whether it is a node is the reconciler's check, as for a child."
+  (not (typep object '(or choose alternative))))
+
+(defun choose (alternatives &key key)
+  (unless (%proper-list-p alternatives)
+    (%tree-error alternatives :alternative))
+  (let ((named (loop for a in alternatives
+                     for i from 0
+                     do (unless (typep a 'alternative) (%tree-error a :alternative))
+                     collect (make-instance 'alternative
+                                            :node (alternative-node a)
+                                            :when (alternative-when a)
+                                            :body (%alternative-body a)
+                                            :name (or (alternative-name a) i)))))
+    (loop for (a . rest) on named
+          do (when (member (alternative-name a) rest :key #'alternative-name :test #'equal)
+               (%tree-error a :alternative)))
+    (make-instance 'choose :alternatives named :key key)))

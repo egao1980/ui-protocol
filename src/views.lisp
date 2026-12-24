@@ -174,13 +174,20 @@ judged. Both go with the view."
   (loop for view in (%run-views run)
         collect (cons (%view-id view) (%view-link view))))
 
+(defun %gave-up-p (run id)
+  "Did RUN have a view ID that it gave up on (an id is not used again)?"
+  (and (gethash id (%run-used-view-ids run))
+       (not (%find-view run id))))
+
 (defun %known-view (run id)
-  "The view ID of RUN, or UI-UNKNOWN-VIEW with the restart USE-VALUE."
+  "The view ID of RUN, or UI-UNKNOWN-VIEW with the restart USE-VALUE. The
+condition says whether RUN gave the id up or never saw it (ui-protocol#32)."
   (loop
     (let ((view (%find-view run id)))
       (when view
         (return view))
-      (restart-case (error 'ui-unknown-view :run run :view id)
+      (restart-case (error 'ui-unknown-view :run run :view id
+                                            :gave-up (%gave-up-p run id))
         (use-value (other)
           :report "Use another view id."
           :interactive (lambda ()
@@ -190,19 +197,26 @@ judged. Both go with the view."
           (setf id other))))))
 
 (defun %link-changed (run view kind link)
-  "UI thread, after VIEW's transition KIND to LINK: tell the backend, then
-queue the report for each VIEW-EVENT subscription -> LINK."
+  "UI thread, after VIEW's transition KIND to LINK: tell the backend, keep the
+view's facts (slice UL), hand the backend the view's restoration record when
+the view is there to take it (attached, or back), queue the report for each
+VIEW-EVENT subscription, then decide again the chooses that read what changed
+(src/choose.lisp) -> LINK."
   (%backend-op run 'backend-view-link run (%view-id view) link)
-  ;; a link report is the run's own message, whoever is on the stack
-  (let ((*%view* nil)
-        (*%ticket* nil)
-        (*%sender* nil))
-    (dolist (entry (%run-subscriptions run))
-      (destructuring-bind (subscription-kind &rest args) (car entry)
-        (when (eq subscription-kind :view-event)
-          (ui-send (append (%ensure-list (first args))
-                           (list kind (%view-id view) (%view-class view)))
-                   run)))))
+  (let ((changed (%view-link-facts run view link)))
+    (when (member kind '(:attach :back))
+      (%hand-restoration run (%view-id view)))
+    ;; a link report is the run's own message, whoever is on the stack
+    (let ((*%view* nil)
+          (*%ticket* nil)
+          (*%sender* nil))
+      (dolist (entry (%run-subscriptions run))
+        (destructuring-bind (subscription-kind &rest args) (car entry)
+          (when (eq subscription-kind :view-event)
+            (ui-send (append (%ensure-list (first args))
+                             (list kind (%view-id view) (%view-class view)))
+                     run)))))
+    (%revalidate run changed (%view-principal view) (%view-id view)))
   link)
 
 (defun %disarm-away-timer (run view)
@@ -303,11 +317,14 @@ name) with kind :person or :agent is taken as it is; NIL is the view itself,
     (let ((view (and id (%find-view run id))))
       (cond (view
              ;; the same view, back, with the class and the principal it had
-             (%back run view)
+             (if (eq :connected (%view-link view))
+                 ;; a reload: no transition, and the view holds nothing any more
+                 (%hand-restoration run id)
+                 (%back run view))
              (return id))
             ((and id (gethash id (%run-used-view-ids run)))
              ;; given up on: an id is never used again in a run
-             (restart-case (error 'ui-unknown-view :run run :view id)
+             (restart-case (error 'ui-unknown-view :run run :view id :gave-up t)
                (use-value (other)
                  :report "Attach under another view id."
                  :interactive (lambda ()
@@ -430,3 +447,164 @@ gives for it."
     (if entry
         (values (copy-tree (car entry)) (cdr entry))
         (values nil nil))))
+
+;;; ---- Slice UL (0.6.0): restoration records and the hand-off ----
+;;;
+;;; What a view holds apart from the model (a scroll offset, a caret, an open
+;;; panel) is its restoration record: an alist (key-path . state), STATE a
+;;; plist with keyword keys and values of readable data (the handler data
+;;; rule). The run keeps one record per view designator (a view id, or
+;;; :DISPLAY for the backend's own display) in an EQUAL table and never
+;;; interprets it: a record is not in the mirror, the ops, the fact base or a
+;;; commit, and a report causes no message, no UI-VIEW call and no commit. A
+;;; record outlives its view (a hand-off from a view that is gone).
+;;;
+;;; (ui-report-restoration run view entries &key replace) -> the record
+;;;     An entry replaces the entry of its key path, whole, in its place; a
+;;;     new key path goes at the end; an entry with no state removes its key
+;;;     path. :REPLACE T: ENTRIES are the record. A malformed entry is a
+;;;     TYPE-ERROR and changes nothing. VIEW: :DISPLAY or a view the run has.
+;;; (ui-restoration run view) -> a fresh record, NIL when there is none
+;;; (ui-forget-restoration run view) -> true when there was one
+;;; (ui-hand-off run from to) -> TO's record: FROM's entries laid over TO's
+;;;     own; NIL, and nothing happens, when FROM has no record. FROM keeps
+;;;     its record. The run moves no focus and detaches nothing.
+;;; BACKEND-VIEW-RESTORATION is called with a fresh copy, only for a record
+;;; that is not empty: after an attach (%LINK-CHANGED; a reload in
+;;; UI-ATTACH-VIEW), after a return, after a hand-off (for TO), and for
+;;; :DISPLAY once, after the first mount (%RUN-START).
+;;; A re-parented node takes its entries with it (%RESTORATION-FOLLOW, from
+;;; the commit): an entry at or under the old key path of a moved node gets
+;;; the new path. Each entry is rewritten once, from the path it had before
+;;; the commit, by the innermost moved node at or above it: when a node
+;;; moves out of a node that moves too, its entries follow it, not the outer
+;;; one. Entries of nodes that are removed stay.
+
+(defun %restoration-state-p (state)
+  "Is STATE a plist with keyword keys and values of readable data? The empty
+state (an entry that removes) is one."
+  (and (%proper-list-p state)
+       (evenp (length state))
+       (loop for (key value) on state by #'cddr
+             always (and (keywordp key) (%handler-data-p value)))))
+
+(defun %restoration-entry-p (entry)
+  "Is ENTRY (key-path . state): a key path that is not empty, a state as
+%RESTORATION-STATE-P wants it?"
+  (and (consp entry)
+       (consp (car entry))
+       (%proper-list-p (car entry))
+       (%restoration-state-p (cdr entry))))
+
+(defun %restoration-entries (entries)
+  "ENTRIES of a report, checked -> a fresh copy. Anything malformed is a
+TYPE-ERROR, before a record is touched."
+  (unless (%proper-list-p entries)
+    (error 'type-error :datum entries :expected-type 'list))
+  (dolist (entry entries)
+    (unless (%restoration-entry-p entry)
+      (error 'type-error :datum entry :expected-type '(satisfies %restoration-entry-p))))
+  (copy-tree entries))
+
+(defun %restoration-merge (record entries)
+  "RECORD with ENTRIES put in -> a fresh list (the entries are shared): an
+entry replaces the one of its key path in its place, a new key path goes at
+the end, an entry with no state removes its key path."
+  (let ((record (copy-list record)))
+    (dolist (entry entries record)
+      (let ((cell (member (car entry) record :key #'car :test #'equal)))
+        (cond ((null (cdr entry))
+               (setf record (remove (car entry) record :key #'car :test #'equal)))
+              (cell (setf (car cell) entry))
+              (t (setf record (append record (list entry)))))))))
+
+(defun %restoration-table (records)
+  "The :RESTORATION option of a run, an alist (view . record), checked as a
+report is -> the EQUAL table view -> record a run keeps."
+  (let ((table (make-hash-table :test 'equal)))
+    (unless (%proper-list-p records)
+      (error 'type-error :datum records :expected-type 'list))
+    (dolist (pair records table)
+      (unless (and (consp pair) (typep (car pair) '%view-designator))
+        (error 'type-error :datum pair :expected-type '(cons %view-designator list)))
+      (let ((record (%restoration-merge nil (%restoration-entries (cdr pair)))))
+        (if record
+            (setf (gethash (car pair) table) record)
+            (remhash (car pair) table))))))
+
+(defun %designated-view (run view)
+  "VIEW, a view designator of RUN -> the view it has under that id, or NIL for
+the backend's own display (:DISPLAY, when no view attached under that id).
+Anything else: UI-UNKNOWN-VIEW, with the restart USE-VALUE."
+  (or (%find-view run view)
+      (if (eq view :display)
+          nil
+          (%known-view run view))))
+
+(defun %hand-restoration (run view)
+  "UI thread: hand the backend a fresh copy of VIEW's record, when it is not
+empty."
+  (let ((record (gethash view (%run-restoration run))))
+    (when record
+      (%backend-op run 'backend-view-restoration run view (copy-tree record)))))
+
+(defun %restoration-follow (run ops old new)
+  "UI thread, with a commit: OPS took the mirror OLD to NEW. In every record
+an entry at or under the old key path of a node that moved to another parent
+gets its new path. The moves are collected first and each entry is rewritten
+once, from the path it had, by the longest old path that leads it: the entry
+of a mover below another mover follows the inner one."
+  (let ((table (%run-restoration run)))
+    (when (plusp (hash-table-count table))
+      (let ((moves (loop for op in ops
+                         when (%moved-p old op)
+                           append (let ((from (%mirror-path old (third op)))
+                                        (to (%mirror-path new (third op))))
+                                    (unless (equal from to)
+                                      (list (list (length from) from to)))))))
+        (when moves
+          ;; the longest old path first: the first one that leads an entry is its move
+          (setf moves (sort moves #'> :key #'first))
+          (loop for record being the hash-values of table
+                do (dolist (entry record)
+                     (let* ((path (car entry))
+                            (move (find-if (lambda (move)
+                                             (destructuring-bind (depth from to) move
+                                               (declare (ignore to))
+                                               (let ((end (mismatch from path :test #'equal)))
+                                                 (or (null end) (= end depth)))))
+                                           moves)))
+                       (when move
+                         (destructuring-bind (depth from to) move
+                           (declare (ignore from))
+                           (setf (car entry) (append to (nthcdr depth path)))))))))))))
+
+(defun ui-report-restoration (run view entries &key replace)
+  (%check-ui-thread run 'ui-report-restoration)
+  (%designated-view run view)
+  (let* ((entries (%restoration-entries entries))
+         (table (%run-restoration run))
+         (record (%restoration-merge (if replace nil (gethash view table)) entries)))
+    (if record
+        (setf (gethash view table) record)
+        (remhash view table))
+    (copy-tree record)))
+
+(defun ui-restoration (run view)
+  (%check-ui-thread run 'ui-restoration)
+  (copy-tree (gethash view (%run-restoration run))))
+
+(defun ui-forget-restoration (run view)
+  (%check-ui-thread run 'ui-forget-restoration)
+  (remhash view (%run-restoration run)))
+
+(defun ui-hand-off (run from to)
+  (%check-ui-thread run 'ui-hand-off)
+  (%designated-view run to)
+  (let* ((table (%run-restoration run))
+         (given (gethash from table)))
+    (when given
+      (setf (gethash to table)
+            (%restoration-merge (gethash to table) (copy-tree given)))
+      (%hand-restoration run to)
+      (copy-tree (gethash to table)))))

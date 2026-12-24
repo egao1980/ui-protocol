@@ -13,6 +13,9 @@
    #:headless-view-snapshot #:headless-view-frames #:headless-view-outbox
    #:headless-view-results
    #:headless-view-fire #:headless-view-drop #:headless-view-return
-   #:headless-view-resend #:headless-view-close))
+   #:headless-view-resend #:headless-view-close
+   ;; restoration records (slice UL; brief: "UL contract")
+   #:headless-view-note
+   #:headless-view-restoration))
 
 (in-package #:stack-ui-headless)

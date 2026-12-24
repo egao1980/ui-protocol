@@ -85,6 +85,23 @@
 ;;;   then the watches end.
 ;;; - Agent actions and user events share the one queue, in arrival order.
 
+;;; ---- Slice UL (0.6.0), all additions ----
+;;; %RENDER calls UI-VIEW and hands the tree to %COMMIT-TREE, which is the
+;;; one place a tree becomes a commit: reconcile (with the unsupported-node
+;;; filter and the choose resolver of src/choose.lisp), the commit number and
+;;; the fact base, the restoration entries of moved nodes (src/views.lisp),
+;;; the ops, BACKEND-COMMIT, the report. A fact that changes a choice calls
+;;; %COMMIT-TREE with the kept tree (%RUN-TREE): no UI-UPDATE, no UI-VIEW.
+;;; The commit report lists the old path of a re-parented node under :closed,
+;;; in op order among the :destroys, and its new path under :changed.
+;;; Commands (:hand-off FROM TO) and (:fact NAME VALUE); the subscription
+;;; (:view-fact NAME MESSAGE) is the run's own, as (:view-event …) is.
+;;; RUN-UI and MAKE-UI-RUN take :RESTORATION, :VIEW-RULES and :CHOOSE-RULES.
+;;; After the first mount the backend is handed the record of :DISPLAY
+;;; (BACKEND-VIEW-RESTORATION), when there is one.
+;;; (ui-dispatch run handle :range offset count) sends a collection's
+;;; :ON-RANGE handler with the two numbers appended; it reports no value.
+
 ;;; Commits, views and a view's events (slice UD, 0.4.0; src/views.lisp,
 ;;; src/rules.lisp) rest on five things here:
 ;;; - Options: RUN-UI (and MAKE-UI-RUN) take :COMMIT-HISTORY N (a non-negative
@@ -231,6 +248,14 @@ what it returns, model and command, is dropped.")
    (batch-views :initform nil :accessor %run-batch-views)
    (changes :initform nil :accessor %run-changes)
    (echoes :initform nil :accessor %run-echoes)
+   ;; restoration records, view rules, choose rules and choices (slice UL;
+   ;; src/views.lisp, src/choose.lisp)
+   (restoration :initarg :restoration :initform (make-hash-table :test 'equal)
+                :reader %run-restoration)
+   (view-rules :initarg :view-rules :initform nil :reader ui-run-view-rules)
+   (choose-rules :initarg :choose-rules :initform nil :reader ui-run-choose-rules)
+   (choices :initform nil :accessor %run-choices)
+   (depends :initform nil :accessor %run-depends)
    ;; implementation slots
    (cv :initarg :cv :accessor %run-cv)
    (queue-tail :initform nil :accessor %run-queue-tail)
@@ -255,8 +280,14 @@ UI thread (src/rules.lisp). PRINCIPALS: the principals seen. BATCH-BY,
 BATCH-VIEWS: the principals and view ids of the batch being processed, in the
 order of their first message. CHANGES: (n . entries) of the kept commits,
 newest first, for UI-CHANGES-SINCE. ECHOES: the reported values, newest first,
-(n handle prop path principal view) each. TICKETS (the agent tickets of the
-batch being processed), VIEWS and everything else: only on the UI thread."))
+(n handle prop path principal view) each. RESTORATION: view designator -> its
+restoration record, an alist (key-path . state), kept also for a view the run
+gave up on. VIEW-RULES, CHOOSE-RULES: set once, when the run is made (they are
+in BASE beside the event rules). CHOICES: one record (key-path path-string
+choose index order) per CHOOSE of the tree last reconciled, in tree order.
+DEPENDS: the program that reads what a choose depends on from the rule forms,
+made when first asked. TICKETS (the agent tickets of the batch being
+processed), VIEWS and everything else: only on the UI thread."))
 
 (defun %make-run (program backend &key name (agent-access :read)
                                     (view-options (%view-options)))
@@ -631,6 +662,11 @@ model as it was, as the batch will."
              (:clipboard-read (destructuring-bind (handler) args
                                 (let ((text (%backend-op run 'backend-clipboard-read)))
                                   (ui-send (append (%ensure-list handler) (list text)) run))))
+             ;; slice UL
+             (:hand-off (destructuring-bind (from to) args
+                          (ui-hand-off run from to)))
+             (:fact (destructuring-bind (name value) args
+                      (%set-fact run name value)))
              (t (%bad-command command)))))))
 
 (defun %deliver-task (run result condition message error-message)
@@ -671,14 +707,17 @@ model as it was, as the batch will."
 
 (defun %check-subscription (subscription)
   (unless (and (consp subscription) (%proper-list-p subscription)
-               (member (first subscription) '(:every :app-event :shortcut :view-event)))
+               (member (first subscription)
+                       '(:every :app-event :shortcut :view-event :view-fact)))
     (error 'type-error :datum subscription
-                       :expected-type '(cons (member :every :app-event :shortcut :view-event))))
+                       :expected-type '(cons (member :every :app-event :shortcut
+                                                     :view-event :view-fact))))
   subscription)
 
 (defun %start-subscription (run subscription)
   "-> the subscription's state: for EVERY a cell (token stopped-p). A
-VIEW-EVENT is the run's own: nothing starts (src/views.lisp reads the list)."
+VIEW-EVENT and a VIEW-FACT are the run's own: nothing starts (src/views.lisp
+and src/choose.lisp read the list)."
   (cond ((eq (first subscription) :every)
          (destructuring-bind (seconds message) (rest subscription)
            (let ((cell (list nil nil))
@@ -692,7 +731,7 @@ VIEW-EVENT is the run's own: nothing starts (src/views.lisp reads the list)."
                                    run))))
                (arm)
                cell))))
-        ((eq (first subscription) :view-event) nil)
+        ((member (first subscription) '(:view-event :view-fact)) nil)
         (t (%backend-op run 'backend-subscribe subscription)
            nil)))
 
@@ -868,25 +907,24 @@ in tree order. MINIMAL: do not descend below a node that is in it."
 (defun %commit-plist (ops old new)
   "The report of a commit: OPS, the mirror before it (OLD) and after it (NEW).
 :CHANGED: the nodes of NEW that got a :set or an :insert, in tree order,
-without any below another one. :CLOSED: the :destroy ops' nodes, as they were
-in OLD, in op order."
+without any below another one. :CLOSED, in op order: the :destroy ops' nodes,
+as they were in OLD, and the old path of each node that moved to another
+parent (at its :insert; its new path is under :CHANGED)."
   (let ((touched (make-hash-table))
-        (destroyed (make-hash-table))
         (closed '()))
     (dolist (op ops)
       (case (first op)
         (:set (setf (gethash (second op) touched) t))
-        (:insert (setf (gethash (third op) touched) t))
-        (:destroy (setf (gethash (second op) destroyed) t)
-                  (push (second op) closed))))
+        (:insert (setf (gethash (third op) touched) t)
+                 (when (%moved-p old op)
+                   (push (third op) closed)))
+        (:destroy (push (second op) closed))))
     (list :ops (length ops)
           :changed (and (plusp (hash-table-count touched))
                         (mapcar #'cdr (%commit-paths new touched t)))
-          :closed (and closed
-                       (let ((paths (%commit-paths old destroyed nil)))
-                         (loop for handle in (nreverse closed)
-                               for entry = (assoc handle paths)
-                               when entry collect (cdr entry)))))))
+          :closed (loop for handle in (nreverse closed)
+                        for path = (%mirror-path old handle)
+                        when path collect path))))
 
 (defun %report-commit (run plist)
   "UI thread: PLIST to the tickets of this batch, to the watches (when it has
@@ -921,6 +959,42 @@ UI-RESYNC for one) sees them."
     (setf (%run-commit run) n)
     (%base-commit run n ops old new dropped)))
 
+(defun %commit-tree (run tree &optional decided)
+  "UI thread: reconcile TREE (a view, or %PREVIOUS: keep the mounted tree)
+against RUN's mirror and commit what differs: the commit number (when there
+are ops), the fact base, the restoration entries of moved nodes, the ops,
+BACKEND-COMMIT, the commit report (when someone is owed it) -> the ops. The
+batch is over with it. Called with the view of a batch (%RENDER) and, with
+no UI-VIEW call, with the kept tree when a fact changed a choice (slice UL,
+src/choose.lisp). Each CHOOSE of TREE is decided here, where the reconciler
+computes keys, on the fact base as it stands before this commit; a
+revalidation passes DECIDED, the decisions that stand (%CHOICE-RESOLVER)."
+  (let ((old (%run-mirror run))
+        (committed '()))
+    (unless (eq tree '%previous)
+      (multiple-value-bind (resolve choices) (%choice-resolver run decided)
+        (multiple-value-bind (ops mirror)
+            (%reconcile old tree (%support-filter run) resolve)
+          (setf (%run-mirror run) mirror
+                (%run-tree run) tree
+                (%run-choices run) (funcall choices)
+                committed ops)
+          ;; only a reconcile with ops is a commit
+          (when ops
+            (%note-commit run ops old mirror)
+            (%restoration-follow run ops old mirror))
+          (%apply-ops run ops mirror)
+          (%backend-op run 'backend-commit))))
+    (setf (%run-dirty run) nil
+          ;; the batch is over: its principals were the commit's, if it made one
+          (%run-batch-by run) nil
+          (%run-batch-views run) nil)
+    (if (%observed-p run)
+        (%report-commit run (%commit-plist committed old (%run-mirror run)))
+        ;; nobody reads a report: the waiters of other threads are only woken
+        (%wake-commit-waiters run))
+    committed))
+
 (defun %render (run)
   "One view, reconcile, the commit number (when there are ops), the ops,
 commit, the commit report (when someone is owed it), post-commit commands,
@@ -931,28 +1005,8 @@ subscriptions."
                         nil)
                       (use-previous-view ()
                         :report "Keep the previous tree (no ops for this batch)."
-                        (return '%previous)))))
-        (old (%run-mirror run))
-        (committed '()))
-    (unless (eq tree '%previous)
-      (multiple-value-bind (ops mirror)
-          (%reconcile old tree (%support-filter run))
-        (setf (%run-mirror run) mirror
-              (%run-tree run) tree
-              committed ops)
-        ;; only a reconcile with ops is a commit
-        (when ops
-          (%note-commit run ops old mirror))
-        (%apply-ops run ops mirror)
-        (%backend-op run 'backend-commit)))
-    (setf (%run-dirty run) nil
-          ;; the batch is over: its principals were the commit's, if it made one
-          (%run-batch-by run) nil
-          (%run-batch-views run) nil)
-    (if (%observed-p run)
-        (%report-commit run (%commit-plist committed old (%run-mirror run)))
-        ;; nobody reads a report: the waiters of other threads are only woken
-        (%wake-commit-waiters run))
+                        (return '%previous))))))
+    (%commit-tree run tree)
     (%run-posts run)
     (%update-subscriptions run)))
 
@@ -1009,8 +1063,9 @@ running) so a toolkit loop exits."
            (%abort ,r))))))
 
 (defun %run-start (run)
-  "BACKEND-START, UI-INIT and its command, the first mount. The run is
-registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
+  "BACKEND-START, UI-INIT and its command, the first mount, then the display's
+restoration record for the backend (slice UL: once, when it is not empty).
+The run is registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
   (%with-run (run)
     (backend-start (ui-run-backend run) run)
     (setf (%run-state run) :running)
@@ -1019,7 +1074,9 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
       (setf (%run-model run) model)
       (%execute run command))
     (when (%run-live-p run)
-      (%render run)))
+      (%render run))
+    (when (%run-live-p run)
+      (%hand-restoration run :display)))
   run)
 
 (defun %batch-note (run principal view)
@@ -1079,7 +1136,8 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
 (defun run-ui (program &key backend on-main-thread name (agent-access :read)
                          (commit-history 32) away-timeout offline-rules
                          (event-rules (ui-event-rules))
-                         stale-rules)
+                         stale-rules
+                         restoration view-rules (choose-rules (ui-choose-rules)))
   (let ((backend (or backend *ui-backend*
                      (restart-case (error 'ui-no-backend)
                        (use-value (other)
@@ -1097,7 +1155,10 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                                      :away-timeout away-timeout
                                      :offline-rules offline-rules
                                      :event-rules event-rules
-                                     :stale-rules stale-rules)))
+                                     :stale-rules stale-rules
+                                     :restoration restoration
+                                     :view-rules view-rules
+                                     :choose-rules choose-rules)))
     (flet ((here () (%run-ui program backend name agent-access view-options))
            (on-main ()
              (%call-on-main-thread

@@ -13,6 +13,12 @@
 ;;;   description, or a DRAWING-VIEW, without a non-empty :A11Y :LABEL or
 ;;;   :DESCRIPTION. (A chart's title or description counts as its name.)
 ;;; A node whose :A11Y has :HIDDEN true is skipped (its children are not).
+;;; A CHOOSE (slice UL): the lint is static and has no run to choose with, so
+;;; it checks the node of every alternative, in order, each under the
+;;; choose's key (the key path the chosen node would have, placement checked
+;;; as for a chosen node), and reports the violations of any of them: one
+;;; key path may be reported once per alternative. RECONCILE on such a tree
+;;; still signals UI-TREE-ERROR :choose.
 
 (defun %named-p (string)
   (and (stringp string) (plusp (length string))))
@@ -43,13 +49,29 @@
 
 (defun a11y-violations (tree)
   (let ((found '()))
-    (labels ((walk (parent nodes path)
-               (loop for (key . node) in (%siblings parent nodes path nil)
-                     for node-path = (append path (list key))
-                     do (unless (getf (%a11y-of node) :hidden)
-                          (let ((kind (%a11y-violation node)))
-                            (when kind
-                              (push (list :kind kind :key-path node-path) found))))
-                        (walk node (node-children node) node-path))))
+    (labels ((lint (node node-path)
+               (unless (getf (%a11y-of node) :hidden)
+                 (let ((kind (%a11y-violation node)))
+                   (when kind
+                     (push (list :kind kind :key-path node-path) found))))
+               (walk node (node-children node) node-path))
+             (walk (parent nodes path)
+               ;; the sibling pass of RECONCILE; a CHOOSE is noted, with the
+               ;; key path its chosen node would have, and gives no node
+               (let* ((items '())
+                      (entries (%sibling-entries
+                                parent nodes path nil
+                                (lambda (choose key-path position)
+                                  (push (list position key-path choose) items)
+                                  nil))))
+                 (loop for (key node position) in entries
+                       do (push (list position (append path (list key)) node) items))
+                 (loop for (nil node-path node) in (sort items #'< :key #'first)
+                       do (if (typep node 'choose)
+                              (dolist (alternative (choose-alternatives node))
+                                (let ((chosen (alternative-node alternative)))
+                                  (%check-placement parent chosen)
+                                  (lint chosen node-path)))
+                              (lint node node-path))))))
       (walk :app (%view-roots tree) nil))
     (nreverse found)))

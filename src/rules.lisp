@@ -103,6 +103,17 @@
 ;;; plists (:commit N :change KIND :path KEY-PATH [:prop PROP] :by PRINCIPALS
 ;;; :views VIEW-IDS), KIND :set, :created, :removed or :echo.
 
+;;; ---- Slice UL (0.6.0), all additions ----
+;;; Standing facts: (:run-key H NAME) for each mounted node with a run key;
+;;; (:total H N) for a collection with a known total; (:row COLLECTION-H
+;;; ROW-H INDEX) for each materialised row; (:view VIEW CLASS), (:link VIEW
+;;; LINK), (:view-fact VIEW NAME VALUE) and (:fact NAME VALUE)
+;;; (src/choose.lisp). A move to another parent changes no fact of the node.
+;;; UI-CHANGES-SINCE gains (:commit N :change :moved :path NEW :from OLD …)
+;;; at the place of the mover's :insert; a move among siblings stays
+;;; unreported. The base holds the run's :VIEW-RULES and :CHOOSE-RULES beside
+;;; the event rules. The offline default of :range is :drop.
+
 (defun %answers (program pattern &optional facts)
   "The answers of PATTERN on PROGRAM with FACTS assumed, in logic-protocol's
 order. A read: any thread. The one call into the logic family."
@@ -175,17 +186,38 @@ order. A read: any thread. The one call into the logic family."
   "Prop -> the event whose handler it holds (:on-click -> :click, ...; an
 alert's :buttons hold its :button handlers).")
 
+(defun %collection-mnode-p (mnode)
+  (and mnode (typep (mnode-node mnode) 'collection)))
+
+(defun %row-fact (mnode)
+  "(:row COLLECTION-H ROW-H INDEX) of the row MNODE (slice UL)."
+  `(:row ,(mnode-parent mnode) ,(mnode-handle mnode) ,(mnode-row mnode)))
+
+(defun %own-facts (mnode)
+  "The standing facts of slice UL that a mounted node carries by itself, read
+from MNODE alone (so a retraction needs no read of the base): (:run-key H
+NAME) for a run key, (:total H N) for a collection with a known total."
+  (let ((h (mnode-handle mnode))
+        (key (mnode-key mnode)))
+    (append (and (run-key-p key) `((:run-key ,h ,(run-key-name key))))
+            (and (%collection-mnode-p mnode)
+                 (let ((total (cdr (assoc :total (mnode-props mnode)))))
+                   (and total `((:total ,h ,total))))))))
+
 (defun %node-facts (mirror mnode)
   "The standing facts of one mounted node: what a node is in the base. The
 implied :close of the only window root is not here (%BASE-COMMIT's pass over
-the roots): it depends on the other roots."
+the roots): it depends on the other roots. Nor is a row's (:row ...) fact:
+it depends on the collection's window (%BASE-COMMIT's pass over the touched
+collections)."
   (let ((h (mnode-handle mnode))
         (node (mnode-node mnode)))
     (list* `(:mounted ,h)
            (append (and (%current-prop mirror mnode :enabled) `((:enabled ,h)))
                    (loop for (event . nil) in +event-slots+
                          when (node-handler node event)
-                           collect `(:handler ,h ,event))))))
+                           collect `(:handler ,h ,event))
+                   (%own-facts mnode)))))
 
 (defun %node-fact-space (handle)
   "Every fact %NODE-FACTS, or the implied :close, can give for HANDLE: what a
@@ -206,11 +238,14 @@ commit asserts and what leaves with it."
                      when event
                        collect `(:handler-set ,h ,event ,n))))
 
-(defun %subtree-handles (mnode)
-  "The handles of MNODE and of every node below it."
-  (cons (mnode-handle mnode)
-        (loop for child in (mnode-children mnode)
-              append (%subtree-handles child))))
+(defun %subtree-mnodes (mnode)
+  "MNODE and every node below it, parents first."
+  (let ((found '()))
+    (labels ((walk (m)
+               (push m found)
+               (mapc #'walk (mnode-children m))))
+      (walk mnode))
+    (nreverse found)))
 
 (defun %check-logic-backend ()
   "A run's rules need stratified negation and aggregates: a UI-ERROR that names
@@ -259,48 +294,41 @@ once. A principal outlives its view."
 (defun %resolve-echoes (run mirror)
   "UI thread: give each recorded echo that has none yet its key path in
 MIRROR. An echo costs no tree walk when it is reported: its path is found
-here, before a commit changes the tree or when someone reads the changes."
-  (let ((pending (make-hash-table)))
-    (dolist (echo (%run-echoes run))
-      (unless (fourth echo)
-        (setf (gethash (second echo) pending) t)))
-    (when (plusp (hash-table-count pending))
-      (let ((paths (%commit-paths mirror pending nil)))
-        (dolist (echo (%run-echoes run))
-          (unless (fourth echo)
-            (setf (fourth echo) (cdr (assoc (second echo) paths)))))))))
+here, by the parent chain, before a commit changes the tree or when someone
+reads the changes."
+  (dolist (echo (%run-echoes run))
+    (unless (fourth echo)
+      (setf (fourth echo) (%mirror-path mirror (second echo))))))
 
 (defun %commit-changes (n ops old new by views)
   "The entries of UI-CHANGES-SINCE for commit N, in op order: :set per :set
 op, :created and :removed per subtree root (a removed node keeps the key path
-it had in OLD). Moves are not reported."
-  (let ((created (make-hash-table))
-        (in-new (make-hash-table))
-        (in-old (make-hash-table)))
+it had in OLD), :moved (with :from, the path in OLD) at the :insert of a node
+that OLD holds under another parent. A move among siblings is not reported.
+Paths are read by the parent chain: the cost follows the ops."
+  (let ((created (make-hash-table)))
+    (dolist (op ops)
+      (when (eq (first op) :create)
+        (setf (gethash (second op) created) t)))
     (flet ((subtree-root-p (op)
              ;; an :insert of a node created in this commit under one that was not
-             (and (gethash (third op) created) (not (gethash (second op) created)))))
-      (dolist (op ops)
-        (case (first op)
-          (:create (setf (gethash (second op) created) t))
-          (:set (setf (gethash (second op) in-new) t))
-          (:insert (when (subtree-root-p op)
-                     (setf (gethash (third op) in-new) t)))
-          (:destroy (setf (gethash (second op) in-old) t))))
-      (let ((new-paths (and (plusp (hash-table-count in-new)) (%commit-paths new in-new nil)))
-            (old-paths (and (plusp (hash-table-count in-old)) (%commit-paths old in-old nil))))
-        (flet ((entry (kind path &optional prop)
-                 (append (list :commit n :change kind :path path)
-                         (and prop (list :prop prop))
-                         (list :by by :views views))))
-          (loop for op in ops
-                for entry = (case (first op)
-                              (:set (entry :set (cdr (assoc (second op) new-paths)) (third op)))
-                              (:insert (and (subtree-root-p op)
-                                            (entry :created (cdr (assoc (third op) new-paths)))))
-                              (:destroy (entry :removed (cdr (assoc (second op) old-paths)))))
-                when entry
-                  collect entry))))))
+             (and (gethash (third op) created) (not (gethash (second op) created))))
+           (entry (kind path &rest more)
+             (append (list :commit n :change kind :path path)
+                     more
+                     (list :by by :views views))))
+      (loop for op in ops
+            for entry = (case (first op)
+                          (:set (entry :set (%mirror-path new (second op)) :prop (third op)))
+                          (:insert
+                           (cond ((subtree-root-p op)
+                                  (entry :created (%mirror-path new (third op))))
+                                 ((%moved-p old op)
+                                  (entry :moved (%mirror-path new (third op))
+                                         :from (%mirror-path old (third op))))))
+                          (:destroy (entry :removed (%mirror-path old (second op)))))
+            when entry
+              collect entry))))
 
 (defun %base-commit (run n ops old new dropped)
   "UI thread, from %NOTE-COMMIT: bring RUN's fact base up to date from the OPS
@@ -313,15 +341,26 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
                  handler prop
   :set h prop    (:changed h prop N AUTHOR) per principal of the batch replaces
                  the last change; :enabled or a handler prop: the node's facts
-                 again; a handler prop: (:handler-set h EV N)
-  :destroy h     for h and every node below it in OLD: its node facts and its
-                 (:changed ...) facts go ((:handler-set ...) leave with their
-                 commit, as in UD)
-  :insert, :remove   nothing: a move changes no fact
+                 again; a handler prop: (:handler-set h EV N); :total of a
+                 collection: (:total h N) replaces the one before
+  :destroy h     for h and every node below it in OLD that NEW no longer has:
+                 its node facts, its own facts (%OWN-FACTS), its row fact and
+                 its (:changed ...) facts go ((:handler-set ...) leave with
+                 their commit, as in UD). A mover rescued from below h is
+                 still in NEW: it keeps every fact but the row fact of a
+                 collection that is gone
+  :insert, :remove   a move changes no fact of the node. Under a collection
+                 they touch it (below)
+  a touched collection (an :insert or a :remove under it, a :set of its
+                 :offset or :indices): its (:row c r i) facts are the rows of
+                 NEW: those of OLD go, those of NEW come. The cost is the
+                 window of a touched collection, never the total, and nothing
+                 for a collection no op names
   the roots      (:handler r :close) for a window root with :on-close, and for
                  the only window root (UI-DISPATCH quits there)
   DROPPED        their (:handler-set ...) facts go"
   (let* ((delta (make-hash-table :test 'equal))
+         (touched (make-hash-table))
          (by (or (%run-batch-by run) (list +program-principal+)))
          (views (%run-batch-views run))
          (history (plusp (%run-commit-history run)))
@@ -329,11 +368,15 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
     ;; fact -> :assert or :retract; the last word on a fact wins, so the
     ;; result does not depend on the order UPDATE applies its two lists in
     (flet ((assert! (fact) (setf (gethash fact delta) :assert))
-           (retract! (fact) (setf (gethash fact delta) :retract)))
+           (retract! (fact) (setf (gethash fact delta) :retract))
+           (touch (parent)
+             (when (or (%collection-mnode-p (%mirror-node new parent))
+                       (%collection-mnode-p (%mirror-node old parent)))
+               (setf (gethash parent touched) t))))
       (retract! `(:commit ,(1- n)))
       ;; the commits before this one were one fewer, and so many more kept
-        (retract! `(:kept ,(1- kept)))
-        (retract! `(:kept ,(- kept (length dropped))))
+      (retract! `(:kept ,(1- kept)))
+      (retract! `(:kept ,(- kept (length dropped))))
       (assert! `(:commit ,n))
       (assert! `(:kept ,kept))
       (loop for (m . m-ops) in dropped
@@ -352,11 +395,40 @@ changes and attribution. One UPDATE; its size follows the ops, not the tree.
                  (assert! `(:changed ,h ,prop ,n ,(second principal))))
                (when (or (eq prop :enabled) (assoc prop +handler-props+))
                  (mapc #'retract! (%node-fact-space h))
-                 (mapc #'assert! (%node-facts new (%mirror-node new h))))))
+                 (mapc #'assert! (%node-facts new (%mirror-node new h))))
+               (when (%collection-mnode-p (%mirror-node new h))
+                 (case prop
+                   (:total (mapc #'retract! (%own-facts (%mirror-node old h)))
+                           (mapc #'assert! (%own-facts (%mirror-node new h))))
+                   ((:offset :indices) (setf (gethash h touched) t))))))
+            ((:insert :remove)
+             ;; here H is the parent
+             (touch h))
             (:destroy
-             (dolist (gone (%subtree-handles (%mirror-node old h)))
-               (mapc #'retract! (%node-fact-space gone))
-               (mapc #'retract! (%changed-facts run gone)))))))
+             (dolist (gone (%subtree-mnodes (%mirror-node old h)))
+               (let ((g (mnode-handle gone)))
+                 (cond ((%mirror-node new g)
+                        ;; a rescued mover, or a node below one
+                        (when (and (mnode-row gone)
+                                   (not (%mirror-node new (mnode-parent gone))))
+                          (retract! (%row-fact gone))))
+                       (t
+                        (mapc #'retract! (%node-fact-space g))
+                        (mapc #'retract! (%own-facts gone))
+                        (when (mnode-row gone)
+                          (retract! (%row-fact gone)))
+                        (mapc #'retract! (%changed-facts run g))))))))))
+      (maphash (lambda (c value)
+                 (declare (ignore value))
+                 (let ((before (%mirror-node old c))
+                       (after (%mirror-node new c)))
+                   (when before
+                     (dolist (row (mnode-children before))
+                       (when (mnode-row row) (retract! (%row-fact row)))))
+                   (when after
+                     (dolist (row (mnode-children after))
+                       (when (mnode-row row) (assert! (%row-fact row)))))))
+               touched)
       (dolist (root (mirror-roots new))
         (let ((node (mnode-node root))
               (h (mnode-handle root)))
@@ -403,7 +475,8 @@ a change numbered as the commit being made, and replaces the last change."
   "UI thread, from %QUIT, before MIRROR is emptied (the quit is no commit):
 nothing is mounted any more."
   (%resolve-echoes run mirror)
-  (%base-update run nil (loop for relation in '(:mounted :enabled :handler :changed)
+  (%base-update run nil (loop for relation in '(:mounted :enabled :handler :changed
+                                                :run-key :total :row)
                               append (%base-relation run relation))))
 
 (defun ui-facts (run &optional relation)
@@ -609,7 +682,7 @@ the update refused the message\". No text contains a value.")
 (defparameter +offline-strictness+ '((:block . 1) (:drop . 2) (:queue . 3))
   "The offline rules, strictest first: rule -> its rank.")
 
-(defparameter +offline-default-drop+ '(:resize :focus :pointer :key)
+(defparameter +offline-default-drop+ '(:resize :focus :pointer :key :range)
   "The events that are :drop when no declaration matches; the rest are :queue.")
 
 (defparameter +request-events+ '((alert . :close) (file-chooser . :cancel))
@@ -710,15 +783,20 @@ offline DECLARATIONS, numbered from 1."
                           `(:any-path ,i))))))
 
 (defun %view-options (&key (commit-history 32) away-timeout offline-rules
-                        (event-rules (ui-event-rules)) stale-rules)
-  "The UD and UR options of a run, checked -> the initargs of UI-RUN that hold
-them. A bad value is a TYPE-ERROR; a logic backend without the features the
-rules need is a UI-ERROR; a bad event rule set signals logic-protocol's own
+                        (event-rules (ui-event-rules)) stale-rules
+                        restoration view-rules (choose-rules (ui-choose-rules)))
+  "The UD, UR and UL options of a run, checked -> the initargs of UI-RUN that
+hold them. A bad value is a TYPE-ERROR; a logic backend without the features
+the rules need is a UI-ERROR; a bad rule set signals logic-protocol's own
 conditions, with their restarts. In the calling thread of RUN-UI and
-MAKE-UI-RUN."
+MAKE-UI-RUN. VIEW-RULES and CHOOSE-RULES (slice UL) go into the base beside
+the event rules, so one program serves the event rules, the chooses and
+UI-QUERY. RESTORATION: an alist (view . record), checked as a report is."
   (check-type commit-history (integer 0))
   (check-type away-timeout (or null (real (0))))
   (check-type event-rules list)
+  (check-type view-rules list)
+  (check-type choose-rules list)
   (%check-offline-rules offline-rules)
   (%check-declarations stale-rules +stale-rules+)
   (%check-logic-backend)
@@ -729,7 +807,10 @@ MAKE-UI-RUN."
           :offline-paths paths
           :event-rules event-rules
           :stale-rules stale-rules
-          :base (%make-base event-rules)
+          :view-rules view-rules
+          :choose-rules choose-rules
+          :restoration (%restoration-table restoration)
+          :base (%make-base (append event-rules view-rules choose-rules))
           :rules-program (stack-logic:make-program
                           :rules +run-rules+
                           :facts (%run-facts offline-rules paths)))))

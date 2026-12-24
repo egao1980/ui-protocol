@@ -8,12 +8,12 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 
 | System | |
 |--------|--|
-| `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations |
-| `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals |
+| `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations, run keys, restoration records and the hand-off, windowed collections, `choose` with facts about views |
+| `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals and restoration records |
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
-| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR) |
+| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL) |
 
-Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), and **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
+Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
 
 ## Agent access
 
@@ -158,6 +158,94 @@ Several people and agents can work on one run. Slice UR (0.5.0) lets the run say
 - **Explanations.** `(ui-explain run view id)` returns the result of an event with `:text`, `:because` (the facts the refusal rests on) and `:current` (the value now), and logic-protocol's proof as a second value. The text comes from the generic function `(ui-refusal-text reason because run)`; a program adds methods for the reasons of its own rules. No text contains a value.
 - **Agents.** `(ui-changes-since commit &key run)` returns `(values changes current complete-p)`: what changed after the commit an agent read, by whom and through which views. `(ui-act ... :commit C :saw VALUE)` has the action judged by the same rules before it is performed; a stale one signals `ui-stale-change` (readers `ui-stale-change-text`, `-current`, `-commit`) with the restarts `use-current`, `rebase` and `force` (`force` needs the access policy to permit the action `"force"`).
 - **Other changes in 0.5.0.** An id the run gave up on is not attached again (`ui-unknown-view`, restart `use-value`). A view's event that arrives while an agent's action is being performed is the view's (`*ui-event-origin*` `:user`). A run made on a logic backend without `:stratified-negation` or `:aggregates` is a `ui-error` that names the feature. A run made with `:commit-history 0` keeps no commit: every resync answers `:tree`, so a connected headless view gets a `:tree` frame for each commit.
+
+## Layouts that change: run keys, restoration, collections, choose
+
+Slice UL (0.6.0) is for a tree whose shape changes while the program runs: a node that moves to another parent keeps its handle, a view's own state survives a reload or moves to another view, a long list is shown through a window, and the run picks a layout by rules over facts a view reports. Everything is an addition to 0.5.0. Rules: the headers of `src/reconcile.lisp`, `src/nodes.lisp`, `src/views.lisp`, `src/choose.lisp` and `src/agent.lisp`.
+
+```lisp
+(defclass notes () ())
+(defmethod stack-ui:ui-init ((p notes)) (values :left nil))
+(defmethod stack-ui:ui-update ((p notes) side message)
+  (values (if (member message '(:left :right)) message side) nil))
+(defmethod stack-ui:ui-view ((p notes) side)
+  (let ((editor (stack-ui:textarea "body" :key (stack-ui:run-key "editor"))))
+    (stack-ui:window
+     (list (stack-ui:stack (when (eq side :left) (list editor)) :key "left")
+           (stack-ui:stack (when (eq side :right) (list editor)) :key "right")
+           (stack-ui:choose
+            (list (stack-ui:alternative (stack-ui:text "two columns")
+                                        :when '(:wide ?view) :name :wide)
+                  (stack-ui:alternative (stack-ui:text "one column") :name :narrow))
+            :key "layout"))
+     :key "w" :title "Notes")))
+
+(defvar *ui*
+  (stack-ui-headless:make-headless-ui
+   (make-instance 'notes) :name "notes" :agent-access :act
+   :view-rules '((stack-logic:rule (:wide ?v) :- (:view-fact ?v :width ?w) (>= ?w 600)))))
+
+(stack-ui:ui-run-key-path "editor" :run *ui*)
+;; => ("w" "left" (:RUN-KEY "editor"))
+(stack-ui:ui-report-restoration *ui* :display '((("w" "left" (:run-key "editor")) :caret 3)))
+;; => ((("w" "left" (:RUN-KEY "editor")) :CARET 3))
+
+(stack-ui:ui-send :right *ui*)                      ; the editor moves to the other stack
+(stack-ui-headless:ui-step *ui*)
+(last (stack-ui-headless:ui-ops *ui*) 2)
+;; => ((:REMOVE 2 3) (:INSERT 4 3 0))               ; no :destroy, no :create
+(stack-ui:ui-restoration *ui* :display)             ; its entry went with it
+;; => ((("w" "right" (:RUN-KEY "editor")) :CARET 3))
+(stack-ui:ui-changes-since 1 :run *ui*)
+;; => ((:COMMIT 2 :CHANGE :MOVED :PATH ("w" "right" (:RUN-KEY "editor")) :FROM
+;;      ("w" "left" (:RUN-KEY "editor")) :BY ((:PROGRAM "program")) :VIEWS NIL))
+;;    2
+;;    T
+
+(stack-ui:ui-set-view-fact *ui* :display :width 800) ; a fact, not a message: no ui-view call
+;; => 800
+(stack-ui:ui-choices :run *ui*)
+;; => ((:PATH ("w" "layout") :VIEW :DISPLAY :CHOSEN :WIDE :ALTERNATIVES (:WIDE :NARROW)
+;;      :DEPENDS ((:VIEW-FACT :WIDTH)) :BECAUSE ((:VIEW-FACT :DISPLAY :WIDTH 800))))
+(princ (stack-ui:ui-tree-text (stack-ui:ui-tree :run *ui*)))
+;; window "Notes" [w]
+;;   group [w left]
+;;   group [w right]
+;;     textbox [w right @editor]
+;;   text "two columns" [w layout]
+(stack-ui:ui-stop *ui*)
+
+(defvar *catalog*                                    ; 5000 items, a window of 20
+  (stack-ui-headless:make-headless-ui (stack-ui-gallery:gallery-program :catalog)
+                                      :name "catalog" :agent-access :act))
+(princ (stack-ui:ui-tree-text (stack-ui:ui-tree :run "catalog" :depth 1)))
+;; window "Catalog" [main]
+;;   text "Picked: nothing" [main picked]
+;;   list "Items" [main items] rows 0-19 of 5000 (20 children not shown)
+(stack-ui:ui-row '("main" "items") 41 :run "catalog")
+;; => NIL
+;;    5000
+(handler-case (stack-ui:ui-act '("main" "items" "item-41") :click :run "catalog")
+  (stack-ui:ui-not-actionable (c)
+    (list (stack-ui:ui-error-reason c) (stack-ui:ui-error-collection c))))
+;; => (:OUTSIDE-WINDOW ("main" "items"))
+(getf (stack-ui:ui-act '("main" "items") :range :value '(40 20) :run "catalog") :ops)
+;; => 81
+(stack-ui:ui-row '("main" "items") 41 :run "catalog")
+;; => ("main" "items" "item-41")
+;;    5000
+(stack-ui:ui-act '("main" "items" "item-41") :click :run "catalog")
+;; => (:OPS 1 :CHANGED (("main" "picked")) :CLOSED NIL)
+;;    3
+(stack-ui:ui-stop *catalog*)
+```
+
+- **Run keys.** `:key (run-key NAME)` on any node: when the next tree holds a node of the same class with that key under another parent, the node is removed and inserted, never destroyed, so it keeps its handle, its echoed value, its facts, the events views made against it and its restoration entries (an entry follows the innermost moved node at or above it). NAME is a string, a number or a symbol. A run key is unique in a tree (`ui-duplicate-key`, reason `:duplicate-run-key`, restart `use-plain-keys`). `(ui-run-key-path name &key run)` finds the node; a path prints the key as `@name`. A commit report lists the old path under `:closed` and the new one under `:changed`; `ui-changes-since` has a `:moved` entry with `:from`.
+- **The reconciler is linear.** One commit costs time linear in the siblings of each parent it diffs; the op lists are those of 0.5.0. A stack of 10000 keyed rows with one changed prop commits in about 15 ms headless (0.5.0: 2300 ms). The headless backend and a headless view apply the ops of a commit in time linear in the ops for a first mount, a run of inserts and a run of removals in sibling order.
+- **Restoration.** What a view holds apart from the model (a scroll offset, a caret, an open panel) is its restoration record: an alist `(key-path . state)`, STATE a plist of readable data. `(ui-report-restoration run view entries &key replace)`, `ui-restoration`, `ui-forget-restoration`; VIEW is a view id or `:display`. The run keeps one record per view, never reads it, and makes no commit for it. `(ui-hand-off run from to)`, or the command `(hand-off from to)`, lays FROM's entries over TO's record. The backend is handed a view's record through `backend-view-restoration` (default method: nothing) when the view attaches, reloads, comes back or receives a hand-off, and the display's once after the first mount. `:restoration` on the run takes the records an earlier run saved.
+- **Collections.** `(collection rows &key total offset indices on-range …)` is a `stack` that shows a window on a list: the tree, the ops and the fact base hold the rows the program materialised, not the list. Rows have explicit keys (item identities), so a row that stays in the window keeps its handle. A view asks for rows with the event `:range offset count`, which sends the `:on-range` handler with the two numbers; the program decides what to show. For an agent: `:total`, `:offset` or `:indices` and each row's `:index` in `ui-tree`, `(ui-row collection-path index)`, the action `:range` with `:value (offset count)`, and the refusal `:outside-window` (with `ui-error-collection`) for a row that is not materialised. Facts: `(:total H N)`, `(:row COLLECTION-H ROW-H INDEX)`.
+- **Choose.** `(choose (list (alternative node :when body :name name) …) :key key)` fills one place in a child list with the alternative the run's rules choose. `:when` is a logic-protocol body over the run's facts; `?view` stands for the view the choice is made for (`:display` in 0.6.0). Facts come from views (`(ui-set-view-fact run view name value)` gives `(:view-fact VIEW NAME VALUE)`), from the program (the command `(set-fact name value)` gives `(:fact NAME VALUE)`) and from the run (`(:view VIEW CLASS)`, `(:link VIEW LINK)`). `:view-rules` on the run derive relations such as `:wide`; `:choose-rules` (default `(ui-choose-rules)`: the lowest eligible index) say which eligible alternative wins. A fact that changes a choice makes a commit without calling `ui-update` or `ui-view`; one that changes no choice makes none. That commit decides again only the chooses whose `:depends` covers the fact; the others keep their choice until a batch's commit, which decides them all. `a11y-violations`, which has no run, checks every alternative's node at the choose's key path. `(ui-choices &key run)` says what was chosen, what the choice depends on and the facts it stands on. A program that wants a view's fact in its model subscribes with `(view-fact name message)`.
+- **Other changes in 0.6.0** (ui-protocol#32). `ui-act` writes one log record per call, by what became of the action: `"ui-act"` when it was performed, `"ui-act refused"` with `:reason` when the policy or the event rules refused it. `ui-unknown-view` says "gave up the view" for an id the run had and gave up on. `(gallery-names :all t)` adds `:catalog`; `(gallery-names)` keeps the seven names of 0.5.0.
 
 Writing a backend: implement the `backend-*` generic functions (`src/backend.lisp`). Drive the run through the exported run-engine interface in `src/engine.lisp`: `make-ui-run`, `ui-run-start`, `ui-run-step`, `ui-run-wait`, `ui-run-enqueue-call`, `ui-run-live-p`, `ui-run-state`, `ui-run-ui-thread`, `check-ui-thread`, `ui-handle-key`, `backend-clock` and `backend-wake`. `ui-protocol/headless` uses nothing else. For agent access a backend may specialize `backend-perform` (native state follows an agent's action, then the next method dispatches), `backend-wait` (how time passes) and `backend-capture`.
 

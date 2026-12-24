@@ -1,6 +1,6 @@
 (defsystem "ui-protocol"
-  :version "0.5.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals (U0, UA, UD, UR)"
+  :version "0.6.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views (U0, UA, UD, UR, UL)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
@@ -30,7 +30,9 @@
                (:file "engine")
                (:file "threads")
                (:file "a11y")
-               (:file "agent"))
+               (:file "agent")
+               ;; choose, facts about views (slice UL)
+               (:file "choose"))
   :in-order-to ((test-op (test-op "ui-protocol/tests"))))
 
 (defsystem "ui-protocol/headless"
@@ -86,7 +88,17 @@
                ;; slice UR (fact-base-test has the helpers of the three suites)
                (:file "fact-base-test")
                (:file "stale-rule-test")
-               (:file "agent-base-test"))
+               (:file "agent-base-test")
+               ;; slice UL (run-key-test has the helpers of the six suites)
+               (:file "run-key-test")
+               (:file "reconcile-scale-test")
+               (:file "restoration-test")
+               (:file "collection-test")
+               (:file "choose-test")
+               ;; the review of slice UL (.team-solve/review.md)
+               (:file "ul-review-test")
+               ;; ui-protocol#32
+               (:file "act-log-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
