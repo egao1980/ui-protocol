@@ -102,16 +102,46 @@
 ;;;   not a commit; the quit has no number of its own.
 ;;; - *UI-EVENT-VIEW*: the id of the view whose event UI-UPDATE is handling,
 ;;;   NIL for every other message. UI-DELIVER binds the sender around
-;;;   UI-DISPATCH and UI-SEND queues (:message m ticket view); UI-DISPATCH
-;;;   itself is as in 0.3.0, and *UI-EVENT-ORIGIN* keeps its values.
+;;;   UI-DISPATCH and UI-SEND queues (:message m ticket view principal);
+;;;   *UI-EVENT-ORIGIN* keeps its values.
 ;;; - The VIEW-EVENT subscription is the run's own: nothing is started on the
 ;;;   backend for it; a link transition reads the active list.
 ;;; - A run nobody attaches a view to does no view work: per commit it counts
-;;;   and keeps the ops, nothing else.
+;;;   and keeps the ops and brings its fact base up to date from them (slice
+;;;   UR), nothing else.
 ;;; Commit reports, as before, are computed only for someone who reads them:
 ;;; the tickets of the batch and the watches. A UI-WAIT-FOR of another thread
 ;;; is woken after each batch's render and looks for itself; it does not make
 ;;; the run build a report (ui-protocol#14).
+;;;
+;;; Facts, principals and stale rules (slice UR, 0.5.0; src/rules.lisp header)
+;;; rest on these here:
+;;; - Options: RUN-UI (and MAKE-UI-RUN) take :STALE-RULES, a list of (rule &key
+;;;   event class key-path), RULE one of :last-wins :if-unchanged :rebase; a
+;;;   bad value is a TYPE-ERROR. Reader: UI-RUN-STALE-RULES. A run made while
+;;;   LOGIC-PROTOCOL:*LOGIC-BACKEND* lacks :stratified-negation or :aggregates
+;;;   is a UI-ERROR that names the feature.
+;;; - The fact base: one logic program per run (the event rules and the
+;;;   standing facts), written from the ops of each commit (%NOTE-COMMIT), from
+;;;   each echo (UI-DISPATCH) and at the quit. UI thread only.
+;;; - Principals. A principal is (KIND NAME): (:person NAME) or (:agent NAME)
+;;;   for a view (UI-ATTACH-VIEW's :PRINCIPAL), (:agent NAME) for UI-ACT
+;;;   (*UI-AGENT*), (:person "user") for the backend's own display,
+;;;   (:program "program") for the run itself (UI-SEND from a command, a
+;;;   subscription, a link report, the first mount). *UI-EVENT-PRINCIPAL* is
+;;;   the principal of the message UI-UPDATE is handling. A commit is
+;;;   attributed to the principals of the messages of its batch, in order,
+;;;   once each.
+;;; - (ui-refuse &optional (reason :invalid)), inside UI-UPDATE: the message
+;;;   is refused. UI-UPDATE does not return; the model stays, no command
+;;;   runs. REASON is a non-NIL symbol. Outside UI-UPDATE: UI-ERROR. When the
+;;;   run only asks (the stale rule :rebase) *UI-SPECULATING* is true and
+;;;   REASON is the reason the event is refused with; an update that needs
+;;;   to know may read the variable, and must not act on the world there. An
+;;;   error of a trial call is logged (STACK-LOG:DEBUG) and refuses nothing:
+;;;   the real call signals it, with the restarts of the run.
+;;; - A trial sees what the real call would: the queued messages before it
+;;;   are folded first, on a scratch model.
 
 (defvar *ui* nil
   "The current run: bound on the UI thread while a run works.")
@@ -141,6 +171,33 @@ performed. UI-SEND puts it on the queue item of the message it queues.")
 (defvar *%stepping* nil
   "The run whose batch (%RUN-STEP) is on this thread's stack, or NIL.")
 
+(defvar *ui-event-principal* nil
+  "The principal (KIND NAME) whose message UI-UPDATE is handling: a view's, an
+agent's (:agent NAME), the backend's own display (:person \"user\") or the run
+itself (:program \"program\"). NIL outside UI-UPDATE.")
+
+(defvar *ui-speculating* nil
+  "True while UI-UPDATE is called to try a message (the stale rule :rebase):
+what it returns, model and command, is dropped.")
+
+(defvar *%sender* nil
+  "UI thread, around the UI-SENDs of UI-DISPATCH: the principal of the event.")
+
+(defvar *%refuse* nil
+  "Inside a call of UI-UPDATE: the function UI-REFUSE calls with its reason.")
+
+(defparameter +program-principal+ '(:program "program")
+  "The principal of the run's own messages and of the first mount.")
+
+(defparameter +display-principal+ '(:person "user")
+  "The principal of the backend's own display.")
+
+(defun %principal-table ()
+  "The principals a new run has seen: the program."
+  (let ((table (make-hash-table :test 'equal)))
+    (setf (gethash +program-principal+ table) t)
+    table))
+
 (defclass ui-run ()
   ((program :initarg :program :reader ui-run-program)
    (backend :initarg :backend :reader ui-run-backend)
@@ -165,9 +222,15 @@ performed. UI-SEND puts it on the queue item of the message it queues.")
    (offline-rules :initarg :offline-rules :initform nil :reader ui-run-offline-rules)
    (offline-paths :initarg :offline-paths :initform nil :reader %run-offline-paths)
    (event-rules :initarg :event-rules :initform nil :reader ui-run-event-rules)
-   (event-program :initarg :event-program :initform nil :reader %run-event-program)
    (rules-program :initarg :rules-program :initform nil :reader %run-rules-program)
-   (judge :initform nil :accessor %run-judge)
+   ;; the fact base, principals and attribution (slice UR; src/rules.lisp)
+   (base :initarg :base :initform nil :reader %run-base)
+   (stale-rules :initarg :stale-rules :initform nil :reader ui-run-stale-rules)
+   (principals :initform (%principal-table) :reader %run-principals)
+   (batch-by :initform nil :accessor %run-batch-by)
+   (batch-views :initform nil :accessor %run-batch-views)
+   (changes :initform nil :accessor %run-changes)
+   (echoes :initform nil :accessor %run-echoes)
    ;; implementation slots
    (cv :initarg :cv :accessor %run-cv)
    (queue-tail :initform nil :accessor %run-queue-tail)
@@ -179,14 +242,21 @@ performed. UI-SEND puts it on the queue item of the message it queues.")
    (commit-waiters :initform nil :accessor %run-commit-waiters))
   (:documentation "One run of a program on a backend. Slots other than PROGRAM,
 BACKEND, NAME and AGENT-ACCESS are the implementation's to use or replace.
-STATE: :new, :running, :done (quit) or :aborted. QUEUE: a FIFO of (:message m),
-(:message m ticket) (an agent action's message), (:message m ticket view) (an
-event of a view) and (:call thunk), touched only under LOCK. WAITERS,
-COMMIT-WAITERS and the creation of HUB: under LOCK. COMMIT: written on the UI
-thread, read from any. COMMIT-LOG: the kept commits, newest first, (n . ops)
-each. The options (COMMIT-HISTORY, AWAY-TIMEOUT, the rules and their programs)
-are set once, when the run is made. TICKETS (the agent tickets of the batch
-being processed), VIEWS, JUDGE and everything else: only on the UI thread."))
+STATE: :new, :running, :done (quit) or :aborted. QUEUE: a FIFO of (:message m
+ticket view principal) (TICKET: the agent action that queued it, or NIL; VIEW:
+the id of the view whose event it is, or NIL; PRINCIPAL: who sent it) and
+(:call thunk), touched only under LOCK. WAITERS, COMMIT-WAITERS and the
+creation of HUB: under LOCK. COMMIT: written on the UI thread, read from any.
+COMMIT-LOG: the kept commits, newest first, (n . ops) each. The options
+(COMMIT-HISTORY, AWAY-TIMEOUT, the rules and RULES-PROGRAM) are set once, when
+the run is made, and RULES-PROGRAM is never written after. BASE: the standing
+fact base, a logic-protocol program made with the run and written only on the
+UI thread (src/rules.lisp). PRINCIPALS: the principals seen. BATCH-BY,
+BATCH-VIEWS: the principals and view ids of the batch being processed, in the
+order of their first message. CHANGES: (n . entries) of the kept commits,
+newest first, for UI-CHANGES-SINCE. ECHOES: the reported values, newest first,
+(n handle prop path principal view) each. TICKETS (the agent tickets of the
+batch being processed), VIEWS and everything else: only on the UI thread."))
 
 (defun %make-run (program backend &key name (agent-access :read)
                                     (view-options (%view-options)))
@@ -406,13 +476,18 @@ NIL)); ABORT-RUN is the step's."
 
 ;;; ---- Program calls ----
 
-(defun %call-update (run message)
+(defun %call-update (run message &optional (model (%run-model run)))
+  "UI-UPDATE of RUN's program on MODEL and MESSAGE -> (values model command),
+or (values '%REFUSED reason) when the update called UI-REFUSE."
   (let ((program (ui-run-program run)))
-    (handler-bind ((error (lambda (c)
-                            (unless (typep c 'ui-update-error)
-                              (error 'ui-update-error :program program :ui-message message
-                                                      :cause c)))))
-      (ui-update program (%run-model run) message))))
+    (block refused
+      (let ((*%refuse* (lambda (reason)
+                         (return-from refused (values '%refused reason)))))
+        (handler-bind ((error (lambda (c)
+                                (unless (typep c 'ui-update-error)
+                                  (error 'ui-update-error :program program :ui-message message
+                                                          :cause c)))))
+          (ui-update program model message))))))
 
 (defun %process-message (run message)
   (multiple-value-bind (model command)
@@ -423,9 +498,61 @@ NIL)); ABORT-RUN is the step's."
               (skip-message ()
                 :report "Keep the model and go on with the next message."
                 (return (values (%run-model run) nil)))))
-    (setf (%run-model run) model)
-    ;; outside the wrapper: a bad command is a TYPE-ERROR
-    (%execute run command)))
+    ;; UI-REFUSE in a real batch: the message is dropped, the model stays
+    (unless (eq model '%refused)
+      (setf (%run-model run) model)
+      ;; outside the wrapper: a bad command is a TYPE-ERROR
+      (%execute run command))))
+
+(defun ui-refuse (&optional (reason :invalid))
+  (check-type reason (and symbol (not null) (satisfies stack-logic:logic-constant-p)))
+  (if *%refuse*
+      (funcall *%refuse* reason)
+      (error 'ui-error :message "UI-REFUSE was called outside UI-UPDATE")))
+
+(defun %trial-update (run model message)
+  "One trial call of UI-UPDATE on MODEL -> (values kind value): :MODEL and the
+model it returned, :REFUSED and the reason of its UI-REFUSE, or :ERROR. An
+error in a trial is not a refusal and stays in the trial: the real batch
+meets it again, with RETRY-MESSAGE and SKIP-MESSAGE."
+  (handler-case
+      (multiple-value-bind (new reason) (%call-update run message model)
+        (if (eq new '%refused)
+            (values :refused reason)
+            (values :model new)))
+    (error (condition)
+      (stack-log:debug "ui-update signalled in a trial"
+                       :run (ui-run-name run) :condition (princ-to-string condition))
+      (values :error nil))))
+
+(defun %trial (run message &key agent view principal)
+  "UI thread: try MESSAGE (of the agent AGENT, or of the view VIEW; sent by
+PRINCIPAL) against the model it will meet: RUN's model with the messages
+already queued applied, in order, by UI-UPDATE -> the reason the update
+refuses it with, or NIL. *UI-SPECULATING* is true during these calls and what
+they return is dropped: no model is stored, no command executed, nothing is
+queued. A queued message the update refuses, or fails on, leaves the trial's
+model as it was, as the batch will."
+  (let ((model (%run-model run))
+        (*ui* run)
+        (*ui-backend* (ui-run-backend run))
+        (*ui-speculating* t))
+    (flet ((try (message agent view principal)
+             (let ((*ui-event-origin* (if agent :agent :user))
+                   (*ui-agent* (or agent *ui-agent*))
+                   (*ui-event-view* view)
+                   (*ui-event-principal* principal))
+               (%trial-update run model message))))
+      (dolist (item (bt:with-lock-held ((%run-lock run))
+                      (copy-list (%run-queue run))))
+        (when (eq (first item) :message)
+          (destructuring-bind (queued ticket queued-view queued-principal) (rest item)
+            (multiple-value-bind (kind value)
+                (try queued (and ticket (%ticket-agent ticket)) queued-view queued-principal)
+              (when (eq kind :model)
+                (setf model value))))))
+      (multiple-value-bind (kind value) (try message agent view principal)
+        (and (eq kind :refused) value)))))
 
 (defun %call-view (run)
   (let ((program (ui-run-program run))
@@ -777,17 +904,22 @@ ops) and a wake-up for the UI-WAIT-FORs of other threads."
 
 ;;; ---- Render, quit, step, start ----
 
-(defun %note-commit (run ops)
+(defun %note-commit (run ops old new)
   "UI thread, in %RENDER before the ops reach the backend: OPS (not empty) are
-RUN's next commit. The number and the log are the new ones from here on, so
-BACKEND-COMMIT (and what it calls, UI-RESYNC for one) sees them."
+RUN's next commit, from the mirror OLD to NEW. The number, the log and the
+fact base are the new ones from here on, so BACKEND-COMMIT (and what it calls,
+UI-RESYNC for one) sees them."
   (let ((n (1+ (%run-commit run)))
-        (keep (%run-commit-history run)))
+        (keep (%run-commit-history run))
+        (dropped '()))
     (when (plusp keep)
       (let ((log (cons (cons n ops) (%run-commit-log run))))
-        (setf (%run-commit-log run)
-              (if (> (length log) keep) (subseq log 0 keep) log))))
-    (setf (%run-commit run) n)))
+        (when (> (length log) keep)
+          (setf dropped (subseq log keep)
+                log (subseq log 0 keep)))
+        (setf (%run-commit-log run) log)))
+    (setf (%run-commit run) n)
+    (%base-commit run n ops old new dropped)))
 
 (defun %render (run)
   "One view, reconcile, the commit number (when there are ops), the ops,
@@ -810,10 +942,13 @@ subscriptions."
               committed ops)
         ;; only a reconcile with ops is a commit
         (when ops
-          (%note-commit run ops))
+          (%note-commit run ops old mirror))
         (%apply-ops run ops mirror)
         (%backend-op run 'backend-commit)))
-    (setf (%run-dirty run) nil)
+    (setf (%run-dirty run) nil
+          ;; the batch is over: its principals were the commit's, if it made one
+          (%run-batch-by run) nil
+          (%run-batch-views run) nil)
     (if (%observed-p run)
         (%report-commit run (%commit-plist committed old (%run-mirror run)))
         ;; nobody reads a report: the waiters of other threads are only woken
@@ -839,6 +974,8 @@ later slice's."
         (dolist (root roots)
           (%backend-op run 'backend-remove 0 (mnode-handle root))
           (%backend-op run 'backend-destroy (mnode-handle root)))
+        ;; nothing is mounted any more: the fact base says so
+        (%base-quit run mirror)
         (setf (%run-mirror run) (%empty-mirror (mirror-next mirror))))
       (%backend-op run 'backend-commit)
       (%stop-subscriptions run)
@@ -885,6 +1022,15 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
       (%render run)))
   run)
 
+(defun %batch-note (run principal view)
+  "UI thread: the batch being processed handles a message of PRINCIPAL, sent
+through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
+  (unless (member principal (%run-batch-by run) :test #'equal)
+    (setf (%run-batch-by run) (append (%run-batch-by run) (list principal))))
+  (when (and view (not (member view (%run-batch-views run) :test #'equal)))
+    (setf (%run-batch-views run) (append (%run-batch-views run) (list view))))
+  (%note-principal run principal))
+
 (defun %run-step (run &optional (operation 'ui-step))
   "One batch on the UI thread -> the number of messages processed."
   (%check-ui-thread run operation)
@@ -900,15 +1046,18 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
             (:message
              (incf count)
              (setf (%run-dirty run) t)
-             ;; (:message m ticket): an agent action's message;
-             ;; (:message m ticket view): an event of a view (UI-DELIVER)
-             (let* ((ticket (third item))
-                    (*ui-event-origin* (if ticket :agent :user))
-                    (*ui-agent* (if ticket (%ticket-agent ticket) *ui-agent*))
-                    (*ui-event-view* (fourth item)))
-               (when ticket
-                 (push ticket (%run-tickets run)))
-               (%process-message run (second item)))))))
+             ;; (:message m ticket view principal): TICKET, an agent action's
+             ;; message; VIEW, an event of a view (UI-DELIVER)
+             (destructuring-bind (message &optional ticket view principal) (rest item)
+               (let* ((principal (or principal +program-principal+))
+                      (*ui-event-origin* (if ticket :agent :user))
+                      (*ui-agent* (if ticket (%ticket-agent ticket) *ui-agent*))
+                      (*ui-event-view* view)
+                      (*ui-event-principal* principal))
+                 (when ticket
+                   (push ticket (%run-tickets run)))
+                 (%batch-note run principal view)
+                 (%process-message run message)))))))
       (when (and (%run-dirty run) (%run-live-p run))
         (%render run)))
     count))
@@ -929,7 +1078,8 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
 
 (defun run-ui (program &key backend on-main-thread name (agent-access :read)
                          (commit-history 32) away-timeout offline-rules
-                         (event-rules (ui-event-rules)))
+                         (event-rules (ui-event-rules))
+                         stale-rules)
   (let ((backend (or backend *ui-backend*
                      (restart-case (error 'ui-no-backend)
                        (use-value (other)
@@ -946,7 +1096,8 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
         (view-options (%view-options :commit-history commit-history
                                      :away-timeout away-timeout
                                      :offline-rules offline-rules
-                                     :event-rules event-rules)))
+                                     :event-rules event-rules
+                                     :stale-rules stale-rules)))
     (flet ((here () (%run-ui program backend name agent-access view-options))
            (on-main ()
              (%call-on-main-thread
@@ -969,9 +1120,12 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
     (when ticket
       ;; queued by an agent action (BACKEND-PERFORM is on the stack)
       (setf (%ticket-state ticket) :queued))
-    (%enqueue run (cond (view (list :message message ticket view))
-                        (ticket (list :message message ticket))
-                        (t (list :message message)))))
+    ;; who sent it: the event's sender (UI-DISPATCH), the agent whose action
+    ;; is being performed, else the run itself
+    (%enqueue run (list :message message ticket view
+                        (or *%sender*
+                            (and ticket (list :agent (%ticket-agent ticket)))
+                            +program-principal+))))
   nil)
 
 (defun ui-call (function &key (run *ui*) wait)
@@ -1038,32 +1192,55 @@ registered (UI-RUNS, FIND-UI-RUN) from here until it ends."
                (setf sent (append (%ensure-list (second args)) payload))
                (ui-send sent run)))))))
 
+(defun %sender (run)
+  "UI thread: the principal of the event UI-DISPATCH is given: the sending
+view's (UI-DELIVER binds it), the agent's whose action is being performed, else
+the backend's own display."
+  (let ((view (and *%view* (%find-view run *%view*))))
+    (cond (view (%view-principal view))
+          (*%ticket* (list :agent (%ticket-agent *%ticket*)))
+          (t +display-principal+))))
+
+(defun %event-message (mirror handle event payload)
+  "What UI-DISPATCH does with EVENT on the node HANDLE (not 0) of MIRROR ->
+(values kind message prop). KIND: NIL (dropped: not mounted, disabled, no
+handler), :QUIT (the :close of the only window root, which has no handler), or
+:MESSAGE with the message it sends and PROP, the prop whose echo it records
+(or NIL)."
+  (let ((e (%mirror-node mirror handle)))
+    (when e
+      (let ((node (mnode-node e)))
+        (cond ((null (%current-prop mirror e :enabled)) nil)
+              ((and (eq event :button) (typep node 'alert))
+               (let ((handler (cdr (assoc (first payload) (alert-buttons node) :test #'equal))))
+                 (and handler (values :message handler nil))))
+              ((and (eq event :close) (typep node 'window)
+                    (null (node-handler node :close))
+                    (%only-window-root-p mirror e))
+               :quit)
+              (t
+               (let ((handler (node-handler node event)))
+                 (and handler
+                      (values :message
+                              (if payload (append (%ensure-list handler) payload) handler)
+                              (and payload (%echo-prop node event)))))))))))
+
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
-  (if (eql handle 0)
-      (%dispatch-app run event payload)
-      (let* ((mirror (%run-mirror run))
-             (e (%mirror-node mirror handle)))
-        (when e
-          (let ((node (mnode-node e)))
-            (cond ((null (%current-prop mirror e :enabled)) nil)
-                  ((and (eq event :button) (typep node 'alert))
-                   (let ((handler (cdr (assoc (first payload) (alert-buttons node) :test #'equal))))
-                     (when handler
-                       (ui-send handler run)
-                       handler)))
-                  ((and (eq event :close) (typep node 'window)
-                        (null (node-handler node :close))
-                        (%only-window-root-p mirror e))
-                   (%quit run)
-                   :quit)
-                  (t
-                   (let ((handler (node-handler node event)))
-                     (when handler
-                       (let ((prop (%echo-prop node event)))
-                         (when (and prop payload)
-                           (setf (%run-mirror run)
-                                 (%mirror-echo mirror handle prop (first payload)))))
-                       (let ((message (if payload (append (%ensure-list handler) payload) handler)))
-                         (ui-send message run)
-                         message))))))))))
+  (let ((*%sender* (%sender run)))
+    (%note-principal run *%sender*)
+    (if (eql handle 0)
+        (%dispatch-app run event payload)
+        (multiple-value-bind (kind message prop)
+            (%event-message (%run-mirror run) handle event payload)
+          (case kind
+            (:quit (%quit run)
+             :quit)
+            (:message
+             (when prop
+               ;; the echo: a change of the commit being made, by the sender
+               (setf (%run-mirror run)
+                     (%mirror-echo (%run-mirror run) handle prop (first payload)))
+               (%base-echo run handle prop *%sender* *%view*))
+             (ui-send message run)
+             message))))))

@@ -153,9 +153,21 @@
 ;;; |   (a ui-error)   |                              |                            |
 ;;;
 ;;; Signalled by UI-VIEW-AWAY, UI-VIEW-BACK and UI-DETACH-VIEW for a view the
-;;; run does not have (never attached, or given up on). Inside the run a
-;;; refusal is data: UI-DELIVER answers with a result and UI-VIEW-LINK with
-;;; :DETACHED, neither signals.
+;;; run does not have (never attached, or given up on), and by UI-ATTACH-VIEW
+;;; for an id the run gave up on. Inside the run a refusal is data: UI-DELIVER
+;;; answers with a result and UI-VIEW-LINK with :DETACHED, neither signals.
+;;;
+;;; ---- Stale changes (slice UR; src/agent.lisp) ----
+;;;
+;;; | Condition              | Readers                       | Restarts            |
+;;; |------------------------|-------------------------------|---------------------|
+;;; | ui-stale-change        | ui-not-actionable's, and      | USE-CURRENT, REBASE,|
+;;; |   (a ui-not-actionable,| ui-stale-change-text,         | FORCE, SKIP-ACTION, |
+;;; |   reason :stale)       | -current, -commit             | USE-VALUE           |
+;;;
+;;; Signalled by UI-ACT called with :COMMIT or :SAW when the event rules refuse
+;;; the action :stale. UI-REFUSE outside UI-UPDATE, and a run made on a logic
+;;; backend without the features its rules need, are UI-ERRORs.
 
 (define-condition ui-unknown-view (ui-error)
   ((run :initarg :run :initform nil :reader ui-error-run)
@@ -164,3 +176,12 @@
              (format s "ui-protocol: the run~@[ ~S~] has no view ~S"
                      (and (ui-error-run c) (ui-run-name (ui-error-run c)))
                      (ui-error-view c)))))
+
+(define-condition ui-stale-change (ui-not-actionable)
+  ((text :initarg :text :initform nil :reader ui-stale-change-text)
+   (current :initarg :current :initform nil :reader ui-stale-change-current)
+   (commit :initarg :commit :initform nil :reader ui-stale-change-commit))
+  (:report (lambda (c s)
+             (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~A"
+                     (ui-error-action c) (ui-error-key-path c)
+                     (or (ui-stale-change-text c) "stale")))))

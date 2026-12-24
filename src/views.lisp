@@ -85,6 +85,33 @@
 ;;;   not an integer) is the caller's bug: TYPE-ERROR.
 ;;; UI-DISPATCH itself is unchanged.
 
+;;; ---- Slice UR (0.5.0), all additions: the 0.4.0 plists keep their keys ----
+;;; (ui-attach-view run &key id class principal): PRINCIPAL is who the view
+;;;   acts for: a string (a person's name), (:person NAME) or (:agent NAME);
+;;;   NIL is (:person "view-ID"). Anything else: TYPE-ERROR. A view that
+;;;   comes back keeps its principal. An id the run gave up on is never
+;;;   attached again: UI-UNKNOWN-VIEW, with the restart USE-VALUE (another id).
+;;; (ui-view-principal run view) -> the principal (KIND NAME), or NIL for a
+;;;   view the run does not have.
+;;; An event of UI-DELIVER may also carry :QUEUED T (it waited in an outbox)
+;;; and :SAW VALUE (the value of the prop it reports that the sender saw when
+;;; it made the event). Both are facts of the event; the stale rule
+;;; (src/rules.lisp header) says what they mean. While UI-UPDATE handles an
+;;; applied event's message *UI-EVENT-PRINCIPAL* is the view's principal, also
+;;; when the event arrives while an agent's action is being performed
+;;; (*UI-EVENT-ORIGIN* is :USER then, not :AGENT).
+;;; (ui-explain run view id) UI thread -> (values explanation proof), or NIL
+;;;   for an id the view never sent. The explanation: the result's keys, then
+;;;   :TEXT (UI-REFUSAL-TEXT's, "applied" for an applied event), and for a
+;;;   refused one :BECAUSE (the base facts the proof rests on) and, when the
+;;;   event reports a value, :CURRENT (the current one; :REDACTED for a
+;;;   :SECRET node). The proof is logic-protocol's, of (:refused ID RANK
+;;;   REASON); NIL for an applied event. Made when the event was judged, kept
+;;;   as long as the result.
+;;; (ui-refusal-text reason because run) -> the text, a generic function a
+;;;   program adds methods to (src/rules.lisp).
+;;; An empty UI-DELIVER brings an :AWAY view back like any other.
+
 ;;; ---- Resync ----
 
 (defun %mount-ops (mirror)
@@ -126,12 +153,15 @@ the mirror's handles and the current props (echoed values included)."
 
 ;;; ---- Views and links ----
 
-(defstruct (%view (:constructor %make-view (id class)))
-  "A view of a run. TIMER, STAMP: the away timer's token and the cell that
-names this away (a timer whose stamp is no longer the view's does nothing).
-RESULTS: event id -> the result it got."
-  id class (link :connected) (timer nil) (stamp nil)
-  (results (make-hash-table :test 'equal)))
+(defstruct (%view (:constructor %make-view (id class principal)))
+  "A view of a run. PRINCIPAL: (KIND NAME), who it acts for. TIMER, STAMP: the
+away timer's token and the cell that names this away (a timer whose stamp is
+no longer the view's does nothing). RESULTS: event id -> the result it got.
+EXPLANATIONS: event id -> (explanation . proof), made when the event was
+judged. Both go with the view."
+  id class principal (link :connected) (timer nil) (stamp nil)
+  (results (make-hash-table :test 'equal))
+  (explanations (make-hash-table :test 'equal)))
 
 (deftype %view-designator ()
   '(and (or integer string symbol) (not null) (satisfies stack-logic:logic-constant-p)))
@@ -163,8 +193,10 @@ RESULTS: event id -> the result it got."
   "UI thread, after VIEW's transition KIND to LINK: tell the backend, then
 queue the report for each VIEW-EVENT subscription -> LINK."
   (%backend-op run 'backend-view-link run (%view-id view) link)
+  ;; a link report is the run's own message, whoever is on the stack
   (let ((*%view* nil)
-        (*%ticket* nil))
+        (*%ticket* nil)
+        (*%sender* nil))
     (dolist (entry (%run-subscriptions run))
       (destructuring-bind (subscription-kind &rest args) (car entry)
         (when (eq subscription-kind :view-event)
@@ -205,6 +237,7 @@ the backend's clock, unless it is back, or away again, by then."
 the rules say is cancelled, in tree order."
   (let ((*%view* nil)
         (*%ticket* nil)
+        (*%sender* nil)
         (mirror (%run-mirror run)))
     (loop for (handle event) in (%cancel-set run (%view-id view))
           for mnode = (%mirror-node mirror handle)
@@ -249,22 +282,52 @@ the rules say is cancelled, in tree order."
         unless (gethash n (%run-used-view-ids run))
           return n))
 
-(defun ui-attach-view (run &key id (class :full))
+(defun %principal (designator view-id)
+  "DESIGNATOR -> a principal (KIND NAME): a string names a person; a list (kind
+name) with kind :person or :agent is taken as it is; NIL is the view itself,
+(:person \"view-ID\"). Anything else is a TYPE-ERROR."
+  (typecase designator
+    (null (list :person (format nil "view-~A" view-id)))
+    (string (list :person designator))
+    ((cons (member :person :agent) (cons string null)) (copy-list designator))
+    (t (error 'type-error
+              :datum designator
+              :expected-type '(or null string
+                               (cons (member :person :agent) (cons string null)))))))
+
+(defun ui-attach-view (run &key id (class :full) principal)
   (%check-ui-thread run 'ui-attach-view)
-  (check-type id (or null %view-designator))
   (check-type class symbol)
-  (let ((view (and id (%find-view run id))))
-    (cond (view
-           ;; the same view, back, with the class it had
-           (%back run view)
-           id)
-          (t
-           (let* ((id (or id (%next-view-id run)))
-                  (view (%make-view id class)))
-             (setf (gethash id (%run-used-view-ids run)) t
-                   (%run-views run) (append (%run-views run) (list view)))
-             (%link-changed run view :attach :connected)
-             id)))))
+  (loop
+    (check-type id (or null %view-designator))
+    (let ((view (and id (%find-view run id))))
+      (cond (view
+             ;; the same view, back, with the class and the principal it had
+             (%back run view)
+             (return id))
+            ((and id (gethash id (%run-used-view-ids run)))
+             ;; given up on: an id is never used again in a run
+             (restart-case (error 'ui-unknown-view :run run :view id)
+               (use-value (other)
+                 :report "Attach under another view id."
+                 :interactive (lambda ()
+                                (format *query-io* "View id (evaluated): ")
+                                (force-output *query-io*)
+                                (list (eval (read *query-io*))))
+                 (setf id other))))
+            (t
+             (let* ((id (or id (%next-view-id run)))
+                    (view (%make-view id class (%principal principal id))))
+               (setf (gethash id (%run-used-view-ids run)) t
+                     (%run-views run) (append (%run-views run) (list view)))
+               (%note-principal run (%view-principal view))
+               (%link-changed run view :attach :connected)
+               (return id)))))))
+
+(defun ui-view-principal (run view)
+  (%check-ui-thread run 'ui-view-principal)
+  (let ((view (%find-view run view)))
+    (and view (copy-list (%view-principal view)))))
 
 (defun ui-view-away (run view)
   (%check-ui-thread run 'ui-view-away)
@@ -292,21 +355,52 @@ the rules say is cancelled, in tree order."
 ;;; ---- Events of a view ----
 
 (defun %judge-and-apply (run view event)
-  "UI thread: the result of EVENT (a plist) of VIEW, which RUN has."
-  (destructuring-bind (&key id commit handle ((:event name)) payload) event
+  "UI thread: EVENT (a plist) of VIEW, which RUN has -> (values result
+explanation proof). The result is 0.4.0's; the explanation is what UI-EXPLAIN
+gives for it."
+  (destructuring-bind (&key id commit handle ((:event name)) payload queued
+                         ((:saw saw) nil saw-p))
+      event
     (check-type id (satisfies stack-logic:logic-constant-p))
     (check-type commit (or null integer))
     (check-type handle integer)
     (check-type name (and symbol (not null)))
     (check-type payload list)
-    (let ((reason (%event-refusal run (%view-id view) id handle name
-                                  (or commit (%run-commit run)) payload)))
-      (cond (reason (list :id id :status :refused :reason reason))
-            ((let ((*%view* (%view-id view)))
-               (apply #'ui-dispatch run handle name payload))
-             (list :id id :status :applied))
-            ;; let through by the rules, dropped by UI-DISPATCH all the same
-            (t (list :id id :status :refused :reason :no-handler))))))
+    (let ((view-id (%view-id view))
+          (principal (%view-principal view)))
+      (multiple-value-bind (facts target)
+          (apply #'%event-facts run view-id id handle name (or commit (%run-commit run))
+                 payload :author (second principal) :queued queued
+                 (and saw-p (list :saw saw)))
+        (multiple-value-bind (reason rank facts)
+            (%judge run id facts
+                    (lambda ()
+                      (multiple-value-bind (kind message)
+                          (%event-message (%run-mirror run) handle name payload)
+                        (and (eq kind :message)
+                             (%trial run message :view view-id :principal principal)))))
+          (flet ((refused (reason because proof)
+                   (let ((result (list :id id :status :refused :reason reason)))
+                     (values result
+                             (append result
+                                     (list :text (ui-refusal-text reason because run)
+                                           :because because)
+                                     (and target
+                                          (list :current (%shown-value run handle target))))
+                             proof))))
+            (cond (reason
+                   (multiple-value-bind (because proof)
+                       (%explain-refusal run id reason rank facts)
+                     (refused reason because proof)))
+                  ;; the view's event, also inside an agent's action (the
+                  ;; ticket of BACKEND-PERFORM is not the view's)
+                  ((let ((*%view* view-id)
+                         (*%ticket* nil))
+                     (apply #'ui-dispatch run handle name payload))
+                   (let ((result (list :id id :status :applied)))
+                     (values result (append result (list :text "applied")) nil)))
+                  ;; let through by the rules, dropped by UI-DISPATCH all the same
+                  (t (refused :no-handler (list (first facts)) nil)))))))))
 
 (defun ui-deliver (run view events)
   (%check-ui-thread run 'ui-deliver)
@@ -323,5 +417,16 @@ the rules say is cancelled, in tree order."
                  for id = (getf event :id)
                  collect (copy-list
                           (or (gethash id (%view-results view))
-                              (setf (gethash id (%view-results view))
-                                    (%judge-and-apply run view event)))))))))
+                              (multiple-value-bind (result explanation proof)
+                                  (%judge-and-apply run view event)
+                                (setf (gethash id (%view-explanations view))
+                                      (cons explanation proof)
+                                      (gethash id (%view-results view)) result)))))))))
+
+(defun ui-explain (run view id)
+  (%check-ui-thread run 'ui-explain)
+  (let* ((view (%find-view run view))
+         (entry (and view (gethash id (%view-explanations view)))))
+    (if entry
+        (values (copy-tree (car entry)) (cdr entry))
+        (values nil nil))))

@@ -75,6 +75,22 @@
    #:ui-event-rules #:ui-run-event-rules
    #:ui-offline-rule #:ui-run-offline-rules
    #:ui-run-away-timeout
+   ;; the fact base, stale rules, explanations and attribution (slice UR;
+   ;; brief: "UR contract")
+   #:ui-facts
+   #:ui-query
+   #:ui-run-stale-rules
+   #:ui-refuse
+   #:*ui-speculating*
+   #:ui-explain
+   #:ui-refusal-text
+   #:ui-changes-since
+   #:ui-view-principal
+   #:*ui-event-principal*
+   #:ui-stale-change
+   #:ui-stale-change-text
+   #:ui-stale-change-current
+   #:ui-stale-change-commit
    ;; conditions
    #:ui-error #:ui-tree-error #:ui-duplicate-key #:ui-unsupported-node
    #:ui-update-error #:ui-view-error #:ui-backend-error #:ui-wrong-thread
@@ -89,6 +105,10 @@
    ;; restarts (CLHS CONTINUE and USE-VALUE are used as they are)
    #:use-positions #:use-placeholder #:skip-node #:retry-message #:skip-message
    #:retry-view #:use-previous-view #:abort-run #:run-on-main-thread
-   #:skip-action #:approve #:deny))
+   #:skip-action #:approve #:deny
+   ;; restarts of UI-STALE-CHANGE (slice UR)
+   #:use-current
+   #:rebase
+   #:force))
 
 (in-package #:ui-protocol)

@@ -59,16 +59,23 @@
 ;;; the commit to its views. The away timeout runs through BACKEND-SCHEDULE,
 ;;; on the backend's clock. A run nobody attaches a view to, and a backend
 ;;; that knows nothing of views, work as in 0.3.0.
+;;;
+;;; Slice UR (0.5.0): MAKE-UI-RUN also takes :STALE-RULES, as RUN-UI does. A
+;;; backend that plays views gives each its principal (UI-ATTACH-VIEW's
+;;; :PRINCIPAL), marks an event that waited in an outbox with :QUEUED T, and
+;;; may send :SAW with it; it reads why an event was refused with UI-EXPLAIN.
+;;; The run's fact base (UI-FACTS, UI-QUERY) is read on the UI thread.
 
 (defun make-ui-run (program backend &key name (agent-access :read)
                                       (commit-history 32) away-timeout offline-rules
-                                      (event-rules (ui-event-rules)))
+                                      (event-rules (ui-event-rules)) stale-rules)
   (check-type backend ui-backend)
   (%make-run program backend :name name :agent-access agent-access
                              :view-options (%view-options :commit-history commit-history
                                                           :away-timeout away-timeout
                                                           :offline-rules offline-rules
-                                                          :event-rules event-rules)))
+                                                          :event-rules event-rules
+                                                          :stale-rules stale-rules)))
 
 (defun ui-run-start (run)
   (check-ui-thread run 'ui-run-start)

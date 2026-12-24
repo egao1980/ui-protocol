@@ -1,48 +1,107 @@
 (in-package #:ui-protocol)
 
-;;; The rule sets of the run (slice UD; brief: "UD contract", "Where the rules
-;;; live"). Workspace rule: rules go through the logic family.
+;;; The rule sets of the run (slices UD and UR; brief: "UD contract", "UR
+;;; contract", "Where the rules live"). Workspace rule: rules go through the
+;;; logic family.
 ;;;
 ;;; Four decisions of the run are logic-protocol rule sets, evaluated on
 ;;; LOGIC-PROTOCOL:*LOGIC-BACKEND* (the Datalog backend, which the system
-;;; depends on, sets it when it loads). What stays in Lisp is fact building:
-;;; reading the mirror and the kept ops, SUBTYPEP for a class, EQUAL for a key
-;;; path. Every evaluation goes through %ANSWERS, a read (QUERY with :ASSUME)
-;;; of a program nobody writes after it was made, so it is safe from any
-;;; thread.
+;;; depends on, sets it when it loads; a run made on a backend without
+;;; :stratified-negation or :aggregates is a UI-ERROR that names the feature).
+;;; What stays in Lisp is fact building: reading the mirror and the ops of a
+;;; commit, SUBTYPEP for a class, EQUAL for a key path and for a value.
 ;;;
-;;; 1. The event rules: public data. (ui-event-rules) -> a fresh list of the
-;;;    default (rule HEAD :- BODY...) forms; a run takes :EVENT-RULES and
+;;; 1. The event rules and the standing fact base (slice UR): public data.
+;;;    (ui-event-rules) -> a fresh list of the default (rule HEAD :- BODY...)
+;;;    forms, UD's six first; a run takes :EVENT-RULES and
 ;;;    (ui-run-event-rules run) reads them. RULE is LOGIC-PROTOCOL:RULE;
 ;;;    logic-protocol matches it and the other reserved words by name, and a
 ;;;    variable is any symbol whose name starts with ?, so a program appends
-;;;    rules read in its own package. The rules derive
-;;;    (:refused ID RANK REASON) from the facts the run gives:
-;;;      (:event ID VIEW HANDLE NAME COMMIT)  the event being judged
+;;;    rules read in its own package.
+;;;
+;;;    A run has one logic program for its life, the base: the event rules
+;;;    and the standing facts. It is written on the UI thread only, by
+;;;    logic-protocol's incremental UPDATE, from the ops of each commit
+;;;    (%BASE-COMMIT: the table of what each op changes is its docstring), from
+;;;    each echo (%BASE-ECHO) and when a principal is first seen. The cost of a
+;;;    write follows the ops, not the tree. Nothing stands beside the base: what
+;;;    a write replaces is read back from it. So the base is read on the UI
+;;;    thread only too.
+;;;      (ui-facts run &optional relation)   the base facts, in
+;;;                                  logic-protocol's order, fresh
+;;;      (ui-query run pattern &key assume)  logic-protocol's QUERY on the base
+;;;    The standing facts:
 ;;;      (:commit N)                 the run's current commit
 ;;;      (:kept N)                   events made against commit N or later can
 ;;;                                  still be compared
 ;;;      (:mounted HANDLE) (:enabled HANDLE)
 ;;;      (:handler HANDLE NAME)      the node has a handler for that event now:
-;;;                                  what UI-DISPATCH would deliver to (an
-;;;                                  alert's :button with the label of the
-;;;                                  payload; :close on the only window root,
-;;;                                  which quits)
+;;;                                  what UI-DISPATCH would deliver to (:close
+;;;                                  on the only window root, which quits)
 ;;;      (:handler-set HANDLE NAME N)  kept commit N set the prop that holds
 ;;;                                  that handler (a :set op on it, or the
 ;;;                                  :create of the node)
-;;;    No :refused fact: the event is applied. Else the reason of the lowest
-;;;    rank; a tie gives the first reason in logic-protocol's order. Default
-;;;    ranks: 10 :gone, 20 :stale, 30 :disabled, 40 :no-handler.
-;;;    The tree facts are built when a view sends, once per commit.
+;;;      (:principal NAME KIND)      a principal the run has seen; KIND is
+;;;                                  :person, :agent or :program. It stays
+;;;                                  when its view goes.
+;;;      (:changed HANDLE PROP N AUTHOR)  the last change of PROP of a mounted
+;;;                                  node: commit N, by the principal named
+;;;                                  AUTHOR; one fact per principal of the
+;;;                                  batch. An echo (a value a display
+;;;                                  reported) is numbered as the commit being
+;;;                                  made, commit + 1.
+;;;    The facts of one event are assumed while it is judged (%EVENT-FACTS):
+;;;      (:event ID VIEW HANDLE NAME COMMIT)  the event; VIEW is :agent for
+;;;                                  UI-ACT, whose ID is :act
+;;;      (:handler HANDLE :button)   an alert's :button with the label of the
+;;;                                  payload
+;;;      (:author ID NAME)           the principal the event is from
+;;;      (:queued ID)                the event waited in an outbox (:queued t)
+;;;      (:target ID PROP)           the prop whose value the event reports
+;;;      (:saw ID) (:saw-differs ID) the sender said what value it saw (:saw);
+;;;                                  it is not the current one (EQUAL)
+;;;      (:stale-declared ID RULE)   a :STALE-RULES entry of the run matches
+;;;      (:forced ID RULE)           the caller's stale rule (UI-ACT's REBASE
+;;;                                  and FORCE restarts)
+;;;      (:rejected ID REASON)       the update refused the message (UI-REFUSE)
+;;;                                  when the rules asked it
+;;;    The rules derive (:refused ID RANK REASON). No :refused fact: the event
+;;;    is applied. Else the reason of the lowest rank; a tie gives the first
+;;;    reason in logic-protocol's order. Default ranks: 10 :gone, 20 :stale
+;;;    (the commit), 25 :stale (the value: the stale rule), 30 :disabled,
+;;;    40 :no-handler, 50 the update's own reason.
+;;;
+;;;    The stale rule of an event, (:stale-rule ID RULE): the forced one, else
+;;;    the strictest declared (:if-unchanged, :rebase, :last-wins), else
+;;;    :if-unchanged for a queued event and for an agent's, else :last-wins.
+;;;      :last-wins     nothing more is refused
+;;;      :if-unchanged  refused :stale when the sender's :saw is not the current
+;;;                     value; without :saw, when another principal changed the
+;;;                     target after the event's commit. A program's rule
+;;;                     deriving (:excused ID) lets it through.
+;;;      :rebase        when nothing refuses, (:speculate ID) holds and the run
+;;;                     asks the update (%TRIAL in run.lisp: UI-UPDATE on a
+;;;                     scratch fold of the queue, *UI-SPECULATING* true,
+;;;                     nothing stored, no command run). UI-REFUSE there is
+;;;                     (:rejected ID REASON), and the event is judged again.
+;;;    %JUDGE is the one entry point (UI-DELIVER and UI-ACT). A refusal is
+;;;    explained by logic-protocol's EXPLAIN: the proof, and the base facts it
+;;;    rests on (:because). UI-REFUSAL-TEXT words it; the wording, and which of
+;;;    the facts it reads, is Lisp.
 ;;; 2. The offline rule (UI-OFFLINE-RULE): of the run's declarations that
 ;;;    match, the strictest; with none, the default.
-;;; 3. Ops or tree (UI-RESYNC): ops while the run keeps every commit after the
-;;;    one the view has.
+;;; 3. Ops or tree (UI-RESYNC, UI-CHANGES-SINCE): ops while the run keeps every
+;;;    commit after the one the view has.
 ;;; 4. The cancel set (a detach): the mounted requests with a handler, when no
 ;;;    view is left.
 ;;; 2 to 4 are internal: one program per run, made with the run, holding the
-;;; rules and the facts of the run's offline declarations.
+;;; rules and the facts of the run's offline declarations; nobody writes it
+;;; after, so a read of it (%ANSWERS) is safe from any thread.
+;;;
+;;; (ui-changes-since commit &key run) (agent.lisp) reads the changes kept
+;;; beside the commit log, one list per kept commit, and the echoes since:
+;;; plists (:commit N :change KIND :path KEY-PATH [:prop PROP] :by PRINCIPALS
+;;; :views VIEW-IDS), KIND :set, :created, :removed or :echo.
 
 (defun %answers (program pattern &optional facts)
   "The answers of PATTERN on PROGRAM with FACTS assumed, in logic-protocol's
@@ -56,19 +115,54 @@ order. A read: any thread. The one call into the logic family."
 ;;; ---- 1. The event rules ----
 
 (defparameter +event-rules+
-  '((stack-logic:rule (:refused ?e 10 :gone)
-     :- (:event ?e ?v ?h ?n ?c) (not (:mounted ?h)))
+  '(;; slice UD: the node, the handler and the commit
+    (stack-logic:rule (:refused ?e 10 :gone)
+                      :- (:event ?e ?v ?h ?n ?c) (not (:mounted ?h)))
     (stack-logic:rule (:refused ?e 20 :stale)
-     :- (:event ?e ?v ?h ?n ?c) (:commit ?now) (> ?c ?now))
+                      :- (:event ?e ?v ?h ?n ?c) (:commit ?now) (> ?c ?now))
     (stack-logic:rule (:refused ?e 20 :stale)
-     :- (:event ?e ?v ?h ?n ?c) (:kept ?k) (< ?c ?k))
+                      :- (:event ?e ?v ?h ?n ?c) (:kept ?k) (< ?c ?k))
     (stack-logic:rule (:refused ?e 20 :stale)
-     :- (:event ?e ?v ?h ?n ?c) (:handler-set ?h ?n ?s) (> ?s ?c))
+                      :- (:event ?e ?v ?h ?n ?c) (:handler-set ?h ?n ?s) (> ?s ?c))
     (stack-logic:rule (:refused ?e 30 :disabled)
-     :- (:event ?e ?v ?h ?n ?c) (:mounted ?h) (not (:enabled ?h)))
+                      :- (:event ?e ?v ?h ?n ?c) (:mounted ?h) (not (:enabled ?h)))
     (stack-logic:rule (:refused ?e 40 :no-handler)
-     :- (:event ?e ?v ?h ?n ?c) (:mounted ?h) (not (:handler ?h ?n))))
-  "The default event rules (file header).")
+                      :- (:event ?e ?v ?h ?n ?c) (:mounted ?h) (not (:handler ?h ?n)))
+    ;; slice UR: the stale rule of an event. The caller's (the REBASE and
+    ;; FORCE restarts), else the strictest declared, else the default.
+    (stack-logic:rule (:stale-forced ?e) :- (:forced ?e ?r))
+    (stack-logic:rule (:stale-rule ?e ?r) :- (:forced ?e ?r))
+    (stack-logic:rule (:stale-any-declared ?e) :- (:stale-declared ?e ?r))
+    (stack-logic:rule (:stale-rule ?e :if-unchanged)
+                      :- (:stale-declared ?e :if-unchanged) (not (:stale-forced ?e)))
+    (stack-logic:rule (:stale-rule ?e :rebase)
+                      :- (:stale-declared ?e :rebase) (not (:stale-declared ?e :if-unchanged))
+                      (not (:stale-forced ?e)))
+    (stack-logic:rule (:stale-rule ?e :last-wins)
+                      :- (:stale-declared ?e :last-wins) (not (:stale-declared ?e :if-unchanged))
+                      (not (:stale-declared ?e :rebase)) (not (:stale-forced ?e)))
+    (stack-logic:rule (:stale-default ?e) :- (:queued ?e))
+    (stack-logic:rule (:stale-default ?e) :- (:author ?e ?a) (:principal ?a :agent))
+    (stack-logic:rule (:stale-rule ?e :if-unchanged)
+                      :- (:stale-default ?e) (not (:stale-any-declared ?e)) (not (:stale-forced ?e)))
+    (stack-logic:rule (:stale-rule ?e :last-wins)
+                      :- (:event ?e ?v ?h ?n ?c) (not (:stale-default ?e))
+                      (not (:stale-any-declared ?e)) (not (:stale-forced ?e)))
+    ;; :if-unchanged: the value was changed by someone else since. :saw
+    ;; decides alone when the sender gave it.
+    (stack-logic:rule (:refused ?e 25 :stale)
+                      :- (:stale-rule ?e :if-unchanged) (:target ?e ?p)
+                      (:saw ?e) (:saw-differs ?e) (:event ?e ?v ?h ?n ?c) (not (:excused ?e)))
+    (stack-logic:rule (:refused ?e 25 :stale)
+                      :- (:stale-rule ?e :if-unchanged) (:target ?e ?p) (not (:saw ?e))
+                      (:event ?e ?v ?h ?n ?c) (:author ?e ?a) (:changed ?h ?p ?m ?b) (> ?m ?c) (/= ?b ?a)
+                      (not (:excused ?e)))
+    ;; :rebase: the update is asked when nothing else refuses, and its
+    ;; refusal is the event's
+    (stack-logic:rule (:refused ?e 50 ?reason) :- (:rejected ?e ?reason))
+    (stack-logic:rule (:refused-any ?e) :- (:refused ?e ?r ?x))
+    (stack-logic:rule (:speculate ?e) :- (:stale-rule ?e :rebase) (not (:refused-any ?e))))
+  "The default event rules (file header): UD's six, then UR's.")
 
 (defun ui-event-rules ()
   "A fresh list of the default event rules, as logic-protocol rule forms."
@@ -81,73 +175,434 @@ order. A read: any thread. The one call into the logic family."
   "Prop -> the event whose handler it holds (:on-click -> :click, ...; an
 alert's :buttons hold its :button handlers).")
 
-(defun %tree-facts (run)
-  "UI thread: the facts of RUN's mounted tree and kept commits (file header)."
+(defun %node-facts (mirror mnode)
+  "The standing facts of one mounted node: what a node is in the base. The
+implied :close of the only window root is not here (%BASE-COMMIT's pass over
+the roots): it depends on the other roots."
+  (let ((h (mnode-handle mnode))
+        (node (mnode-node mnode)))
+    (list* `(:mounted ,h)
+           (append (and (%current-prop mirror mnode :enabled) `((:enabled ,h)))
+                   (loop for (event . nil) in +event-slots+
+                         when (node-handler node event)
+                           collect `(:handler ,h ,event))))))
+
+(defun %node-fact-space (handle)
+  "Every fact %NODE-FACTS, or the implied :close, can give for HANDLE: what a
+retraction names (retracting a fact the base does not hold does nothing)."
+  (list* `(:mounted ,handle) `(:enabled ,handle)
+         (loop for (event . nil) in +event-slots+
+               collect `(:handler ,handle ,event))))
+
+(defun %handler-set-facts (n ops)
+  "(:handler-set HANDLE EVENT N) for each handler prop the OPS of commit N set:
+a :set op on it, or the :create of the node. The same function says what a
+commit asserts and what leaves with it."
+  (loop for (kind h . args) in ops
+        append (loop for prop in (case kind
+                                   (:set (list (first args)))
+                                   (:create (mapcar #'car (second args))))
+                     for event = (cdr (assoc prop +handler-props+))
+                     when event
+                       collect `(:handler-set ,h ,event ,n))))
+
+(defun %subtree-handles (mnode)
+  "The handles of MNODE and of every node below it."
+  (cons (mnode-handle mnode)
+        (loop for child in (mnode-children mnode)
+              append (%subtree-handles child))))
+
+(defun %check-logic-backend ()
+  "A run's rules need stratified negation and aggregates: a UI-ERROR that names
+the feature LOGIC-PROTOCOL:*LOGIC-BACKEND* lacks (ui-protocol#18, 4)."
+  (let* ((backend stack-logic:*logic-backend*)
+         (features (stack-logic:backend-features backend)))
+    (dolist (feature '(:stratified-negation :aggregates))
+      (unless (member feature features)
+        (error 'ui-error
+               :message (format nil "the logic backend ~S lacks the feature ~S, which the rules of a run need"
+                                backend feature))))))
+
+(defun %make-base (event-rules)
+  "The standing fact base of a new run: EVENT-RULES and the facts of a run
+that has mounted nothing."
+  (stack-logic:make-program
+   :rules event-rules
+   :facts (list (list :commit 0) (list :kept 0)
+                (list :principal (second +program-principal+) (first +program-principal+)))))
+
+(defun %base-update (run assert retract)
+  "UI thread: the one write into RUN's fact base (logic-protocol's incremental
+UPDATE; retractions first, so a fact in both lists stays)."
+  (when (or assert retract)
+    (stack-logic:update (%run-base run) :assert assert :retract retract)))
+
+(defun %base-relation (run relation)
+  "UI thread: the facts of RELATION the base holds (a fresh list)."
+  (copy-tree (stack-logic:program-base-facts (%run-base run) :relation relation)))
+
+(defun %changed-facts (run handle &optional prop)
+  "UI thread: the (:changed HANDLE PROP N AUTHOR) facts the base holds, of
+every prop when PROP is NIL: read back, so no table stands beside the base."
+  (loop for answer in (%answers (%run-base run)
+                                `(:changed ,handle ,(or prop '?prop) ?n ?author))
+        collect `(:changed ,handle ,(or prop (cdr (assoc '?prop answer)))
+                           ,(cdr (assoc '?n answer)) ,(cdr (assoc '?author answer)))))
+
+(defun %note-principal (run principal)
+  "UI thread: RUN has seen PRINCIPAL (KIND NAME) -> (:principal NAME KIND),
+once. A principal outlives its view."
+  (unless (gethash principal (%run-principals run))
+    (setf (gethash principal (%run-principals run)) t)
+    (%base-update run (list (list :principal (second principal) (first principal))) nil)))
+
+(defun %resolve-echoes (run mirror)
+  "UI thread: give each recorded echo that has none yet its key path in
+MIRROR. An echo costs no tree walk when it is reported: its path is found
+here, before a commit changes the tree or when someone reads the changes."
+  (let ((pending (make-hash-table)))
+    (dolist (echo (%run-echoes run))
+      (unless (fourth echo)
+        (setf (gethash (second echo) pending) t)))
+    (when (plusp (hash-table-count pending))
+      (let ((paths (%commit-paths mirror pending nil)))
+        (dolist (echo (%run-echoes run))
+          (unless (fourth echo)
+            (setf (fourth echo) (cdr (assoc (second echo) paths)))))))))
+
+(defun %commit-changes (n ops old new by views)
+  "The entries of UI-CHANGES-SINCE for commit N, in op order: :set per :set
+op, :created and :removed per subtree root (a removed node keeps the key path
+it had in OLD). Moves are not reported."
+  (let ((created (make-hash-table))
+        (in-new (make-hash-table))
+        (in-old (make-hash-table)))
+    (flet ((subtree-root-p (op)
+             ;; an :insert of a node created in this commit under one that was not
+             (and (gethash (third op) created) (not (gethash (second op) created)))))
+      (dolist (op ops)
+        (case (first op)
+          (:create (setf (gethash (second op) created) t))
+          (:set (setf (gethash (second op) in-new) t))
+          (:insert (when (subtree-root-p op)
+                     (setf (gethash (third op) in-new) t)))
+          (:destroy (setf (gethash (second op) in-old) t))))
+      (let ((new-paths (and (plusp (hash-table-count in-new)) (%commit-paths new in-new nil)))
+            (old-paths (and (plusp (hash-table-count in-old)) (%commit-paths old in-old nil))))
+        (flet ((entry (kind path &optional prop)
+                 (append (list :commit n :change kind :path path)
+                         (and prop (list :prop prop))
+                         (list :by by :views views))))
+          (loop for op in ops
+                for entry = (case (first op)
+                              (:set (entry :set (cdr (assoc (second op) new-paths)) (third op)))
+                              (:insert (and (subtree-root-p op)
+                                            (entry :created (cdr (assoc (third op) new-paths)))))
+                              (:destroy (entry :removed (cdr (assoc (second op) old-paths)))))
+                when entry
+                  collect entry))))))
+
+(defun %base-commit (run n ops old new dropped)
+  "UI thread, from %NOTE-COMMIT: bring RUN's fact base up to date from the OPS
+of its commit N (the mirror OLD before it, NEW after it; DROPPED: the log
+entries (m . ops) that left the kept commits), and record the commit's
+changes and attribution. One UPDATE; its size follows the ops, not the tree.
+
+  every commit   (:commit N), (:kept K) replace the ones before
+  :create h      the node's facts (%NODE-FACTS); (:handler-set h EV N) per
+                 handler prop
+  :set h prop    (:changed h prop N AUTHOR) per principal of the batch replaces
+                 the last change; :enabled or a handler prop: the node's facts
+                 again; a handler prop: (:handler-set h EV N)
+  :destroy h     for h and every node below it in OLD: its node facts and its
+                 (:changed ...) facts go ((:handler-set ...) leave with their
+                 commit, as in UD)
+  :insert, :remove   nothing: a move changes no fact
+  the roots      (:handler r :close) for a window root with :on-close, and for
+                 the only window root (UI-DISPATCH quits there)
+  DROPPED        their (:handler-set ...) facts go"
+  (let* ((delta (make-hash-table :test 'equal))
+         (by (or (%run-batch-by run) (list +program-principal+)))
+         (views (%run-batch-views run))
+         (history (plusp (%run-commit-history run)))
+         (kept (- n (length (%run-commit-log run)))))
+    ;; fact -> :assert or :retract; the last word on a fact wins, so the
+    ;; result does not depend on the order UPDATE applies its two lists in
+    (flet ((assert! (fact) (setf (gethash fact delta) :assert))
+           (retract! (fact) (setf (gethash fact delta) :retract)))
+      (retract! `(:commit ,(1- n)))
+      ;; the commits before this one were one fewer, and so many more kept
+        (retract! `(:kept ,(1- kept)))
+        (retract! `(:kept ,(- kept (length dropped))))
+      (assert! `(:commit ,n))
+      (assert! `(:kept ,kept))
+      (loop for (m . m-ops) in dropped
+            do (mapc #'retract! (%handler-set-facts m m-ops)))
+      (when history
+        (mapc #'assert! (%handler-set-facts n ops)))
+      (dolist (op ops)
+        (destructuring-bind (kind h &rest args) op
+          (case kind
+            (:create
+             (mapc #'assert! (%node-facts new (%mirror-node new h))))
+            (:set
+             (let ((prop (first args)))
+               (mapc #'retract! (%changed-facts run h prop))
+               (dolist (principal by)
+                 (assert! `(:changed ,h ,prop ,n ,(second principal))))
+               (when (or (eq prop :enabled) (assoc prop +handler-props+))
+                 (mapc #'retract! (%node-fact-space h))
+                 (mapc #'assert! (%node-facts new (%mirror-node new h))))))
+            (:destroy
+             (dolist (gone (%subtree-handles (%mirror-node old h)))
+               (mapc #'retract! (%node-fact-space gone))
+               (mapc #'retract! (%changed-facts run gone)))))))
+      (dolist (root (mirror-roots new))
+        (let ((node (mnode-node root))
+              (h (mnode-handle root)))
+          (when (typep node 'window)
+            (if (or (node-handler node :close) (%only-window-root-p new root))
+                (assert! `(:handler ,h :close))
+                (retract! `(:handler ,h :close)))))))
+    (%base-update run
+                  (loop for fact being the hash-keys of delta using (hash-value word)
+                        when (eq word :assert) collect fact)
+                  (loop for fact being the hash-keys of delta using (hash-value word)
+                        when (eq word :retract) collect fact))
+    ;; UI-CHANGES-SINCE: the echoes numbered after the kept commits stay, and
+    ;; get their key paths while the tree they were reported on is at hand
+    (setf (%run-echoes run) (remove-if (lambda (echo) (<= (first echo) kept))
+                                       (%run-echoes run)))
+    (%resolve-echoes run old)
+    (when history
+      (let ((changes (cons (cons n (%commit-changes n ops old new by views))
+                           (%run-changes run)))
+            (keep (%run-commit-history run)))
+        (setf (%run-changes run)
+              (if (> (length changes) keep) (subseq changes 0 keep) changes))))
+    n))
+
+(defun %base-echo (run handle prop principal view)
+  "UI thread, from UI-DISPATCH: PRINCIPAL reported a value of PROP of the node
+HANDLE (through the view VIEW, an id or NIL). An echo makes no commit: it is
+a change numbered as the commit being made, and replaces the last change."
+  (let ((n (1+ (%run-commit run))))
+    (%base-update run
+                  (list `(:changed ,handle ,prop ,n ,(second principal)))
+                  (%changed-facts run handle prop))
+    ;; of several reports of one prop under one number, the last
+    (setf (%run-echoes run)
+          (cons (list n handle prop nil principal view)
+                (remove-if (lambda (echo)
+                             (and (eql (first echo) n) (eql (second echo) handle)
+                                  (eq (third echo) prop)))
+                           (%run-echoes run))))
+    n))
+
+(defun %base-quit (run mirror)
+  "UI thread, from %QUIT, before MIRROR is emptied (the quit is no commit):
+nothing is mounted any more."
+  (%resolve-echoes run mirror)
+  (%base-update run nil (loop for relation in '(:mounted :enabled :handler :changed)
+                              append (%base-relation run relation))))
+
+(defun ui-facts (run &optional relation)
+  (%check-ui-thread run 'ui-facts)
+  (check-type relation (or null keyword))
+  (copy-tree (if relation
+                 (stack-logic:program-base-facts (%run-base run) :relation relation)
+                 (stack-logic:program-base-facts (%run-base run)))))
+
+(defun ui-query (run pattern &key assume)
+  (%check-ui-thread run 'ui-query)
+  (check-type assume list)
+  (%answers (%run-base run) pattern assume))
+
+(defun %changes-since (run commit)
+  "UI thread -> (values changes current complete-p): UI-CHANGES-SINCE."
+  (let ((current (%run-commit run)))
+    (cond ((eq :ops (%resync-kind run commit))
+           (%resolve-echoes run (%run-mirror run))
+           (let ((echoes (reverse (%run-echoes run)))
+                 (changes (%run-changes run)))
+             (values
+              (copy-tree
+               ;; an echo is numbered as the commit being made: one past CURRENT
+               (loop for n from (1+ commit) to (1+ current)
+                     append (loop for (number nil prop path principal view) in echoes
+                                  when (eql number n)
+                                    collect (list :commit n :change :echo :path path :prop prop
+                                                  :by (list principal)
+                                                  :views (and view (list view))))
+                     append (cdr (assoc n changes))))
+              current t)))
+          (t (values nil current nil)))))
+
+(defparameter +stale-rules+ '(:if-unchanged :rebase :last-wins)
+  "The stale rules a run's :STALE-RULES may declare, strictest first (the
+strictness itself is in the event rules).")
+
+(defun %stale-declared (run mnode name)
+  "The stale rules RUN's :STALE-RULES declare for the event NAME on MNODE (NIL:
+not mounted), each once. Matching is fact building, as for the offline rules:
+EQ for the event, SUBTYPEP for the class, the node mounted at the key path."
+  (let ((mirror (%run-mirror run)))
+    (remove-duplicates
+     (loop for (rule . criteria) in (ui-run-stale-rules run)
+           for event = (getf criteria :event)
+           for class = (getf criteria :class)
+           for path = (getf criteria :key-path)
+           when (and (or (null event) (eq event name))
+                     (or (null class)
+                         (and mnode (%class-matches-p (mnode-class mnode) class)))
+                     (or (null path)
+                         (and mnode (eq mnode (%mirror-lookup mirror path)))))
+             collect rule))))
+
+(defun %event-facts (run view id handle name commit payload
+                     &key author queued (saw nil saw-p) forced)
+  "The facts of one event, assumed while it is judged (file header) -> (values
+facts target): TARGET is the prop whose value the event reports, or NIL."
   (let* ((mirror (%run-mirror run))
-         (now (%run-commit run))
-         (log (%run-commit-log run))
-         (facts (list `(:commit ,now) `(:kept ,(- now (length log))))))
-    (labels ((fact (&rest fact) (push fact facts))
-             (walk (mnode)
-               (let ((h (mnode-handle mnode))
-                     (node (mnode-node mnode)))
-                 (fact :mounted h)
-                 (when (%current-prop mirror mnode :enabled)
-                   (fact :enabled h))
-                 (loop for (event . nil) in +event-slots+
-                       when (node-handler node event)
-                         do (fact :handler h event))
-                 ;; UI-DISPATCH quits there: the event has somewhere to go
-                 (when (and (typep node 'window) (null (node-handler node :close))
-                            (%only-window-root-p mirror mnode))
-                   (fact :handler h :close))
-                 (mapc #'walk (mnode-children mnode))))
-             (set-fact (h prop n)
-               (let ((event (cdr (assoc prop +handler-props+))))
-                 (when event
-                   (fact :handler-set h event n)))))
-      (when mirror
-        (mapc #'walk (mirror-roots mirror)))
-      (loop for (n . ops) in log
-            do (dolist (op ops)
-                 (destructuring-bind (kind h &rest args) op
-                   (when (eq kind :set)
-                     (set-fact h (first args) n))
-                   (when (eq kind :create)
-                     (loop for (prop . nil) in (second args)
-                           do (set-fact h prop n)))))))
-    facts))
+         (mnode (%mirror-node mirror handle))
+         (node (and mnode (mnode-node mnode)))
+         (target (and node payload (%echo-prop node name)))
+         (facts (list `(:event ,id ,view ,handle ,name ,commit))))
+    (flet ((fact (&rest fact) (push fact facts)))
+      ;; an alert's :button has a handler or not by the label of the payload
+      (when (and (eq name :button) (typep node 'alert)
+                 (cdr (assoc (first payload) (alert-buttons node) :test #'equal)))
+        (fact :handler handle :button))
+      (when author
+        (fact :author id author))
+      (when queued
+        (fact :queued id))
+      (when target
+        (fact :target id target))
+      (when saw-p
+        (fact :saw id)
+        (when (and target (not (equal saw (%current-prop mirror mnode target))))
+          (fact :saw-differs id)))
+      (dolist (rule (%stale-declared run mnode name))
+        (fact :stale-declared id rule))
+      (when forced
+        (fact :forced id forced)))
+    (values (nreverse facts) target)))
 
-(defun %judge-program (run)
-  "UI thread: RUN's event rules with the tree facts of its current commit.
-Built when a view sends, kept until the commit (or the run's state) changes."
-  (let ((memo (%run-judge run))
-        (now (%run-commit run))
-        (state (%run-state run)))
-    (if (and memo (eql now (first memo)) (eq state (second memo)))
-        (third memo)
-        (let ((program (stack-logic:copy-program (%run-event-program run)
-                                                 :facts (%tree-facts run))))
-          (setf (%run-judge run) (list now state program))
-          program))))
+(defun %refusal (run id facts)
+  "UI thread: why RUN refuses the event ID whose facts are FACTS -> (values
+reason rank), the refusal of the lowest rank, or NIL. One read of the base."
+  (let ((answers (%answers (%run-base run)
+                           `(and (aggregate :min ?rank ?x (:refused ,id ?x ?y))
+                                 (:refused ,id ?rank ?reason))
+                           facts)))
+    (values (%answer '?reason answers) (%answer '?rank answers))))
 
-(defun %event-facts (run view id handle name commit payload)
-  "The facts of one event: the event itself and, for an alert's :button, whether
-the label of PAYLOAD has a handler (it depends on the payload)."
-  (let* ((mnode (%mirror-node (%run-mirror run) handle))
-         (node (and mnode (mnode-node mnode))))
-    (list* `(:event ,id ,view ,handle ,name ,commit)
-           (and (eq name :button) (typep node 'alert)
-                (cdr (assoc (first payload) (alert-buttons node) :test #'equal))
-                `((:handler ,handle :button))))))
+(defun %judge (run id facts trial)
+  "UI thread: the one entry point for judging an event (UI-DELIVER and UI-ACT)
+-> (values reason rank facts): the refusal, or NIL, and the facts it was
+judged with. When nothing refuses and the rules say (:speculate ID) (the stale
+rule :rebase), TRIAL (a thunk) asks the update: the reason it returns is the
+fact (:rejected ID REASON), and the event is judged again."
+  (multiple-value-bind (reason rank) (%refusal run id facts)
+    (let ((rejected (and (null reason)
+                         (%answers (%run-base run) `(:speculate ,id) facts)
+                         (funcall trial))))
+      (if rejected
+          (let ((facts (append facts (list `(:rejected ,id ,rejected)))))
+            (multiple-value-bind (reason rank) (%refusal run id facts)
+              (values reason rank facts)))
+          (values reason rank facts)))))
 
-(defun %event-refusal (run view id handle name commit payload)
-  "UI thread: why RUN refuses the event (the reason of the lowest rank), or NIL."
-  (%answer '?reason
-           (%answers (%judge-program run)
-                     `(and (aggregate :min ?rank ?x (:refused ,id ?x ?y))
-                           (:refused ,id ?rank ?reason))
-                     (%event-facts run view id handle name commit payload))))
+(defun %explain-refusal (run id reason rank facts)
+  "UI thread -> (values because proof): logic-protocol's proof of (:refused ID
+RANK REASON) with FACTS assumed, and the base facts it rests on."
+  (let ((proof (stack-logic:explain (%run-base run) (list :refused id rank reason)
+                                    :assume facts)))
+    (if (typep proof 'stack-logic:proof)
+        (values (copy-tree (stack-logic:proof-base-facts proof)) proof)
+        (values (list (first facts)) nil))))
+
+(defun %shown-value (run handle prop)
+  "UI thread: the current value of PROP of the mounted node HANDLE as an
+explanation shows it: :REDACTED for a :SECRET node, as the agent tree does."
+  (let* ((mirror (%run-mirror run))
+         (mnode (%mirror-node mirror handle)))
+    (if (getf (%mnode-a11y mnode) :secret)
+        :redacted
+        (%current-prop mirror mnode prop))))
+
+(defun %because (because relation)
+  "The first fact of RELATION among BECAUSE, or NIL."
+  (find relation because :key #'first))
+
+(defun %node-text (run handle)
+  "The node HANDLE as a refusal text names it: its key path, as
+UI-PATH-STRING prints it."
+  (let ((table (make-hash-table)))
+    (setf (gethash handle table) t)
+    (let ((path (cdr (first (%commit-paths (%run-mirror run) table nil)))))
+      (if path
+          (ui-path-string path)
+          (format nil "node ~D" handle)))))
+
+(defgeneric ui-refusal-text (reason because run)
+  (:documentation "The text of a refusal for a person: REASON (a keyword), the
+facts it rests on (BECAUSE, the base facts of the proof) and the run. A
+program adds methods (EQL on the reason) for the reasons of its own rules.
+The default method: the reason's name in lower case, a colon, a space and the
+facts; for a reason the update gave (a (:rejected ID REASON) fact), \"REASON:
+the update refused the message\". No text contains a value.")
+  (:method (reason because run)
+    (declare (ignore run))
+    (if (%because because :rejected)
+        (format nil "~(~A~): the update refused the message" reason)
+        (format nil "~(~A~): ~{~S~^ ~}" reason because)))
+  (:method ((reason (eql :gone)) because run)
+    (declare (ignore run))
+    (let ((event (%because because :event)))
+      (if (and event (not (%because because :rejected)))
+          (format nil "gone: node ~D is not mounted" (fourth event))
+          (call-next-method))))
+  (:method ((reason (eql :stale)) because run)
+    ;; which of the stale texts: the relation the proof rests on (wording)
+    (let ((event (%because because :event))
+          (target (%because because :target))
+          (changed (%because because :changed))
+          (handler-set (%because because :handler-set))
+          (kept (%because because :kept))
+          (commit (%because because :commit)))
+      (cond ((or (null event) (%because because :rejected))
+             (call-next-method))
+            ((and target (%because because :saw-differs))
+             (format nil "stale: ~(~S~) of ~A is no longer the value the sender saw"
+                     (third target) (%node-text run (fourth event))))
+            (changed
+             (format nil "stale: ~S changed ~(~S~) of ~A since commit ~D, which the event was made against"
+                     (fifth changed) (third changed) (%node-text run (fourth event))
+                     (sixth event)))
+            (handler-set
+             (format nil "stale: the ~(~S~) handler of ~A was set in commit ~D; the event was made against commit ~D"
+                     (third handler-set) (%node-text run (fourth event))
+                     (fourth handler-set) (sixth event)))
+            (kept
+             (format nil "stale: the event was made against commit ~D; the run keeps commits after ~D"
+                     (sixth event) (second kept)))
+            (commit
+             (format nil "stale: the event names commit ~D; the run is at commit ~D"
+                     (sixth event) (second commit)))
+            (t (call-next-method)))))
+  (:method ((reason (eql :disabled)) because run)
+    (let ((event (%because because :event)))
+      (if (and event (not (%because because :rejected)))
+          (format nil "disabled: ~A is disabled" (%node-text run (fourth event)))
+          (call-next-method))))
+  (:method ((reason (eql :no-handler)) because run)
+    (let ((event (%because because :event)))
+      (if (and event (not (%because because :rejected)))
+          (format nil "no-handler: ~A has no ~(~S~) handler"
+                  (%node-text run (fourth event)) (fifth event))
+          (call-next-method)))))
 
 ;;; ---- 2 to 4. The run's internal rules ----
 
@@ -195,8 +650,9 @@ the cancel form.")
      (:asks ?c ?n) (:handler ?h ?n)))
   "The internal rules of a run (file header, 2 to 4).")
 
-(defun %check-offline-rules (declarations)
-  "DECLARATIONS, a list of (rule &key event class key-path), or a TYPE-ERROR."
+(defun %check-declarations (declarations rules)
+  "DECLARATIONS, a list of (rule &key event class key-path) with RULE one of
+RULES, or a TYPE-ERROR."
   (flet ((bad (datum type)
            (error 'type-error :datum datum :expected-type type)))
     (unless (%proper-list-p declarations)
@@ -204,9 +660,9 @@ the cancel form.")
     (dolist (declaration declarations declarations)
       (unless (and (consp declaration) (%proper-list-p declaration)
                    (evenp (length (rest declaration))))
-        (bad declaration '(cons (member :queue :drop :block) list)))
-      (unless (assoc (first declaration) +offline-strictness+)
-        (bad (first declaration) '(member :queue :drop :block)))
+        (bad declaration `(cons (member ,@rules) list)))
+      (unless (member (first declaration) rules)
+        (bad (first declaration) `(member ,@rules)))
       (loop for (key value) on (rest declaration) by #'cddr
             do (case key
                  ((:event :class)
@@ -217,6 +673,10 @@ the cancel form.")
                   (unless (%proper-list-p value)
                     (bad value 'list)))
                  (t (bad key '(member :event :class :key-path))))))))
+
+(defun %check-offline-rules (declarations)
+  "DECLARATIONS, a list of (rule &key event class key-path), or a TYPE-ERROR."
+  (%check-declarations declarations (mapcar #'car +offline-strictness+)))
 
 (defun %offline-paths (declarations)
   "The key paths DECLARATIONS name, each once. A key path is a list, which is
@@ -250,22 +710,26 @@ offline DECLARATIONS, numbered from 1."
                           `(:any-path ,i))))))
 
 (defun %view-options (&key (commit-history 32) away-timeout offline-rules
-                        (event-rules (ui-event-rules)))
-  "The UD options of a run, checked -> the initargs of UI-RUN that hold them.
-A bad value is a TYPE-ERROR; a bad event rule set signals logic-protocol's own
+                        (event-rules (ui-event-rules)) stale-rules)
+  "The UD and UR options of a run, checked -> the initargs of UI-RUN that hold
+them. A bad value is a TYPE-ERROR; a logic backend without the features the
+rules need is a UI-ERROR; a bad event rule set signals logic-protocol's own
 conditions, with their restarts. In the calling thread of RUN-UI and
 MAKE-UI-RUN."
   (check-type commit-history (integer 0))
   (check-type away-timeout (or null (real (0))))
   (check-type event-rules list)
   (%check-offline-rules offline-rules)
+  (%check-declarations stale-rules +stale-rules+)
+  (%check-logic-backend)
   (let ((paths (%offline-paths offline-rules)))
     (list :commit-history commit-history
           :away-timeout away-timeout
           :offline-rules offline-rules
           :offline-paths paths
           :event-rules event-rules
-          :event-program (stack-logic:make-program :rules event-rules)
+          :stale-rules stale-rules
+          :base (%make-base event-rules)
           :rules-program (stack-logic:make-program
                           :rules +run-rules+
                           :facts (%run-facts offline-rules paths)))))

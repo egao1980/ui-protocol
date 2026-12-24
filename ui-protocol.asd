@@ -1,6 +1,6 @@
 (defsystem "ui-protocol"
-  :version "0.4.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync (U0, UA, UD)"
+  :version "0.5.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals (U0, UA, UD, UR)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
@@ -52,6 +52,9 @@
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
                "policy-protocol" "log-protocol"
+               ;; slice UR: a proof's fact, and a backend without aggregates
+               "logic-protocol"
+               "logic-backend-datalog"
                (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2")
                "bordeaux-threads" "trivial-main-thread")
   :pathname "tests"
@@ -79,7 +82,11 @@
                (:file "resync-test")
                (:file "away-cancel-test")
                ;; ui-protocol#14
-               (:file "wait-deadline-test"))
+               (:file "wait-deadline-test")
+               ;; slice UR (fact-base-test has the helpers of the three suites)
+               (:file "fact-base-test")
+               (:file "stale-rule-test")
+               (:file "agent-base-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
