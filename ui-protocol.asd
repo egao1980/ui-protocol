@@ -1,12 +1,16 @@
 (defsystem "ui-protocol"
-  :version "0.3.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access (U0, UA)"
+  :version "0.4.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a reconciler, backends, agent access, views with links, an outbox contract and resync (U0, UA, UD)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.4.0")
                (:version "event-protocol" "0.2.2")
                (:version "policy-protocol" "0.6.1")
                (:version "log-protocol" "0.1.4")
+               ;; the run's rule sets (src/rules.lisp); the Datalog backend
+               ;; sets LOGIC-PROTOCOL:*LOGIC-BACKEND* when it loads
+               (:version "logic-protocol" "0.8.1")
+               (:version "logic-backend-datalog" "0.8.1")
                "bordeaux-threads"
                "float-features"
                ;; the weak registry of runs (src/run.lisp)
@@ -21,6 +25,8 @@
                (:file "backend")
                (:file "reconcile")
                (:file "run")
+               (:file "rules")
+               (:file "views")
                (:file "engine")
                (:file "threads")
                (:file "a11y")

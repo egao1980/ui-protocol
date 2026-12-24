@@ -47,6 +47,19 @@
 ;;; UI-ACTION-NEEDS-APPROVAL (restarts APPROVE, DENY; unhandled: refused);
 ;;; anything else refuses: UI-NOT-ACTIONABLE with reason :denied.
 
+;;; Slice UD (0.4.0), all additions: the 0.3.0 plists keep their keys.
+;;; - (ui-tree ...) -> (values tree commit): the commit the tree shows, read in
+;;;   the same UI-thread call as the tree.
+;;; - (ui-act ...) -> (values plist commit): the run's commit number after the
+;;;   action (that of the report; the current one when nothing was queued).
+;;; - (ui-watch function &key run commit): COMMIT true makes each plist of
+;;;   this watch end with :COMMIT N; without it the plist is 0.3.0's.
+;;; - UI-WAIT-FOR on the UI thread handles everything that is due at the
+;;;   deadline (messages queued, timers due at that very time) and checks
+;;;   again before it signals UI-WAIT-TIMEOUT. Off the UI thread it is woken
+;;;   after each render and reads the tree itself: a waiter does not make the
+;;;   run compute a commit report (ui-protocol#14).
+
 ;;; ---- Roles ----
 
 (defgeneric node-role (node)
@@ -525,8 +538,9 @@ looked at: UI-NOT-ACTIONABLE with action :READ and reason :denied when refused."
   (check-type depth (or null (integer 0)))
   (let ((run (%designated-run run)))
     (%check-read run root)
-    ;; one value: a later slice adds the commit number as the second
-    (values (%on-ui-thread run (lambda () (%read-tree run root depth))))))
+    ;; two values: the tree and the commit it shows, read in one UI-thread call
+    (%on-ui-thread run (lambda ()
+                         (values (%read-tree run root depth) (%run-commit run))))))
 
 (defun ui-find (&key run role name class within)
   (check-type name (or null string (cons (eql :contains) (cons string null))))
@@ -665,7 +679,8 @@ caller waits on."
             nil)))))
 
 (defun %act (run key-path action value agent)
-  "UI-ACT's steps for one key path, in the calling thread."
+  "UI-ACT's steps for one key path, in the calling thread -> (values plist
+commit): the commit report and the run's commit number after the action."
   (check-type key-path list)
   (destructuring-bind (reason role shown)
       (%on-ui-thread run (lambda () (%act-facts run key-path action value)))
@@ -685,9 +700,12 @@ caller waits on."
                             (%act-perform run key-path action value ticket off-thread))))
              (box (%ticket-box ticket)))
         (cond (reason (%not-actionable run action key-path reason :payload shown))
-              (box (%box-wait box))
-              ((eq (%ticket-state ticket) :done) (%ticket-result ticket))
-              (t (list :ops 0 :changed nil :closed nil)))))))
+              ;; the ticket holds the commit number of its report
+              (box (let ((plist (%box-wait box)))
+                     (values plist (%ticket-commit ticket))))
+              ((eq (%ticket-state ticket) :done)
+               (values (%ticket-result ticket) (%ticket-commit ticket)))
+              (t (values (list :ops 0 :changed nil :closed nil) (ui-run-commit run))))))))
 
 (defun ui-act (key-path action &key value run)
   (check-type action symbol)
@@ -718,7 +736,10 @@ caller waits on."
   (error 'ui-wait-timeout :spec spec :seconds seconds))
 
 (defun %wait-on-ui-thread (run spec timeout matches)
-  "Drive RUN until MATCHES (a thunk) returns paths; time is the backend's."
+  "Drive RUN until MATCHES (a thunk) returns paths; time is the backend's. At
+the deadline everything that is due is handled, and MATCHES asked again,
+before the timeout: BACKEND-WAIT with no time left still says whether
+something happened (a message queued, a timer due now)."
   (when (eq *%stepping* run)
     (error 'ui-error :message "UI-WAIT-FOR cannot wait inside the run's own batch"))
   (let* ((backend (ui-run-backend run))
@@ -730,12 +751,12 @@ caller waits on."
           (return paths)))
       (unless (%run-live-p run)
         (error 'ui-error :message "the run ended while UI-WAIT-FOR was waiting"))
-      (let ((left (- deadline (backend-clock backend))))
-        (when (<= left 0)
-          (%wait-timeout spec timeout))
-        (let ((*ui* run)
-              (*ui-backend* backend))
-          (backend-wait backend run left))))))
+      (let* ((left (max 0 (- deadline (backend-clock backend))))
+             (woke (let ((*ui* run)
+                         (*ui-backend* backend))
+                     (backend-wait backend run left))))
+        (when (and (zerop left) (not woke))
+          (%wait-timeout spec timeout))))))
 
 (defun %wait-off-ui-thread (run spec timeout matches)
   "Check after each of RUN's commits until MATCHES returns paths; real time."
@@ -771,14 +792,15 @@ caller waits on."
 
 ;;; ---- Watching ----
 
-(defun ui-watch (function &key run)
+(defun ui-watch (function &key run commit)
   (check-type function (or function symbol))
   (let ((run (%designated-run run)))
     (%check-read run nil)
     (%hub-add (bt:with-lock-held ((%run-lock run))
                 (or (%run-hub run)
                     (setf (%run-hub run) (%make-hub))))
-              function)))
+              function
+              (and commit t))))
 
 (defun ui-unwatch (token)
   (check-type token %watch)

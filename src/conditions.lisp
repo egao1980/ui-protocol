@@ -144,3 +144,23 @@
   (:report (lambda (c s)
              (format s "ui-protocol: nothing matched ~S within ~A second~:P"
                      (ui-error-spec c) (ui-error-seconds c)))))
+
+;;; ---- Views (slice UD; src/views.lisp) ----
+;;;
+;;; | Condition        | Readers                      | Restarts                   |
+;;; |------------------|------------------------------|----------------------------|
+;;; | ui-unknown-view  | ui-error-run, ui-error-view  | USE-VALUE (another view id)|
+;;; |   (a ui-error)   |                              |                            |
+;;;
+;;; Signalled by UI-VIEW-AWAY, UI-VIEW-BACK and UI-DETACH-VIEW for a view the
+;;; run does not have (never attached, or given up on). Inside the run a
+;;; refusal is data: UI-DELIVER answers with a result and UI-VIEW-LINK with
+;;; :DETACHED, neither signals.
+
+(define-condition ui-unknown-view (ui-error)
+  ((run :initarg :run :initform nil :reader ui-error-run)
+   (view :initarg :view :initform nil :reader ui-error-view))
+  (:report (lambda (c s)
+             (format s "ui-protocol: the run~@[ ~S~] has no view ~S"
+                     (and (ui-error-run c) (ui-run-name (ui-error-run c)))
+                     (ui-error-view c)))))
