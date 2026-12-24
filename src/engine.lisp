@@ -47,9 +47,28 @@
 ;;; a toolkit loop exits either way. RUN-UI calls BACKEND-STOP once on every
 ;;; exit path.
 
-(defun make-ui-run (program backend &key name (agent-access :read))
+;;; Slice UD (0.4.0): MAKE-UI-RUN also takes :COMMIT-HISTORY, :AWAY-TIMEOUT,
+;;; :OFFLINE-RULES and :EVENT-RULES, as RUN-UI does (src/run.lisp header), with
+;;; the same checks, in the calling thread. A driver or backend that plays
+;;; views calls the view functions of src/views.lisp on the UI thread
+;;; (UI-ATTACH-VIEW, UI-VIEW-AWAY, UI-VIEW-BACK, UI-DETACH-VIEW, UI-DELIVER,
+;;; UI-RESYNC) and hears of every link transition through
+;;; (backend-view-link backend run view link), whose default method does
+;;; nothing. (ui-run-commit run), any thread, is already the new number when
+;;; BACKEND-COMMIT is called, so a backend may call UI-RESYNC there to send
+;;; the commit to its views. The away timeout runs through BACKEND-SCHEDULE,
+;;; on the backend's clock. A run nobody attaches a view to, and a backend
+;;; that knows nothing of views, work as in 0.3.0.
+
+(defun make-ui-run (program backend &key name (agent-access :read)
+                                      (commit-history 32) away-timeout offline-rules
+                                      (event-rules (ui-event-rules)))
   (check-type backend ui-backend)
-  (%make-run program backend :name name :agent-access agent-access))
+  (%make-run program backend :name name :agent-access agent-access
+                             :view-options (%view-options :commit-history commit-history
+                                                          :away-timeout away-timeout
+                                                          :offline-rules offline-rules
+                                                          :event-rules event-rules)))
 
 (defun ui-run-start (run)
   (check-ui-thread run 'ui-run-start)

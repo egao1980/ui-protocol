@@ -36,6 +36,14 @@
 ;;; - Agent access (at the end of this file): BACKEND-PERFORM, BACKEND-WAIT
 ;;;   and BACKEND-CAPTURE, with default methods for the first two.
 
+;;; - Views (slice UD, 0.4.0): BACKEND-VIEW-LINK backend run view link, on the
+;;;   UI thread after each transition of a view's link, with the new link
+;;;   (:connected for attach and back, :away, :detached). It has a default
+;;;   method that does nothing: a backend written for 0.3.0 needs no change.
+;;;   A backend that carries views calls UI-DELIVER for their events and
+;;;   UI-RESYNC for what they need (src/views.lisp), on the UI thread; the
+;;;   run's commit number is already the new one in BACKEND-COMMIT.
+
 (defclass ui-backend () ()
   (:documentation "Where a ui-protocol run shows its tree: a toolkit, a webview, a recorder."))
 
@@ -118,6 +126,18 @@ blocks in UI-RUN-WAIT, which the queue wakes by itself. Never called with the
 run's lock held.")
   (:method (backend run)
     (declare (ignore backend run))
+    nil))
+
+;;; Views (slice UD; src/views.lisp): the one backend GF of the slice.
+
+(defgeneric backend-view-link (backend run view link)
+  (:documentation "UI thread, after each transition of a view of RUN: VIEW (its
+id) now has LINK, :CONNECTED (attached, or back), :AWAY or :DETACHED (closed on
+purpose, or given up on after the run's :AWAY-TIMEOUT: a backend hears of a
+timeout this way). Not called for a transition that changes nothing. Default:
+nothing, so a backend that knows nothing of views needs no method.")
+  (:method (backend run view link)
+    (declare (ignore backend run view link))
     nil))
 
 ;;; Agent access (slice UA; src/agent.lisp): what UI-ACT, UI-WAIT-FOR and

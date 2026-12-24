@@ -67,6 +67,51 @@
 ;;; UI-STEP, UI-FIRE, UI-ADVANCE and UI-SNAPSHOT are UI-thread operations:
 ;;; called from another thread they signal STACK-UI:UI-WRONG-THREAD.
 
+;;; Slice UD (0.4.0): MAKE-HEADLESS-UI also takes :COMMIT-HISTORY,
+;;; :AWAY-TIMEOUT, :OFFLINE-RULES and :EVENT-RULES, as STACK-UI:MAKE-UI-RUN
+;;; does. UI-ADVANCE moves the clock past an away timeout (the detach runs as
+;;; any scheduled thunk, and a UI-STEP follows it).
+;;;
+;;; Scripted views. A HEADLESS-VIEW is a view of a headless run played by the
+;;; test: it keeps its own tree from the frames it is sent, an outbox, and
+;;; the results it got. It uses only what ui-protocol exports, on the UI
+;;; thread and the virtual clock.
+;;; (make-headless-view run &key id class) -> view. Attaches
+;;;   (UI-ATTACH-VIEW) and takes the whole tree as its first frame.
+;;; (headless-view-id view) (headless-view-class view)
+;;; (headless-view-link view) -> the link as the view knows it; :DETACHED
+;;;   after a timeout too (BACKEND-VIEW-LINK tells it).
+;;; (headless-view-commit view) -> the commit the view has.
+;;; (headless-view-snapshot view) -> the view's own tree, in UI-SNAPSHOT's
+;;;   shape. A node keeps the key it had when the view was told of it.
+;;; (headless-view-frames view &key clear) -> the frames received, in order,
+;;;   (kind ops commit) each: :tree on attach; while connected one :ops frame
+;;;   per commit of the run (taken in BACKEND-COMMIT through UI-RESYNC; a
+;;;   run that keeps no commits answers :tree there); one frame on each
+;;;   return, also when it has no ops. An away view is sent nothing.
+;;; (headless-view-fire view key-path event &rest payload): an event on a node
+;;;   of the view's own tree (no such node, or a closed view: UI-ERROR). Its
+;;;   tree takes the reported value, as UI-FIRE's native state does (not for
+;;;   a blocked event). Connected: delivered at once (UI-DELIVER) with the
+;;;   next id and the view's commit; returns the run's result. Away: the
+;;;   run's offline rule (UI-OFFLINE-RULE, asked with the class and key path
+;;;   of the view's own node) decides: :queue puts the event in the outbox
+;;;   and returns (:id N :status :queued); :drop returns (:status :dropped);
+;;;   :block returns (:status :blocked); the last two take no id. It never
+;;;   runs the batch, and it computes no :submit payload.
+;;; (headless-view-outbox view) -> the queued events, in order.
+;;; (headless-view-drop view): the link drops (UI-VIEW-AWAY).
+;;; (headless-view-return view) -> the results of the outbox. The link is
+;;;   back (UI-VIEW-BACK); the view says which commit it has and takes the
+;;;   frame (UI-RESYNC); then it sends its outbox in order and empties it. A
+;;;   view the run gave up on meanwhile stays :DETACHED, takes no frame, and
+;;;   its outbox comes back refused, :detached.
+;;; (headless-view-resend view id) -> the result: sends the event with that
+;;;   id again, as it was sent (an id it never sent: UI-ERROR).
+;;; (headless-view-results view &key clear) -> the results of the events sent,
+;;;   in order, once each (a resend adds none).
+;;; (headless-view-close view): closed on purpose (UI-DETACH-VIEW).
+
 (defclass headless-backend (stack-ui:ui-backend)
   ((refuse :initarg :refuse :initform nil)
    (fail-ops :initarg :fail-ops :initform nil)
@@ -82,10 +127,12 @@
    (log :initform nil :accessor %log)
    (clock :initform 0 :accessor %clock)
    (timers :initform nil :accessor %timers)
-   (seq :initform 0 :accessor %seq))
+   (seq :initform 0 :accessor %seq)
+   (views :initform nil :accessor %views))
   (:documentation "A backend that records ops on a Lisp tree, with a virtual clock.
 NATIVE: handle -> (class props children-handles), 0 the app. TIMERS: (due seq
-token thunk) entries."))
+token thunk) entries. VIEWS: the scripted views (HEADLESS-VIEW) of its run that
+were not given up on, in the order made."))
 
 (defun %fresh-native ()
   (let ((table (make-hash-table)))
@@ -143,6 +190,14 @@ token thunk) entries."))
     (%log-op b :destroy handle)))
 
 (defmethod stack-ui:backend-commit ((b headless-backend))
+  ;; The run's commit number is already the new one: each connected view
+  ;; takes the commit as a frame, asking as a real view would (UI-RESYNC).
+  ;; A quit has no commit number of its own, so it sends nothing.
+  (let ((run (%backend-run b)))
+    (dolist (view (%views b))
+      (when (and (eq :connected (headless-view-link view))
+                 (< (headless-view-commit view) (stack-ui:ui-run-commit run)))
+        (%view-take-frame view (headless-view-commit view)))))
   nil)
 
 ;;; ---- lifecycle, threads, capabilities ----
@@ -217,9 +272,16 @@ token thunk) entries."))
       (error 'stack-ui:ui-error :message (format nil "~S is not a headless run" run)))
     b))
 
-(defun make-headless-ui (program &key backend name (agent-access :read))
-  (let ((run (stack-ui:make-ui-run program (or backend (make-instance 'headless-backend))
-                                   :name name :agent-access agent-access)))
+(defun make-headless-ui (program &rest options
+                         &key backend name agent-access
+                           commit-history away-timeout offline-rules event-rules)
+  (declare (ignore name agent-access commit-history away-timeout offline-rules event-rules))
+  ;; everything but :BACKEND is MAKE-UI-RUN's, with its defaults and checks
+  (let ((run (apply #'stack-ui:make-ui-run program
+                    (or backend (make-instance 'headless-backend))
+                    (loop for (key value) on options by #'cddr
+                          unless (eq key :backend)
+                            append (list key value)))))
     (stack-ui:ui-run-start run)
     run))
 
@@ -254,10 +316,10 @@ token thunk) entries."))
       (walk handle))
     (nreverse fields)))
 
-(defun %take-value (b handle event payload)
-  "Like a native control: HANDLE's native state takes the value EVENT reports
+(defun %table-take-value (table handle event payload)
+  "Like a native control: HANDLE's entry in TABLE takes the value EVENT reports
 (:change -> :value, checkbox :checked; :toggle -> :open; :select -> :active)."
-  (let ((entry (gethash handle (%native b))))
+  (let ((entry (gethash handle table)))
     (when (and entry payload)
       (let* ((prop (case event
                      (:change (if (%checkbox-class-p (first entry)) :checked :value))
@@ -265,6 +327,10 @@ token thunk) entries."))
                      (:select :active)))
              (cell (and prop (assoc prop (second entry)))))
         (when cell (setf (cdr cell) (first payload)))))))
+
+(defun %take-value (b handle event payload)
+  "The native state of B takes the value EVENT reports."
+  (%table-take-value (%native b) handle event payload))
 
 (defun ui-fire (run key-path event &rest payload)
   (stack-ui:check-ui-thread run 'ui-fire)
@@ -355,3 +421,204 @@ token thunk) entries."))
 
 (defun ui-quit-p (run)
   (eq (stack-ui:ui-run-state run) :done))
+
+;;; ---- scripted views (slice UD; ui-protocol src/views.lisp) ----
+;;;
+;;; A HEADLESS-VIEW plays a view of a headless run: a process that holds a
+;;; tree built from the frames it was sent, an outbox and the results it got.
+;;; It talks to the run only through what ui-protocol exports (UI-ATTACH-VIEW,
+;;; UI-VIEW-AWAY, UI-VIEW-BACK, UI-DETACH-VIEW, UI-RESYNC, UI-DELIVER,
+;;; UI-OFFLINE-RULE, UI-RUN-COMMIT, UI-HANDLE-KEY), on the UI thread.
+
+(defclass headless-view ()
+  ((run :initarg :run :reader %view-run)
+   (id :initarg :id :reader headless-view-id)
+   (class :initarg :class :reader headless-view-class)
+   (link :initform :connected :reader headless-view-link :accessor %view-link)
+   (commit :initform 0 :reader headless-view-commit :accessor %view-commit)
+   (tree :initform (%fresh-native) :accessor %view-tree)
+   (frames :initform nil :accessor %view-frames)
+   (outbox :initform nil :accessor %view-outbox)
+   (results :initform nil :accessor %view-results)
+   (sent :initform (make-hash-table) :reader %view-sent)
+   (next-id :initform 0 :accessor %view-next-id))
+  (:documentation "A scripted view of a headless run (MAKE-HEADLESS-VIEW). TREE:
+handle -> (class props children-handles key), 0 the app, built from the frames.
+FRAMES, OUTBOX, RESULTS: newest first. SENT: event id -> the event as sent."))
+
+(defmethod print-object ((view headless-view) stream)
+  (print-unreadable-object (view stream :type t)
+    (format stream "~S ~S commit ~D" (headless-view-id view) (headless-view-link view)
+            (headless-view-commit view))))
+
+(defun %view-apply (view ops)
+  "Apply OPS (the reconciler's format) to VIEW's own tree."
+  (let ((tree (%view-tree view))
+        (run (%view-run view)))
+    (labels ((forget (h)
+               (let ((entry (gethash h tree)))
+                 (when entry
+                   (remhash h tree)
+                   (mapc #'forget (third entry))))))
+      (dolist (op ops)
+        (destructuring-bind (kind &rest args) op
+          (ecase kind
+            (:create
+             (destructuring-bind (h class props) args
+               ;; the key travels with the node: the view keeps it for nodes
+               ;; the run removes while the view is away
+               (setf (gethash h tree)
+                     (list class (copy-alist props) '() (stack-ui:ui-handle-key run h)))))
+            (:set
+             (destructuring-bind (h prop value) args
+               (let* ((entry (gethash h tree))
+                      (cell (assoc prop (second entry))))
+                 (cond ((null entry))
+                       (cell (setf (cdr cell) value))
+                       (t (setf (second entry)
+                                (append (second entry) (list (cons prop value)))))))))
+            (:insert
+             (destructuring-bind (parent h index) args
+               (let ((entry (gethash parent tree)))
+                 (when entry
+                   (setf (third entry)
+                         (append (subseq (third entry) 0 (min index (length (third entry))))
+                                 (list h)
+                                 (nthcdr index (third entry))))))))
+            (:remove
+             (destructuring-bind (parent h) args
+               (let ((entry (gethash parent tree)))
+                 (when entry
+                   (setf (third entry) (remove h (third entry)))))))
+            (:destroy (forget (first args)))))))))
+
+(defun %view-take-frame (view commit)
+  "VIEW says it has COMMIT (NIL: nothing) and takes what the run answers as one
+frame (kind ops commit): the ops since, or the whole tree."
+  (multiple-value-bind (kind ops current) (stack-ui:ui-resync (%view-run view) commit)
+    (when (eq kind :tree)
+      (setf (%view-tree view) (%fresh-native)))
+    (%view-apply view ops)
+    (setf (%view-commit view) current)
+    (push (list kind ops current) (%view-frames view))))
+
+(defmethod stack-ui:backend-view-link :after ((b headless-backend) run view link)
+  ;; An :AFTER method, so a subclass with its own primary method still lets
+  ;; the scripted views hear of their link (a timeout, for one).
+  (declare (ignore run))
+  (dolist (v (%views b))
+    (when (equal view (headless-view-id v))
+      (setf (%view-link v) link)))
+  (when (eq link :detached)
+    (setf (%views b) (remove view (%views b) :key #'headless-view-id :test #'equal))))
+
+(defun make-headless-view (run &key id (class :full))
+  (stack-ui:check-ui-thread run 'make-headless-view)
+  (let* ((b (%backend-of run))
+         (id (stack-ui:ui-attach-view run :id id :class class))
+         ;; a live id that attaches again keeps the class it had
+         (class (getf (find id (stack-ui:ui-views run)
+                            :key (lambda (plist) (getf plist :id)) :test #'equal)
+                      :class))
+         (view (make-instance 'headless-view :run run :id id :class class)))
+    (setf (%views b) (append (%views b) (list view)))
+    (%view-take-frame view nil)
+    view))
+
+(defun headless-view-snapshot (view)
+  (let ((tree (%view-tree view)))
+    (labels ((snap (h)
+               (let ((entry (gethash h tree)))
+                 (list (first entry) (fourth entry) (copy-alist (second entry))
+                       (mapcar #'snap (third entry))))))
+      (mapcar #'snap (third (gethash 0 tree))))))
+
+(defun headless-view-frames (view &key clear)
+  (prog1 (reverse (%view-frames view))
+    (when clear (setf (%view-frames view) nil))))
+
+(defun headless-view-outbox (view)
+  (reverse (%view-outbox view)))
+
+(defun headless-view-results (view &key clear)
+  (prog1 (reverse (%view-results view))
+    (when clear (setf (%view-results view) nil))))
+
+(defun %view-handle (view key-path)
+  "The handle at KEY-PATH in VIEW's own tree, or NIL."
+  (let ((tree (%view-tree view))
+        (handle 0))
+    (dolist (key key-path (and key-path handle))
+      (setf handle (find key (third (gethash handle tree))
+                         :key (lambda (h) (fourth (gethash h tree))) :test #'equal))
+      (unless handle (return nil)))))
+
+(defun %view-record (view events results)
+  "EVENTS were sent and got RESULTS: remember both, once per id."
+  (loop for event in events
+        for result in results
+        for id = (getf event :id)
+        unless (gethash id (%view-sent view))
+          do (setf (gethash id (%view-sent view)) event)
+             (push result (%view-results view))))
+
+(defun headless-view-fire (view key-path event &rest payload)
+  (let ((run (%view-run view)))
+    (stack-ui:check-ui-thread run 'headless-view-fire)
+    (when (eq :detached (headless-view-link view))
+      (error 'stack-ui:ui-error
+             :message (format nil "the view ~S is closed" (headless-view-id view))))
+    (let* ((tree (%view-tree view))
+           (handle (or (%view-handle view key-path)
+                       (error 'stack-ui:ui-error
+                              :message (format nil "the view ~S has no node at ~S"
+                                               (headless-view-id view) key-path))))
+           (class (first (gethash handle tree))))
+      (flet ((take-value ()
+               ;; like a native control: the view's own tree takes the value
+               (%table-take-value tree handle event payload))
+             (make-event ()
+               (list :id (incf (%view-next-id view)) :commit (headless-view-commit view)
+                     :handle handle :event event :payload payload)))
+        (if (eq :connected (headless-view-link view))
+            (let* ((events (progn (take-value) (list (make-event))))
+                   (results (stack-ui:ui-deliver run (headless-view-id view) events)))
+              (%view-record view events results)
+              (first results))
+            ;; away: the view applies the run's offline rule itself
+            (ecase (stack-ui:ui-offline-rule run class key-path event)
+              (:queue (take-value)
+                      (let ((queued (make-event)))
+                        (push queued (%view-outbox view))
+                        (list :id (getf queued :id) :status :queued)))
+              (:drop (take-value)
+                     (list :status :dropped))
+              (:block (list :status :blocked))))))))
+
+(defun headless-view-drop (view)
+  (stack-ui:ui-view-away (%view-run view) (headless-view-id view)))
+
+(defun headless-view-return (view)
+  (let ((run (%view-run view))
+        (id (headless-view-id view)))
+    (stack-ui:check-ui-thread run 'headless-view-return)
+    ;; a view the run gave up on meanwhile stays detached: its outbox is
+    ;; still sent, and comes back refused
+    (unless (eq :detached (headless-view-link view))
+      (stack-ui:ui-view-back run id)
+      (%view-take-frame view (headless-view-commit view)))
+    (let* ((events (headless-view-outbox view))
+           (results (and events (stack-ui:ui-deliver run id events))))
+      (setf (%view-outbox view) nil)
+      (%view-record view events results)
+      results)))
+
+(defun headless-view-resend (view id)
+  (let ((event (or (gethash id (%view-sent view))
+                   (error 'stack-ui:ui-error
+                          :message (format nil "the view ~S sent no event ~S"
+                                           (headless-view-id view) id)))))
+    (first (stack-ui:ui-deliver (%view-run view) (headless-view-id view) (list event)))))
+
+(defun headless-view-close (view)
+  (stack-ui:ui-detach-view (%view-run view) (headless-view-id view)))

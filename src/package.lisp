@@ -14,7 +14,7 @@
    ;; commands (plus the keyword :quit)
    #:tick #:batch #:task #:effect #:focus #:clipboard-write #:clipboard-read
    ;; subscriptions
-   #:every #:app-event #:shortcut
+   #:every #:app-event #:shortcut #:view-event
    ;; run
    #:run-ui #:*ui* #:*ui-backend*
    #:ui-run #:ui-run-program #:ui-run-backend
@@ -67,16 +67,25 @@
    #:agent-access-policy #:ui-path-string
    #:ui-capture #:backend-capture
    #:*ui-event-origin* #:*ui-agent*
+   ;; views, commits and the outbox (slice UD; brief: "UD contract")
+   #:ui-run-commit #:ui-resync
+   #:ui-attach-view #:ui-view-away #:ui-view-back #:ui-detach-view
+   #:ui-view-link #:ui-views #:backend-view-link
+   #:ui-deliver #:*ui-event-view*
+   #:ui-event-rules #:ui-run-event-rules
+   #:ui-offline-rule #:ui-run-offline-rules
+   #:ui-run-away-timeout
    ;; conditions
    #:ui-error #:ui-tree-error #:ui-duplicate-key #:ui-unsupported-node
    #:ui-update-error #:ui-view-error #:ui-backend-error #:ui-wrong-thread
    #:ui-not-main-thread #:ui-no-backend
    #:ui-not-actionable #:ui-action-needs-approval #:ui-wait-timeout
+   #:ui-unknown-view
    #:ui-error-message #:ui-error-node #:ui-error-reason #:ui-error-key-path #:ui-error-key
    #:ui-error-backend #:ui-error-program #:ui-error-ui-message #:ui-error-model
    #:ui-error-cause #:ui-error-operation #:ui-error-thread #:ui-error-expected
    #:ui-error-action #:ui-error-payload #:ui-error-decision #:ui-error-run
-   #:ui-error-spec #:ui-error-seconds
+   #:ui-error-spec #:ui-error-seconds #:ui-error-view
    ;; restarts (CLHS CONTINUE and USE-VALUE are used as they are)
    #:use-positions #:use-placeholder #:skip-node #:retry-message #:skip-message
    #:retry-view #:use-previous-view #:abort-run #:run-on-main-thread

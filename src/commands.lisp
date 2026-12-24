@@ -82,6 +82,17 @@
 ;;; payload); (ui-dispatch run 0 :shortcut chord) delivers m of every active
 ;;; (:shortcut CHORD m) as it is.
 
+;;; Slice UD (0.4.0):
+;;; (view-event message)          -> (:view-event message). For each transition
+;;;     of a view's link from then on (src/views.lisp) the run queues
+;;;     (append (ensure-list message) (list kind view class)) as an ordinary
+;;;     message: KIND :attach, :away, :back or :detach, VIEW the view's id,
+;;;     CLASS its class. A transition that changes nothing is silent. The
+;;;     subscription is the run's own: no backend call starts or stops it.
+;;; *UI-EVENT-VIEW* is NIL while UI-UPDATE handles such a report, and the
+;;; cancel form of a pending request, (append (ensure-list handler)
+;;; '(:cancelled :detached)), queued when the last view is given up on.
+
 (defgeneric ui-init (program)
   (:documentation "-> (values model command)."))
 
@@ -149,3 +160,6 @@
 
 (defun shortcut (chord message)
   (list :shortcut (canvas:key-chord chord) message))
+
+(defun view-event (message)
+  (list :view-event message))
