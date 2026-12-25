@@ -29,6 +29,15 @@
 ;;; of 20 on a list of 5000 (COLLECTION, :ON-RANGE). A script step
 ;;; (:fire key-path :range offset count) is (:act key-path :range (offset
 ;;; count)) for an agent.
+;;;
+;;; Slice UN (0.8.0): two programs reached by name and listed by neither
+;;; (gallery-names) nor (gallery-names :all t): :vocabulary (the leaves, the
+;;; containers, a popover, a context menu, the field states) and :selection
+;;; (a listbox, a lazy tree and a combobox on one model, with a drag from the
+;;; list to the tree). For an agent a step (:fire menu-path :open node-path)
+;;; is (:act node-path :menu), and :search is an action; a :drop stays a
+;;; :fire (the agent's :drop names its source by key path, an event carries
+;;; the payload).
 
 (defun put (plist key value)
   "A copy of PLIST with KEY set to VALUE."
@@ -320,6 +329,137 @@
 
 ;;; ---- the table ----
 
+;;; ---- vocabulary (slice UN): the leaves, the containers, a popover, a
+;;; context menu, the field states ----
+
+(defclass vocabulary () ())
+
+(defmethod ui-init ((p vocabulary))
+  (values (list :volume 3 :dark nil :size "s" :split 30 :tip t :docs 0 :menu nil) nil))
+
+(defmethod ui-update ((p vocabulary) model message)
+  (values (if (consp message)
+              (case (first message)
+                (:volume (put model :volume (second message)))
+                (:dark (put model :dark (second message)))
+                (:size (put model :size (second message)))
+                (:split (put model :split (second message)))
+                ;; the context menu was opened on a node: its key path
+                (:opened (put model :menu (car (last (second message)))))
+                (t model))
+              (case message
+                (:docs (put model :docs (1+ (getf model :docs))))
+                (:close-tip (put model :tip nil))
+                (:mute (put model :volume 0))
+                (t model)))
+          nil))
+
+(defmethod ui-view ((p vocabulary) model)
+  (let ((volume (getf model :volume)))
+    (window
+     (list (heading "Vocabulary" :level 1 :key "title")
+           (toolbar (list (link "Docs" :href "https://example.org/docs" :on-click :docs
+                                       :key "docs")
+                          (button "Info" :context-menu "ctx" :tooltip "More about this page"
+                                         :key "info")
+                          (icon "save" :label "Saved" :key "saved"))
+                    :label "Tools" :key "tools")
+           (separator :key "rule")
+           (progress :value volume :max 10 :label "Volume" :key "level")
+           (image "logo.png" :alt "Logo" :width 32 :height 32 :key "logo")
+           (item-list (list (text "Leaves" :key "leaves") (text "Containers" :key "containers"))
+                      :key "parts")
+           (scroll (list (text "Line 1" :key "l1") (text "Line 2" :key "l2"))
+                   :label "Log" :key "log")
+           (split (list (stack (list (slider "volume" :label "Volume" :value volume
+                                                      :min 0 :max 10 :step 1
+                                                      :on-change :volume :key "volume")
+                                     (switch "dark" :label "Dark" :checked (getf model :dark)
+                                       :on-change :dark :key "dark")
+                                     (radio-group "size" '(("s" . "Small") ("l" . "Large"))
+                                                  :legend "Size" :value (getf model :size)
+                                                  :on-change :size :key "size"))
+                               :key "controls")
+                        ;; the field states: read-only, an error, busy
+                        (stack (list (text-input "owner" :label "Owner" :value "Ada"
+                                                         :read-only t
+                                                         :description "Set by the account"
+                                                         :key "owner")
+                                     (text-input "code" :label "Code" :value "x"
+                                                        :error "Too short" :key "code")
+                                     (button "Save" :busy t :key "save"))
+                               :key "fields"))
+                  :position (getf model :split) :on-change :split :key "panes")
+           (status-bar (list (text (format nil "docs=~D menu=~A" (getf model :docs)
+                                           (or (getf model :menu) "none"))
+                                   :key "status"))
+                       :key "foot")
+           (and (getf model :tip)
+                (popover (list (text "Right-click Info for its menu." :key "text"))
+                         :anchor "tools" :on-close :close-tip :key "tip"))
+           (menu "Info" (list (menu-item "Mute" :on-click :mute :key "mute"))
+                 :on-open :opened :key "ctx"))
+     :key "main" :title "Vocabulary")))
+
+;;; ---- selection (slice UN): a listbox, a lazy tree and a combobox on one
+;;; model, with a drag from the list to the tree ----
+
+(defparameter +fruit+ '("apple" "apricot" "banana" "cherry"))
+
+(defclass selection () ())
+
+(defmethod ui-init ((p selection))
+  (values (list :picked '("b") :open nil :loaded nil :folder nil :query "" :fruit nil
+                :filed nil)
+          nil))
+
+(defmethod ui-update ((p selection) model message)
+  (values (if (consp message)
+              (case (first message)
+                (:picked (put model :picked (second message)))
+                (:folder (put model :folder (second message)))
+                (:toggled (put model :open (second message)))
+                ;; a view asks for the item's rows: they are loaded now
+                (:kids (put model :loaded t))
+                (:search (put model :query (second message)))
+                (:fruit (put model :fruit (second message)))
+                ;; (:filed FOLDER (:file KEY) POSITION CHILD-KEY)
+                (:filed (put model :filed (list (second (third message)) (second message))))
+                (t model))
+              model)
+          nil))
+
+(defmethod ui-view ((p selection) model)
+  (let ((query (getf model :query))
+        (filed (getf model :filed)))
+    (window
+     (list (listbox (loop for (key label) in '(("a" "a.txt") ("b" "b.txt") ("c" "c.txt"))
+                          collect (option label :key key :drag (list :file key)))
+                    :label "Files" :selection-mode :multiple
+                    :selected (getf model :picked) :on-select :picked :key "files")
+           (tree (list ;; lazy: its rows come when a view asks for them
+                  (tree-item "Inbox"
+                             (and (getf model :loaded)
+                                  (list (tree-item "Mail 1" nil :key "mail-1")
+                                        (tree-item "Mail 2" nil :key "mail-2")))
+                             :total (and (getf model :loaded) 2)
+                             :expanded (getf model :open)
+                             :on-toggle :toggled :on-range :kids :key "inbox")
+                  (tree-item "Archive" nil :on-drop '(:filed "archive") :key "archive"))
+                 :label "Folders" :selected (getf model :folder) :on-select :folder
+                 :key "folders")
+           (combobox "fruit"
+                     (loop for name in +fruit+
+                           when (eql 0 (search query name))
+                             collect (option (string-capitalize name) :key name))
+                     :label "Fruit" :value (getf model :fruit) :text query
+                     :on-search :search :on-change :fruit :key "fruit")
+           (text (if filed
+                     (format nil "filed ~A in ~A" (first filed) (second filed))
+                     "nothing filed")
+                 :key "status"))
+     :key "main" :title "Selection")))
+
 (defparameter *gallery*
   '((:counter counter
      ((:fire ("main" "dec") :click)
@@ -420,18 +560,56 @@
   "The programs added after 0.5.0: (gallery-names) leaves them out, so a
 published probe that iterates it meets no node class it does not know.")
 
-(defparameter +un-names+ '(:vocabulary :selection)
-  "The programs slice UN (0.8.0) adds, by name: GALLERY-PROGRAM, GALLERY-SCRIPT,
-GALLERY-CHECKS and GALLERY-AGENT-SCRIPT take them. Whether (gallery-names :all
-t) lists them is open: the brief says so, a sealed test of 0.6.0 expects the
-eight names it has (.team-solve/task.md, \"Conflict\").")
+(defparameter *un-gallery*
+  '((:vocabulary vocabulary
+                 ((:fire ("main" "tools" "docs") :click)
+                  (:fire ("main" "panes" "controls" "volume") :change 7)
+                  (:fire ("main" "panes" "controls" "dark") :change t)
+                  (:fire ("main" "panes" "controls" "size") :change "l")
+                  (:fire ("main" "panes") :change 55)
+                  (:fire ("main" "tip") :close)
+                  (:fire ("main" "ctx") :open ("main" "tools" "info"))
+                  (:fire ("main" "ctx" "mute") :click))
+                 ((:prop ("main" "panes" "controls" "volume") :value 0)
+                  (:prop ("main" "level") :value 0)
+                  (:prop ("main" "panes" "controls" "dark") :checked t)
+                  (:prop ("main" "panes" "controls" "size") :value "l")
+                  (:prop ("main" "panes") :position 55)
+                  (:absent ("main" "tip"))
+                  (:prop ("main" "foot" "status") :string "docs=1 menu=info")
+                  (:prop ("main" "panes" "fields" "owner") :read-only t)
+                  (:prop ("main" "panes" "fields" "code") :error "Too short")
+                  (:prop ("main" "panes" "fields" "save") :busy t)
+                  (:quit-p nil)))
+    (:selection selection
+                ((:fire ("main" "files") :select ("a" "c"))
+                 (:fire ("main" "folders" "inbox") :toggle t)
+                 (:fire ("main" "folders" "inbox") :range 0 20)
+                 (:fire ("main" "folders") :select (("inbox" "mail-1")))
+                 (:fire ("main" "fruit") :search "ap")
+                 (:fire ("main" "fruit") :change "apricot")
+                 (:fire ("main" "folders" "archive") :drop (:file "a") :on nil))
+                ((:prop ("main" "files") :selected ("a" "c"))
+                 (:prop ("main" "folders" "inbox") :expanded t)
+                 (:prop ("main" "folders" "inbox") :total 2)
+                 (:children ("main" "folders" "inbox") ("mail-1" "mail-2"))
+                 (:prop ("main" "folders") :selected (("inbox" "mail-1")))
+                 (:prop ("main" "fruit") :value "apricot")
+                 (:prop ("main" "fruit") :text "ap")
+                 (:children ("main" "fruit") ("apple" "apricot"))
+                 (:prop ("main" "status") :string "filed a in archive")
+                 (:quit-p nil))))
+  "(name class script checks) per program of slice UN (0.8.0): reached by name
+(GALLERY-PROGRAM, GALLERY-SCRIPT, GALLERY-CHECKS, GALLERY-AGENT-SCRIPT) and
+listed by neither (gallery-names) nor (gallery-names :all t). The brief leaves
+the listing to the owner: a sealed test of 0.6.0 pins (gallery-names :all t)
+to its eight names, and published backend probes iterate (gallery-names).")
 
 (defun %entry (name)
-  (when (member name +un-names+)
-    ;; the skeleton of slice UN: the two programs are named, not written
-    (error "ui-protocol 0.8.0 (slice UN) is not built yet: the gallery program ~S" name))
   (or (assoc name *gallery*)
-      (error "no gallery program named ~S (one of ~S)" name (gallery-names :all t))))
+      (assoc name *un-gallery*)
+      (error "no gallery program named ~S (one of ~S, or of ~S)" name
+             (gallery-names :all t) (mapcar #'first *un-gallery*))))
 
 (defun gallery-names (&key all)
   "The program names, in order. Without ALL, the names of 0.5.0: what a
@@ -454,11 +632,13 @@ added."
   (if (and (eq (first step) :fire) (second step))
       (destructuring-bind (key-path event &rest payload) (rest step)
         (cond ((member event '(:click :change :toggle :select :sort :page :activate
-                               :submit :choose :cancel :close))
+                               :search :submit :choose :cancel :close))
                (list* :act key-path event payload))
               ((eq event :button) (list* :act key-path :dismiss payload))
               ;; the two numbers of a range request are the action's one value
               ((eq event :range) (list :act key-path :range payload))
+              ;; a context menu opened on a node is that node's :menu action
+              ((eq event :open) (list :act (first payload) :menu))
               (t step)))
       step))
 

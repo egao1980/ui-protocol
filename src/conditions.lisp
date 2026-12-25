@@ -119,6 +119,14 @@
 ;;; check (NIL when the check was not reached). UI-ACTION-NEEDS-APPROVAL is
 ;;; signalled with SIGNAL in the calling thread: no handler taking APPROVE
 ;;; means the action is refused.
+;;;
+;;; Slice UN (0.8.0) adds no condition. UI-NOT-ACTIONABLE has two more
+;;; reasons: :selection (the selection rules refused a :select) and
+;;; :not-draggable (the source of a :drop is not mounted or has no :DRAG).
+;;; UI-TREE-ERROR has the reasons :tooltip :context-menu :drag :dismiss :kind
+;;; :selection-mode :selected :initial :row (src/nodes.lisp,
+;;; src/vocabulary.lisp). Inside the run a refusal stays data: a view's event
+;;; is refused with the reason :selection or :drop.
 
 (define-condition ui-not-actionable (ui-error)
   ((run :initarg :run :initform nil :reader ui-error-run)

@@ -533,15 +533,18 @@ explanation proof). The result is 0.4.0's; the explanation is what UI-EXPLAIN
 gives for it. Slice UV: the handle names a node of the view's own tree (its
 mirror, under its root). A node that is mounted but not there is assumed
 (:outside ID); for a node that is, the run's :VIEW-ACCESS policy is asked, and
-anything but a permit is assumed (:denied ID). The rules refuse on both."
+anything but a permit is assumed (:denied ID). The rules refuse on both.
+Slice UN: a :drop may carry :SOURCE, the handle of the node dragged; an event
+on a view-owned prop is applied with or without a handler."
   (destructuring-bind (&key id commit handle ((:event name)) payload queued
-                         ((:saw saw) nil saw-p))
+                         ((:saw saw) nil saw-p) source)
       event
     (check-type id (satisfies stack-logic:logic-constant-p))
     (check-type commit (or null integer))
     (check-type handle integer)
     (check-type name (and symbol (not null)))
     (check-type payload list)
+    (check-type source (or null integer))
     (let* ((view-id (%view-id view))
            (principal (%view-principal view))
            (holds (%view-holds-p run view handle))
@@ -549,6 +552,7 @@ anything but a permit is assumed (:denied ID). The rules refuse on both."
       (multiple-value-bind (facts target)
           (apply #'%event-facts run view-id id handle name (or commit (%run-commit run))
                  payload :author (second principal) :queued queued :mirror mirror
+                 :source source
                  (and saw-p (list :saw saw)))
         (setf facts (append facts (%sender-facts run view id handle name holds)))
         (multiple-value-bind (reason rank facts)
@@ -575,7 +579,10 @@ anything but a permit is assumed (:denied ID). The rules refuse on both."
                   ;; ticket of BACKEND-PERFORM is not the view's)
                   ((let ((*%view* view-id)
                          (*%ticket* nil))
-                     (apply #'ui-dispatch run handle name payload))
+                     (multiple-value-bind (message kind)
+                         (apply #'ui-dispatch run handle name payload)
+                       ;; :state: a view-owned prop changed, message or not
+                       (or message (eq kind :state))))
                    (let ((result (list :id id :status :applied)))
                      (values result (append result (list :text "applied")) nil)))
                   ;; let through by the rules, dropped by UI-DISPATCH all the same
@@ -679,6 +686,19 @@ the end, an entry with no state removes its key path."
                (setf record (remove (car entry) record :key #'car :test #'equal)))
               (cell (setf (car cell) entry))
               (t (setf record (append record (list entry)))))))))
+
+(defun %owned-write (run view key-path prop value)
+  "UI thread, slice UN: VIEW (a view id, or :DISPLAY) now shows VALUE for the
+view-owned PROP of the node at KEY-PATH. The run writes that key of the node's
+entry in VIEW's restoration record itself and keeps the entry's other keys: a
+read and a report of the merged entry, so UL's rule that a report replaces an
+entry whole stands for views."
+  (let* ((table (%run-restoration run))
+         (record (gethash view table))
+         (state (copy-list (cdr (assoc key-path record :test #'equal)))))
+    (setf (getf state prop) value)
+    (setf (gethash view table)
+          (%restoration-merge record (list (cons (copy-list key-path) state))))))
 
 (defun %restoration-table (records)
   "The :RESTORATION option of a run, an alist (view . record), checked as a

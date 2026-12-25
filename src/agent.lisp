@@ -129,31 +129,54 @@ role of its own is a :GROUP.")
                                      collect `(defmethod node-role ((node ,class))
                                                 ,role))))))
   (define-roles
-    (:window window)
-    (:dialog dialog file-chooser)
+      (:window window)
+      (:dialog dialog file-chooser popover)
     (:alert alert)
     (:button tray button canvas:submit-button)
     (:menubar menu-bar)
     (:menu menu)
-    (:menuitem menu-item)
-    (:separator menu-separator)
+    (:separator menu-separator canvas:separator)
     (:textbox canvas:text-input canvas:textarea canvas:date-input)
     (:spinbutton canvas:number-input)
     (:checkbox canvas:checkbox)
-    (:combobox canvas:select-input)
+    (:combobox canvas:select-input combobox)
     (:tablist canvas:tabs)
     (:table canvas:table)
     (:form canvas:form)
-    (:list canvas:kv-list)
-    (:status canvas:badge)
+    (:list canvas:kv-list canvas:item-list)
+    (:status canvas:badge canvas:status-bar)
     (:code canvas:code-block)
     (:text text)
-    (:image canvas:chart drawing-view)))
+    (:image canvas:chart drawing-view canvas:image canvas:icon)
+    ;; slice UN
+    (:heading canvas:heading)
+    (:progressbar canvas:progress)
+    (:link canvas:link)
+    (:toolbar canvas:toolbar)
+    (:slider canvas:slider)
+    (:switch canvas:switch)
+    (:radiogroup canvas:radio-group)
+    (:option option)
+    (:listbox listbox)
+    (:tree tree)
+    (:treeitem tree-item)))
+
+(defparameter +menu-item-roles+
+  '((:radio . :menuitemradio) (:check . :menuitemcheckbox))
+  "Slice UN: a menu-item's :KIND -> its role; :menuitem for the rest.")
+
+(defmethod node-role ((node menu-item))
+  (or (cdr (assoc (%ext-prop node :kind) +menu-item-roles+))
+      :menuitem))
 
 ;;; ---- Names ----
 
 (defun %non-empty (value)
   (and (stringp value) (plusp (length value)) value))
+
+(defun %label (node)
+  "The LABEL slot of one of slice UN's own classes."
+  (slot-value node 'label))
 
 (defun %written-a11y (node)
   (and (typep node 'ui-node) (node-a11y node)))
@@ -161,13 +184,16 @@ role of its own is a :GROUP.")
 (defgeneric node-name (node)
   (:documentation "The accessible name of NODE, a non-empty string, or NIL: its
 :A11Y :LABEL, else what its class shows as a name (label, title, summary,
-legend, caption, tooltip, text).")
+legend, caption, alt, text), else (slice UN) its :TOOLTIP when that is a
+string.")
   (:method (node)
     (declare (ignore node))
     nil)
   (:method :around (node)
     (or (%non-empty (getf (%written-a11y node) :label))
-        (%non-empty (call-next-method)))))
+        (%non-empty (call-next-method))
+        (let ((tooltip (%ext-prop node :tooltip)))
+          (and (stringp tooltip) (%non-empty tooltip))))))
 
 (macrolet ((define-names (&rest table)
              `(progn
@@ -176,8 +202,8 @@ legend, caption, tooltip, text).")
                                      collect `(defmethod node-name ((node ,class))
                                                 (,reader node)))))))
   (define-names
-    (button-label button)
-    (canvas:submit-label canvas:submit-button)
+      (button-label button)
+      (canvas:submit-label canvas:submit-button)
     (menu-label menu)
     (menu-item-label menu-item)
     (canvas:input-label canvas:input-component)
@@ -191,7 +217,21 @@ legend, caption, tooltip, text).")
     (canvas:table-caption canvas:table)
     (tray-tooltip tray)
     (text-string text)
-    (canvas:badge-text canvas:badge)))
+    (canvas:badge-text canvas:badge)
+    ;; slice UN
+    (canvas:heading-text canvas:heading)
+    (canvas:progress-label canvas:progress)
+    (canvas:image-alt canvas:image)
+    (canvas:icon-label canvas:icon)
+    (canvas:link-label canvas:link)
+    (canvas:toolbar-label canvas:toolbar)
+    (canvas:scroll-label canvas:scroll)
+    (%label option listbox tree tree-item combobox)))
+
+(defmethod node-name ((node canvas:radio-group))
+  ;; its legend is what it shows as a name
+  (or (%non-empty (canvas:radio-group-legend node))
+      (canvas:input-label node)))
 
 (defmethod node-name ((node alert))
   (or (%non-empty (alert-title node)) (alert-text node)))
@@ -199,12 +239,13 @@ legend, caption, tooltip, text).")
 ;;; ---- Actions ----
 
 (defparameter +agent-actions+
-  '(:click :change :toggle :select :sort :page :activate :range :submit :choose :cancel
-    :dismiss :close :focus)
-  "The agent actions, in the order NODE-ACTIONS lists them.")
+  '(:click :change :toggle :select :sort :page :activate :range :search :drop :menu
+    :submit :choose :cancel :dismiss :close :focus)
+  "The agent actions, in the order NODE-ACTIONS lists them (slice UN: :search,
+:drop, :menu).")
 
 (defparameter +valued-actions+
-  '(:change :toggle :select :sort :page :activate :choose :dismiss)
+  '(:change :toggle :select :sort :page :activate :search :choose :dismiss)
   "The actions whose payload is (VALUE).")
 
 (defgeneric %focusable-p (node)
@@ -220,15 +261,20 @@ legend, caption, tooltip, text).")
   (define-focusable button canvas:submit-button canvas:text-input canvas:textarea
     canvas:number-input canvas:date-input canvas:checkbox canvas:select-input))
 
-(defun %actions (node sole-window)
+(defun %actions (node sole-window &optional menu)
   "The actions NODE's handlers and class give, whatever its enabled, visible and
-hidden state. SOLE-WINDOW: closing NODE quits the run, so it takes :CLOSE."
+hidden state. SOLE-WINDOW: closing NODE quits the run, so it takes :CLOSE.
+MENU: its :CONTEXT-MENU names a mounted menu, so it takes :MENU. Slice UN: the
+action of a view-owned prop is offered without a handler; a window's :on-drop
+is the platform's file drop and no action."
   (loop for action in +agent-actions+
         when (case action
                (:dismiss (and (typep node 'alert) (some #'cdr (alert-buttons node))))
                (:focus (%focusable-p node))
                (:close (or (node-handler node :close) sole-window))
-               (t (node-handler node action)))
+               (:menu menu)
+               (:drop (and (not (typep node 'window)) (node-handler node :drop)))
+               (t (or (node-handler node action) (%owned-prop node action))))
           collect action))
 
 (defgeneric node-actions (node)
@@ -281,14 +327,28 @@ it, root first; NIL when nothing is mounted there."
   (remove-if (lambda (child) (getf (%mnode-a11y child) :hidden))
              (mnode-children mnode)))
 
+(defun %context-menu (mirror mnode)
+  "Slice UN: the mounted MENU that MNODE's :CONTEXT-MENU names, a direct child
+of MNODE's window whose key it is, or NIL."
+  (let ((key (cdr (assoc :context-menu (mnode-props mnode)))))
+    (and key
+         (let ((root (loop for m = mnode then (%mirror-node mirror (mnode-parent m))
+                           while m
+                           when (eql 0 (mnode-parent m)) return m)))
+           (and root
+                (find-if (lambda (m)
+                           (and (typep (mnode-node m) 'menu) (equal key (mnode-key m))))
+                         (mnode-children root)))))))
+
 (defun %actions-now (mirror mnode off)
   "MNODE's actions right now. OFF: an ancestor is disabled or invisible."
   (let ((node (mnode-node mnode)))
     (and (not off)
          (%mnode-on-p mirror mnode)
          (not (getf (%mnode-a11y mnode) :hidden))
-         (%actions node (and (typep node 'window)
-                             (%only-window-root-p mirror mnode))))))
+         (%actions node
+                   (and (typep node 'window) (%only-window-root-p mirror mnode))
+                   (and (%context-menu mirror mnode) t)))))
 
 (defun %merged-names (mnode)
   "The names of the agent nodes below MNODE, in tree order."
@@ -344,9 +404,11 @@ it, root first; NIL when nothing is mounted there."
           (%validity-state get)))
 
 (defmethod %node-state ((node canvas:checkbox) get secret)
+  ;; slice UN: :mixed stays :mixed; a SWITCH is a checkbox here
   (declare (ignore secret))
-  (%present :checked (and (funcall get :checked) t)
-            :error (funcall get :error)))
+  (let ((checked (funcall get :checked)))
+    (%present :checked (if (eq checked :mixed) :mixed (and checked t))
+              :error (funcall get :error))))
 
 (defmethod %node-state ((node menu-item) get secret)
   (declare (ignore secret))
@@ -378,7 +440,10 @@ it, root first; NIL when nothing is mounted there."
   (declare (ignore secret))
   (%present :columns (funcall get :columns) :rows (funcall get :rows)
             :sort (funcall get :sort) :page (funcall get :page)
-            :page-count (funcall get :page-count)))
+            :page-count (funcall get :page-count)
+            ;; slice UN: the selection model, when the table has it
+            :selection-mode (funcall get :selection-mode)
+            :selected (funcall get :selected)))
 
 (defmethod %node-state ((node file-chooser) get secret)
   (declare (ignore secret))
@@ -392,25 +457,140 @@ it, root first; NIL when nothing is mounted there."
             :offset (funcall get :offset)
             :indices (funcall get :indices)))
 
+;;; Slice UN.
+
+(defmethod %node-state ((node canvas:switch) get secret)
+  (declare (ignore secret))
+  (%present :checked (and (funcall get :checked) t)
+            :error (funcall get :error)))
+
+(defmethod %node-state ((node canvas:heading) get secret)
+  (declare (ignore secret))
+  (%present :level (funcall get :level)))
+
+(defmethod %node-state ((node canvas:progress) get secret)
+  (declare (ignore secret))
+  (%present :value (funcall get :value) :max (funcall get :max)))
+
+(defmethod %node-state ((node canvas:link) get secret)
+  (declare (ignore secret))
+  (%present :href (funcall get :href)))
+
+(defmethod %node-state ((node canvas:split) get secret)
+  (declare (ignore secret))
+  (%present :position (funcall get :position)))
+
+(defmethod %node-state ((node canvas:slider) get secret)
+  (append (%value-state get secret)
+          (%present :min (funcall get :min) :max (funcall get :max)
+                    :step (funcall get :step))
+          (%validity-state get)))
+
+(defmethod %node-state ((node canvas:radio-group) get secret)
+  (append (%value-state get secret)
+          (%present :options (funcall get :options))
+          (%validity-state get)))
+
+(defmethod %node-state ((node popover) get secret)
+  (declare (ignore secret))
+  (%present :anchor (funcall get :anchor)))
+
+(defun %selection-state (get)
+  (%present :selection-mode (funcall get :selection-mode)
+            :selected (funcall get :selected)))
+
+(defmethod %node-state ((node listbox) get secret)
+  (declare (ignore secret))
+  (append (call-next-method) (%selection-state get)))
+
+(defmethod %node-state ((node tree) get secret)
+  (declare (ignore secret))
+  (append (call-next-method) (%selection-state get)))
+
+(defmethod %node-state ((node tree-item) get secret)
+  ;; a leaf (a total of 0) is no window on anything and has no :expanded
+  (declare (ignore secret))
+  (unless (eql 0 (funcall get :total))
+    (append (call-next-method)
+            (list :expanded (and (funcall get :expanded) t)))))
+
+(defmethod %node-state ((node combobox) get secret)
+  (append (%value-state get secret)
+          (%present :text (funcall get :text))
+          (call-next-method)
+          (%validity-state get)))
+
+(defvar *%record* nil
+  "The display's restoration record while an agent tree is read (%READ-TREE):
+where the value of a view-owned prop is.")
+
+(defun %shown-prop (mirror mnode prop record)
+  "MNODE's value of PROP as a view whose restoration record is RECORD shows
+it: for a view-owned prop the record's value, else the initial; for any other
+prop the current one."
+  (let ((initial (assoc (cdr (assoc prop +initial-keys+)) (mnode-props mnode))))
+    (if initial
+        (let ((state (cdr (assoc (%mirror-path mirror (mnode-handle mnode)) record
+                                 :test #'equal))))
+          (multiple-value-bind (key value tail) (get-properties state (list prop))
+            (declare (ignore key))
+            (if tail value (cdr initial))))
+        (%current-prop mirror mnode prop))))
+
+(defun %tree-line (mirror mnode)
+  "-> (values tree path): for the tree-item MNODE, the TREE it is an item of
+(NIL when it is under none) and its key path from that tree."
+  (let ((path '())
+        (m mnode))
+    (loop while (and m (typep (mnode-node m) 'tree-item))
+          do (push (mnode-key m) path)
+             (setf m (%mirror-node mirror (mnode-parent m))))
+    (values (and m (typep (mnode-node m) 'tree) m) path)))
+
+(defun %row-state (mirror mnode)
+  "The state a row has by where it is: :LEVEL of a tree-item (from 1), and
+:SELECTED T for a row whose selection key its listbox or tree has selected."
+  (let ((node (mnode-node mnode)))
+    (flet ((selected-p (owner key)
+             (and (member key (%shown-prop mirror owner :selected *%record*) :test #'equal)
+                  (list :selected t))))
+      (typecase node
+        (tree-item
+         (multiple-value-bind (tree path) (%tree-line mirror mnode)
+           (append (list :level (length path))
+                   (and tree (selected-p tree path)))))
+        (option
+         (let ((owner (%mirror-node mirror (mnode-parent mnode))))
+           (and owner (typep (mnode-node owner) 'listbox)
+                (selected-p owner (mnode-key mnode)))))))))
+
 (defun %agent-node (mirror mnode path depth off)
   "MNODE's agent node. PATH: its key path (fresh). DEPTH: NIL, or the levels of
 children to show. OFF: an ancestor is disabled or invisible. Slice UL: :RUN-KEY
 (the name) right after :PATH for a node with a run key, then :INDEX for a row
-of a collection."
+of a collection. Slice UN, after the state of the class: :LEVEL and :SELECTED
+of a row, :READ-ONLY :DESCRIPTION :BUSY, then :OWNED (the view-owned props,
+whose state keys show the display's values)."
   (let* ((node (mnode-node mnode))
          (a11y (%mnode-a11y mnode))
          (enabled (%mnode-flag mirror mnode :enabled))
          (visible (%mnode-flag mirror mnode :visible))
          (name (%agent-name mnode))
-         (children (and (not (getf a11y :merge)) (%agent-children mnode))))
+         (children (and (not (getf a11y :merge)) (%agent-children mnode)))
+         (get (lambda (prop) (%shown-prop mirror mnode prop *%record*)))
+         (owned (node-owned-props node)))
     (append (list :role (node-role node))
             (and name (list :name name))
             (list :class (mnode-class mnode) :path path)
             (and (run-key-p (mnode-key mnode))
                  (list :run-key (run-key-name (mnode-key mnode))))
             (and (mnode-row mnode) (list :index (mnode-row mnode)))
-            (%node-state node (lambda (prop) (%current-prop mirror mnode prop))
-                         (getf a11y :secret))
+            (%node-state node get (getf a11y :secret))
+            (%row-state mirror mnode)
+            (%present :read-only (and (funcall get :read-only) t)
+                      :description (funcall get :description)
+                      :busy (and (funcall get :busy) t))
+            (and owned (list :owned owned))
             (and (not enabled) (list :enabled nil))
             (and (not visible) (list :visible nil))
             (list :actions (%actions-now mirror mnode off))
@@ -457,7 +637,8 @@ with the collection when a window may hide it, else :missing. Any thread."
 
 (defun %read-tree (run root depth)
   "UI thread: the agent nodes of the roots (a list), or the one at ROOT."
-  (let ((mirror (%run-mirror run)))
+  (let ((mirror (%run-mirror run))
+        (*%record* (gethash :display (%run-restoration run))))
     (if root
         (multiple-value-bind (mnode ancestors) (%locate mirror root)
           (cond ((null mnode) (%missing run :read root))
@@ -682,7 +863,12 @@ of TOTAL when the total is known."
                                            (format nil "~D" from)
                                            (format nil "~D-~D" from to))))))
              (rows (agent-node)
-               (when (eq (getf agent-node :class) 'collection)
+               ;; a collection, and since slice UN a node of one of its
+               ;; subclasses: the state of a window is what says so (a leaf
+               ;; tree-item has none)
+               (when (or (eq (getf agent-node :class) 'collection)
+                         (getf agent-node :offset)
+                         (getf agent-node :indices))
                  (let ((count (or (getf agent-node :child-count)
                                   (length (getf agent-node :children))))
                        (indices (getf agent-node :indices))
@@ -694,11 +880,20 @@ of TOTAL when the total is known."
                                  (t (format nil "rows ~D-~D" offset (+ offset count -1))))
                            total))))
              (flags (agent-node)
-               (let ((cut (getf agent-node :child-count)))
-                 (append (and (getf agent-node :checked) (list "checked"))
+               (let ((cut (getf agent-node :child-count))
+                     (expanded (getf agent-node :expanded :absent)))
+                 (append (and (getf agent-node :checked)
+                              (list (if (eq (getf agent-node :checked) :mixed) "mixed" "checked")))
                          (and (getf agent-node :open) (list "open"))
+                         ;; a row's :selected is T; a listbox's is its list
+                         (and (eq t (getf agent-node :selected)) (list "selected"))
+                         (and (not (eq expanded :absent))
+                              (list (if expanded "expanded" "collapsed")))
                          (and (getf agent-node :required) (list "required"))
                          (and (getf agent-node :error) (list "invalid"))
+                         (and (getf agent-node :read-only) (list "read-only"))
+                         (and (getf agent-node :busy) (list "busy"))
+                         (and (getf agent-node :owned) (list "view-owned"))
                          (and (null (getf agent-node :enabled t)) (list "disabled"))
                          (and (null (getf agent-node :visible t)) (list "hidden"))
                          (and cut (list (format nil "~D children not shown" cut))))))
@@ -747,13 +942,31 @@ checkbox only when checked. REDACT: :REDACTED for the value of a :SECRET input."
       (walk mnode))
     (nreverse fields)))
 
+(defun %drag-source (mirror value)
+  "Slice UN: the mounted node that the VALUE of a :DROP action, (source-path
+position &optional key), names as its source, when it has a :DRAG; else NIL."
+  (let ((mnode (and (consp value) (listp (first value)) (%locate mirror (first value)))))
+    (and mnode (%current-prop mirror mnode :drag) mnode)))
+
+(defun %act-source-reason (mirror action value)
+  "Slice UN: :not-draggable for a :DROP whose source is not mounted or has no
+:DRAG, else NIL. Asked after the target's own reasons."
+  (and (eq action :drop)
+       (null (%drag-source mirror value))
+       :not-draggable))
+
 (defun %payload (mirror mnode action value &key shown)
   "The payload list BACKEND-PERFORM gets for ACTION on MNODE. SHOWN: the form of
 it for logs and conditions: (:redacted) for a :SECRET node, :REDACTED for a
 form's :SECRET fields. :RANGE (slice UL): VALUE is (offset count), and that
-is the payload."
+is the payload. :DROP (slice UN): VALUE is (source-path position &optional
+key), and the payload is the source's :DRAG, the position and the key."
   (let* ((node (mnode-node mnode))
          (payload (cond ((eq action :range) (copy-list value))
+                        ((eq action :drop)
+                         (let ((source (%drag-source mirror value)))
+                           (list (and source (%current-prop mirror source :drag))
+                                 (second value) (third value))))
                         ((member action +valued-actions+) (list value))
                         ((not (eq action :submit)) nil)
                         ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
@@ -781,7 +994,8 @@ the reason :outside-window, the key path of the collection to ask a range of."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (if mnode
-          (list (%act-reason mirror mnode ancestors action)
+          (list (or (%act-reason mirror mnode ancestors action)
+                    (%act-source-reason mirror action value))
                 (node-role (mnode-node mnode))
                 (%payload mirror mnode action value :shown t)
                 nil)
@@ -792,13 +1006,14 @@ the reason :outside-window, the key path of the collection to ask a range of."
                         ((member action +valued-actions+) (list value)))
                   collection))))))
 
-(defun %act-judge (run mnode action payload base agent)
+(defun %act-judge (run mnode action payload base agent &optional source)
   "UI thread: the event rules on an agent action that names what it read. BASE:
 a plist of :COMMIT (the commit the agent's read showed), :SAW (the value it
 read) and :FORCED (the stale rule a restart asked for). The action is judged
 as the event it dispatches (BACKEND-PERFORM's default method), from the view
 :AGENT, by the principal (:agent AGENT) -> NIL, or (reason text current).
-:FOCUS dispatches no event and is not judged."
+:FOCUS dispatches no event and is not judged. SOURCE (slice UN): the handle of
+the node a :DROP drags."
   (unless (eq action :focus)
     (let* ((handle (mnode-handle mnode))
            (name (if (eq action :dismiss) :button action))
@@ -809,7 +1024,7 @@ as the event it dispatches (BACKEND-PERFORM's default method), from the view
       (destructuring-bind (&key commit (saw nil saw-p) forced) base
         (multiple-value-bind (facts target)
             (apply #'%event-facts run :agent id handle name (or commit (%run-commit run))
-                   payload :author agent :forced forced
+                   payload :author agent :forced forced :source source
                    (and saw-p (list :saw saw)))
           (multiple-value-bind (reason rank facts)
               (%judge run id facts
@@ -829,18 +1044,37 @@ stopped being actionable since step 1; or, with BASE (UI-ACT's :commit and
 :saw), (reason text current) when the event rules refuse the action: judged
 and performed in one UI-thread call, so nothing changes between the two. With
 a message queued: outside a batch, run the batch here; inside one (a hop from
-another thread), give TICKET the box its caller waits on."
+another thread), give TICKET the box its caller waits on. Slice UN: a :SELECT
+on a node with the selection model and a :DROP (%RULED-EVENT-P) are judged
+also with no BASE (which selection is accepted and what may be dropped where
+are rules). The caller then named nothing it read, so the judgement is given
+the stale rule :LAST-WINS as the FORCE restart gives it, and the rules have
+no read to find stale; every other action with no BASE is 0.7.0's, unjudged.
+:MENU sends the :open of the menu the node's :CONTEXT-MENU names, with the
+node's key path, when it has an :ON-OPEN."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (or (if mnode (%act-reason mirror mnode ancestors action) :missing)
+          (%act-source-reason mirror action value)
           (let ((backend (ui-run-backend run))
-                (payload (%payload mirror mnode action value)))
-            (or (and base (%act-judge run mnode action payload base (%ticket-agent ticket)))
+                (payload (%payload mirror mnode action value))
+                (source (and (eq action :drop) (%drag-source mirror value)))
+                (base (or base
+                          (and (%ruled-event-p (mnode-node mnode) action)
+                               '(:forced :last-wins)))))
+            (or (and base
+                     (%act-judge run mnode action payload base (%ticket-agent ticket)
+                                 (and source (mnode-handle source))))
                 (progn
                   (let ((*ui* run)
                         (*ui-backend* backend)
                         (*%ticket* ticket))
-                    (backend-perform backend (mnode-handle mnode) action payload))
+                    (if (eq action :menu)
+                        (let ((menu (%context-menu mirror mnode)))
+                          (when (node-handler (mnode-node menu) :open)
+                            (backend-perform backend (mnode-handle menu) :open
+                                             (list (copy-list key-path)))))
+                        (backend-perform backend (mnode-handle mnode) action payload)))
                   (when (eq (%ticket-state ticket) :queued)
                     (cond ((not (eq *%stepping* run))
                            (%run-step run 'ui-act))
@@ -977,6 +1211,32 @@ after REBASE or FORCE."
                            (list (eval (read *query-io*))))
             :test mine-p
             (setf key-path other)))))))
+
+(defun ui-node-state (key-path &key run (view :display))
+  "Any thread, read access. The view-owned props of the node mounted at
+KEY-PATH with the values VIEW shows (a view id of the run; :DISPLAY, the
+default, is the backend's own display): a fresh plist, prop then value, in
+prop order. A value is the one VIEW's restoration record holds under KEY-PATH,
+else the initial value the tree gives (:INITIAL-P). NIL for a node with no
+view-owned prop. Signals UI-NOT-ACTIONABLE with the reasons of a rooted
+UI-TREE (:missing, :outside-window, :hidden, :denied) and UI-UNKNOWN-VIEW for
+a view the run does not have. The node is read in the run's own mirror."
+  (check-type key-path list)
+  (let ((run (%designated-run run)))
+    (%check-read run key-path)
+    (%on-ui-thread
+     run
+     (lambda ()
+       (%designated-view run view)
+       (let ((mirror (%run-mirror run))
+             (record (gethash view (%run-restoration run))))
+         (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
+           (cond ((null mnode) (%missing run :read key-path))
+                 ((%concealed-p mnode ancestors)
+                  (%not-actionable run :read key-path :hidden))
+                 (t (loop for prop in (node-owned-props (mnode-node mnode))
+                          collect prop
+                          collect (copy-tree (%shown-prop mirror mnode prop record)))))))))))
 
 (defun ui-changes-since (commit &key run)
   (check-type commit integer)

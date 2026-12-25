@@ -194,7 +194,10 @@ the mirror OLD holds under another parent?"
   (class-name (class-of node)))
 
 (defun %check-placement (parent node)
-  "PARENT is :APP (roots) or the parent node. Placement table: src/reconcile.lisp header."
+  "PARENT is :APP (roots) or the parent node. Placement table: src/reconcile.lisp header.
+Slice UN: a MENU may be a direct child of a WINDOW (a context menu), and the
+rows of a LISTBOX, COMBOBOX, TREE or TREE-ITEM are of their row class (reason
+:row), which the constructors check for every row but a resolved CHOOSE."
   (unless (%node-p node)
     (error 'ui-tree-error :node node :reason :node))
   (flet ((bad () (error 'ui-tree-error :node node :reason :placement)))
@@ -203,8 +206,15 @@ the mirror OLD holds under another parent?"
           ((typep node '(or window tray)) (bad))
           ((typep node '(or menu-bar dialog alert file-chooser))
            (unless (typep parent 'window) (bad)))
-          ((typep node '(or menu menu-item menu-separator))
-           (unless (typep parent '(or menu-bar menu tray)) (bad))))))
+          ((typep node 'menu)
+           (unless (typep parent '(or menu-bar menu tray window)) (bad)))
+          ((typep node '(or menu-item menu-separator))
+           (unless (typep parent '(or menu-bar menu tray)) (bad)))
+          ((typep parent '(or listbox combobox))
+           (unless (typep node 'option) (error 'ui-tree-error :node node :reason :row)))
+          ((typep parent '(or tree tree-item))
+           (unless (typep node 'tree-item)
+             (error 'ui-tree-error :node node :reason :row))))))
 
 (defun %positional-key (node position)
   (list (%node-class node) position))
@@ -402,21 +412,51 @@ and RESOLVE (the choice of a CHOOSE; NIL: a tree with a CHOOSE is refused)."
                               (emit :insert parent (mnode-handle m) i)
                               m)))))
                (diff-node (o nn parent)
-                 (let ((h (mnode-handle o))
-                       (props (node-props (nnode-node nn))))
-                   (if overrides
-                       (loop for (p . v) in props
-                             unless (equal v (%current-prop old o p))
-                               do (emit :set h p v))
-                       (loop with olds = (mnode-props o)
-                             for (p . v) in props
-                             for cell = (let ((c (pop olds)))
-                                          (if (eq (car c) p) c (assoc p (mnode-props o))))
-                             unless (equal v (cdr cell))
-                               do (emit :set h p v)))
+                 (let* ((h (mnode-handle o))
+                        (props (node-props (nnode-node nn)))
+                        (olds (mnode-props o))
+                        (aligned t)
+                        (new-tail '()))
+                   ;; the ordinary props, through :a11y (0.7.0's walk). What is
+                   ;; left of each list after it is the extension tail (slice
+                   ;; UN): NIL on both sides for a tree of 0.7.0.
+                   (loop for rest on props
+                         for (p . v) = (car rest)
+                         for c = (pop olds)
+                         for cell = (cond ((eq (car c) p) c)
+                                          (t (setf aligned nil)
+                                             (assoc p (mnode-props o))))
+                         unless (equal v (if overrides (%current-prop old o p) (cdr cell)))
+                           do (emit :set h p v)
+                         when (eq p :a11y)
+                           do (setf new-tail (cdr rest))
+                              (loop-finish))
+                   (let ((old-tail (if aligned
+                                       olds
+                                       (cdr (member :a11y (mnode-props o) :key #'car)))))
+                     (when (or new-tail old-tail)
+                       (diff-tail h (mnode-class o) old-tail new-tail)))
                    (record h nn props
                            (diff-children h (mnode-children o) (nnode-children nn))
                            parent)))
+               (diff-tail (h class old-tail new-tail)
+                 ;; The extension tail, by presence (an absent prop is its
+                 ;; default), in tail order, after the ordinary sets: a prop
+                 ;; that appears is a :set with its value, one that changes
+                 ;; too, one that goes a :set with the default. An echoed
+                 ;; value stands for the old one, as for an ordinary prop.
+                 (dolist (p +tail-order+)
+                   (let* ((new (assoc p new-tail))
+                          (echo (and overrides
+                                     (assoc (cons h p) overrides :test #'equal)))
+                          (was (or echo (assoc p old-tail))))
+                     (cond (new
+                            (unless (and was (equal (cdr new) (cdr was)))
+                              (emit :set h p (cdr new))))
+                           (was
+                            (let ((default (%extension-default class p)))
+                              (unless (and echo (equal (cdr echo) default))
+                                (emit :set h p default))))))))
                (diff-children (parent olds news)
                  (cond
                    ((null olds)

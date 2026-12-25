@@ -11,9 +11,9 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 | `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations, run keys, restoration records and the hand-off, windowed collections, `choose` with facts about views |
 | `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals and restoration records |
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
-| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL, UV) |
+| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL, UV, UN) |
 
-Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
+Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0), and **UN**, the wider vocabulary: twenty more nodes, one selection model, view-owned node state, field states, context menus, drag and drop (0.8.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
 
 ## Agent access
 
@@ -318,6 +318,74 @@ Slice UV (0.7.0) lets one run serve views that differ: a view class with a tree 
 - **Transports.** A view attached with `:transport` (a `ui-transport`) is pushed its frames: `(transport-link transport run view link)` after each transition, `(transport-frame transport run view kind ops commit)` with `:tree` at the attach, `:ops` after each commit (after `backend-commit`, in attach order), the resync when the view is back (`(ui-view-back run view :commit n)`), and `:end`. Both run on the UI thread and must not block. An error in a method is `ui-transport-error` with the restarts `continue` and `detach-view`; the commit stands. `(make-local-transport)` and `(local-transport-take transport &key timeout)` are the in-process transport: a thread-safe queue of `(:link VIEW LINK)` and `(:frame VIEW KIND OPS COMMIT)`. The other way a transport calls `ui-deliver` through `ui-call`. `(ui-view-offline-rules run view)` gives the offline rules of a view's tree as `((HANDLE EVENT RULE) …)`.
 - **Access per view.** `:view-access` on the run: `:none`, `:read`, `:act` (the default) or a policy-protocol policy. Attaching is the action `"read"` on the root, with the context `(run NAME)`, `(view-class CLASS)`, `(principal NAME)`, `(kind KIND)`; anything but a permit is `ui-view-denied` (restart `use-value`: another root). Each event of a view is the action of its name on its node's path, with `(role ROLE)`; anything but a permit refuses it with `:denied` (`(:denied ID)`, rank 15).
 - **Headless.** `make-headless-ui` takes the three options; `make-headless-view` takes `:root` (`headless-view-root`). A headless view asks for its own frames, takes the `:end` frame, and `headless-view-fire` takes a key path of the view's own tree.
+
+## The wider vocabulary
+
+Slice UN (0.8.0) adds twenty nodes and what a desktop program needs around them. Everything is an addition to 0.7.0: a tree that uses none of it has the props, ops, facts and tree text it had. Rules: the headers of `src/vocabulary.lisp` and `src/nodes.lisp` (the extension tail), section "Slice UN" of `src/conditions.lisp`, and the UN parts of `src/rules.lisp`, `src/agent.lisp` and `src/a11y.lisp`.
+
+```lisp
+(defclass picker () ())
+(defmethod stack-ui:ui-init ((p picker)) (values (list :folder nil) nil))
+(defmethod stack-ui:ui-update ((p picker) model message)
+  (values (if (eq (first message) :folder) (list :folder (second message)) model) nil))
+(defmethod stack-ui:ui-view ((p picker) model)
+  (stack-ui:window
+   (list (stack-ui:heading "Mail" :level 1 :key "title")
+         (stack-ui:listbox (list (stack-ui:option "Inbox" :key "inbox")
+                                 (stack-ui:option "Sent" :key "sent"))
+                           :label "Folders" :selected (getf model :folder)
+                           :on-select '(:folder) :key "folders")
+         (stack-ui:slider "zoom" :label "Zoom" :min 50 :max 200 :step 10
+                                 :initial-value 100 :key "zoom")
+         (stack-ui:text-input "owner" :label "Owner" :value "Ada" :read-only t :key "owner"))
+   :key "w" :title "Mail"))
+
+(defvar *picker*
+  (stack-ui-headless:make-headless-ui (make-instance 'picker) :name "picker" :agent-access :act))
+
+(princ (stack-ui:ui-tree-text (stack-ui:ui-tree :run "picker")))
+;; window "Mail" [w]
+;;   heading "Mail" [w title]
+;;   listbox "Folders" [w folders] rows 0-1
+;;     option "Inbox" [w folders inbox] #0
+;;     option "Sent" [w folders sent] #1
+;;   slider "Zoom" [w zoom] = 100 (view-owned)
+;;   textbox "Owner" [w owner] = "Ada" (read-only)
+
+(stack-ui:ui-act '("w" "folders") :select :value '("sent") :run "picker")
+;; => (:OPS 0 :CHANGED NIL :CLOSED NIL)      ; the model has it; the value was reported, no op is owed
+;;    1
+(handler-case (stack-ui:ui-act '("w" "folders") :select :value '("inbox" "sent") :run "picker")
+  (stack-ui:ui-not-actionable (c) (list :refused (stack-ui:ui-error-reason c))))
+;; => (:REFUSED :SELECTION)                  ; the mode is :single
+(stack-ui:ui-act '("w" "zoom") :change :value 150 :run "picker")   ; no handler: the view owns it
+;; => (:OPS 0 :CHANGED NIL :CLOSED NIL)
+;;    1
+(stack-ui:ui-node-state '("w" "zoom") :run "picker")
+;; => (:VALUE 150)
+(stack-ui:node-owned-props (stack-ui:slider "zoom" :initial-value 100))
+;; => (:VALUE)
+
+(princ (stack-ui:ui-tree-text (stack-ui:ui-tree :run "picker")))
+;; window "Mail" [w]
+;;   heading "Mail" [w title]
+;;   listbox "Folders" [w folders] rows 0-1
+;;     option "Inbox" [w folders inbox] #0
+;;     option "Sent" [w folders sent] #1 (selected)
+;;   slider "Zoom" [w zoom] = 150 (view-owned)
+;;   textbox "Owner" [w owner] = "Ada" (read-only)
+
+(stack-ui:ui-stop *picker*)
+```
+
+- **Nodes.** Canvas components of canvas-protocol 0.9.0 with a key and handlers: `heading`, `separator`, `progress`, `image`, `icon`, `link`, `item-list`, `toolbar`, `status-bar`, `scroll`, `split`, `slider`, `switch`, `radio-group`. ui-protocol's own: `popover` (a container placed wherever a container's child may be, not modal, shown while it is in the tree; `:anchor` is the key of a sibling, or NIL for its parent; `:dismiss` `:any` / `:request` / `:none`), and the collections with rows `listbox` and `combobox` (rows are `option`) and `tree` (rows are `tree-item`, each a collection of its child items; `:total nil` with `:on-range` is a lazy item). They window like `collection` (`:total`, `:offset`, `:indices`, `:on-range`).
+- **The extension tail.** What 0.8.0 adds to a node of 0.7.0 is in `node-props` only when it is not its default, after `:enabled :visible :a11y`: `:read-only` and `:description` on inputs, `:dismiss` on a dialog, `:kind` on a menu item (`:normal`, `:check`, `:radio`), `:selection-mode :selected :on-select` on a table, `:on-open` on a menu, `:initial-P`, and on every node `:tooltip`, `:context-menu` (the key of a `menu` child of the window), `:busy`, `:drag` (a payload) and `:on-drop`. An input's `:error` may be a string. A checkbox takes `:checked :mixed`.
+- **One selection model.** `listbox`, `tree` and `table` take `:selection-mode` (`:none`, `:single`, `:multiple`), `:selected` (a list of selection keys: the rows' keys in a listbox, the items' key paths in a tree, row indices in a table) and `:on-select`. A `:select` event is judged by `(ui-selection-rules)`, part of `(ui-event-rules)`, over the facts `(:selection-mode H MODE)` and what the event names: refused with `:selection` when the mode does not take it, for a view, the display and an agent alike.
+- **View-owned state.** A prop an event reports (`:value`, `:checked`, `:open`, `:active`, `:position`, `:selected`, `:expanded`; `(ui-reported-props class)` lists them per class) is the program's when it gives P, and the view's when it gives `:initial-P` instead: the value lives in the view's restoration record, no handler is needed, and it comes back with the record. `(node-owned-props node)` lists a node's; `(ui-node-state key-path &key run view)` reads the record; the tree text marks the node `(view-owned)`.
+- **Context menus and popovers.** `:context-menu "key"` names a `menu` among the window's children; opening it is the menu's `:open` event with the node's key path (`:on-open`), for an agent the action `:menu` on the node.
+- **Drag and drop.** `:drag payload` makes a node a source (`(:drag H)`), `:on-drop` a target; the event `:drop` carries the payload, a position (`:on`, `:before`, `:after`) and a child key. `(ui-act target :drop :value (list source-path position key))` does it for an agent; a source that is not draggable is `ui-not-actionable` with `:not-draggable`, and a node dropped on itself is refused with `:drop`.
+- **Agent access and lint.** Roles, names, state (`:mixed`, `:expanded`, `:read-only`, `:error`, `:busy`, `:description`, `:owned`) and the actions `:search`, `:drop` and `:menu`; `a11y-violations` asks a slider, a switch, a radio group and a combobox for a name, an image for an `:alt`, and a `:context-menu` for its menu.
+- **Gallery.** `(gallery-program :vocabulary)` and `(gallery-program :selection)` with their scripts and checks. They are reached by name; `(gallery-names)` and `(gallery-names :all t)` keep their lists.
 
 Writing a backend: implement the `backend-*` generic functions (`src/backend.lisp`). Drive the run through the exported run-engine interface in `src/engine.lisp`: `make-ui-run`, `ui-run-start`, `ui-run-step`, `ui-run-wait`, `ui-run-enqueue-call`, `ui-run-live-p`, `ui-run-state`, `ui-run-ui-thread`, `check-ui-thread`, `ui-handle-key`, `backend-clock` and `backend-wake`. `ui-protocol/headless` uses nothing else. For agent access a backend may specialize `backend-perform` (native state follows an agent's action, then the next method dispatches), `backend-wait` (how time passes) and `backend-capture`.
 

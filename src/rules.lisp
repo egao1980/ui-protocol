@@ -181,9 +181,37 @@ order. A read: any thread. The one call into the logic family."
     (stack-logic:rule (:refused ?e 15 :denied) :- (:denied ?e)))
   "The default event rules (file header): UD's six, then UR's.")
 
+(defparameter +selection-rules+
+  '((stack-logic:rule (:refused ?e 45 :selection)
+                      :- (:event ?e ?v ?h :select ?c) (:selection-mode ?h :none))
+    (stack-logic:rule (:refused ?e 45 :selection)
+                      :- (:event ?e ?v ?h :select ?c) (:selection-mode ?h :single)
+                      (:selects ?e ?n) (> ?n 1)))
+  "Slice UN: which selection is accepted. (:selection-mode H MODE) stands for
+a mounted node with the selection model; (:selects ID N) and (:selects-key ID
+KEY) are assumed while a :select event is judged. After :no-handler (40).")
+
+(defparameter +drop-rules+
+  '((stack-logic:rule (:refused ?e 45 :drop)
+                      :- (:event ?e ?v ?h :drop ?c) (:drop ?e ?h ?p)))
+  "Slice UN: a node is not dropped on itself. (:drop ID SOURCE-H POSITION) is
+assumed for a drop whose source is known.")
+
+(defun ui-selection-rules ()
+  "Any thread. A fresh list of the default selection rules, as logic-protocol
+rule forms, part of what UI-EVENT-RULES returns: a :select is refused with the
+reason :selection (rank 45) on a node whose :SELECTION-MODE is :NONE, and on
+one whose mode is :SINGLE when it names more than one key. A program adds its
+own to its run's :EVENT-RULES, over the facts (:selection-mode H MODE),
+(:selects ID N) and (:selects-key ID KEY). They judge a view's event, UI-ACT
+and the display's own UI-DISPATCH alike."
+  (copy-tree +selection-rules+))
+
 (defun ui-event-rules ()
-  "A fresh list of the default event rules, as logic-protocol rule forms."
-  (copy-tree +event-rules+))
+  "A fresh list of the default event rules, as logic-protocol rule forms:
+UD's, UR's and UV's, then the selection rules (UI-SELECTION-RULES) and the
+drop rule of slice UN."
+  (append (copy-tree +event-rules+) (ui-selection-rules) (copy-tree +drop-rules+)))
 
 (defparameter +handler-props+
   (append (loop for (event . slot) in +event-slots+
@@ -199,16 +227,30 @@ alert's :buttons hold its :button handlers).")
   "(:row COLLECTION-H ROW-H INDEX) of the row MNODE (slice UL)."
   `(:row ,(mnode-parent mnode) ,(mnode-handle mnode) ,(mnode-row mnode)))
 
+(defparameter +own-fact-props+
+  (list* :total :selection-mode :busy :drag (mapcar #'cdr +initial-keys+))
+  "The props %OWN-FACTS reads: a :set of one replaces the node's own facts.")
+
 (defun %own-facts (mnode)
-  "The standing facts of slice UL that a mounted node carries by itself, read
-from MNODE alone (so a retraction needs no read of the base): (:run-key H
-NAME) for a run key, (:total H N) for a collection with a known total."
+  "The standing facts of slices UL and UN that a mounted node carries by
+itself, read from MNODE alone (so a retraction needs no read of the base):
+(:run-key H NAME) for a run key, (:total H N) for a collection with a known
+total; slice UN: (:selection-mode H MODE) for a node with the selection
+model, (:busy H), (:drag H) and (:owned H PROP) per view-owned prop."
   (let ((h (mnode-handle mnode))
-        (key (mnode-key mnode)))
+        (key (mnode-key mnode))
+        (props (mnode-props mnode)))
     (append (and (run-key-p key) `((:run-key ,h ,(run-key-name key))))
             (and (%collection-mnode-p mnode)
-                 (let ((total (cdr (assoc :total (mnode-props mnode)))))
-                   (and total `((:total ,h ,total))))))))
+                 (let ((total (cdr (assoc :total props))))
+                   (and total `((:total ,h ,total)))))
+            (let ((mode (assoc :selection-mode props)))
+              (and mode `((:selection-mode ,h ,(cdr mode)))))
+            (and (cdr (assoc :busy props)) `((:busy ,h)))
+            (and (cdr (assoc :drag props)) `((:drag ,h)))
+            (loop for (prop . initial-key) in +initial-keys+
+                  when (assoc initial-key props)
+                    collect `(:owned ,h ,prop)))))
 
 (defun %node-facts (mirror mnode)
   "The standing facts of one mounted node: what a node is in the base. The
@@ -393,14 +435,18 @@ run keep commits. The cost follows the ops, not the tree.
                (mapc #'retract! (%changed-facts run h prop))
                (dolist (principal by)
                  (assert! `(:changed ,h ,prop ,n ,(second principal))))
-               (when (or (eq prop :enabled) (assoc prop +handler-props+))
+               (when (or (member prop '(:enabled :dismiss)) (assoc prop +handler-props+))
+                 ;; :dismiss (slice UN): :none takes the node's :close away
                  (mapc #'retract! (%node-fact-space h))
                  (mapc #'assert! (%node-facts new (%mirror-node new h))))
-               (when (%collection-mnode-p (%mirror-node new h))
-                 (case prop
-                   (:total (mapc #'retract! (%own-facts (%mirror-node old h)))
-                           (mapc #'assert! (%own-facts (%mirror-node new h))))
-                   ((:offset :indices) (setf (gethash h touched) t))))))
+               (progn
+                 (when (member prop +own-fact-props+)
+                   (let ((before (%mirror-node old h)))
+                     (when before (mapc #'retract! (%own-facts before))))
+                   (mapc #'assert! (%own-facts (%mirror-node new h))))
+                 (when (and (member prop '(:offset :indices))
+                            (%collection-mnode-p (%mirror-node new h)))
+                   (setf (gethash h touched) t)))))
             ((:insert :remove)
              ;; here H is the parent
              (touch h))
@@ -609,21 +655,41 @@ MIRROR (slice UV: the sender's mirror)."
            collect rule)))
 
 (defun %event-facts (run view id handle name commit payload
-                     &key author queued (saw nil saw-p) forced
+                     &key author queued (saw nil saw-p) forced source
                        (mirror (%run-mirror run)))
   "The facts of one event, assumed while it is judged (file header) -> (values
 facts target): TARGET is the prop whose value the event reports, or NIL.
 MIRROR (slice UV): the mirror HANDLE names a node of, the sender's; NIL for an
-event whose node is not in the sender's tree."
+event whose node is not in the sender's tree. Slice UN: an event that reports
+a view-owned prop has no target and is assumed its handler ((:handler H
+NAME): it changes the view's state with or without one); so is a :menu on a
+node whose :CONTEXT-MENU names a mounted menu (the agent's action: it opens
+that menu); a :select is assumed (:selects ID N) and (:selects-key ID KEY)
+per key that is a logic constant; a :drop whose SOURCE (a handle) is known
+(:drop ID SOURCE POSITION)."
   (let* ((mnode (%mirror-node mirror handle))
          (node (and mnode (mnode-node mnode)))
-         (target (and node payload (%echo-prop node name)))
+         (owned (and node payload (%owned-prop node name)))
+         (target (and node payload (not owned) (%reported-prop node name)))
          (facts (list `(:event ,id ,view ,handle ,name ,commit))))
     (flet ((fact (&rest fact) (push fact facts)))
       ;; an alert's :button has a handler or not by the label of the payload
       (when (and (eq name :button) (typep node 'alert)
                  (cdr (assoc (first payload) (alert-buttons node) :test #'equal)))
         (fact :handler handle :button))
+      (when owned
+        (fact :handler handle name))
+      ;; an agent's :menu is the :open of the menu the node's :CONTEXT-MENU
+      ;; names: it has a handler while that menu is mounted
+      (when (and (eq name :menu) mnode (%context-menu mirror mnode))
+        (fact :handler handle :menu))
+      (when (and (eq name :select) payload (%proper-list-p (first payload)))
+        (fact :selects id (length (first payload)))
+        (dolist (key (first payload))
+          (when (stack-logic:logic-constant-p key)
+            (fact :selects-key id key))))
+      (when (and source (eq name :drop) (stack-logic:logic-constant-p (second payload)))
+        (fact :drop id source (second payload)))
       (when author
         (fact :author id author))
       (when queued
@@ -776,13 +842,37 @@ the update refused the message\". No text contains a value.")
                   (%node-text run (fourth event)) (fifth event))
           (call-next-method)))))
 
+;;; Slice UN: the texts of the two reasons its default rules give.
+
+(defmethod ui-refusal-text ((reason (eql :selection)) because run)
+  (let ((event (%because because :event))
+        (mode (%because because :selection-mode))
+        (selects (%because because :selects)))
+    (cond ((or (null event) (null mode) (%because because :rejected))
+           (call-next-method))
+          (selects
+           (format nil "selection: ~A takes one key (its mode is ~(~S~)); the selection names ~D"
+                   (%node-text run (fourth event)) (third mode) (third selects)))
+          (t (format nil "selection: ~A takes no selection (its mode is ~(~S~))"
+                     (%node-text run (fourth event)) (third mode))))))
+
+(defmethod ui-refusal-text ((reason (eql :drop)) because run)
+  (let ((event (%because because :event))
+        (drop (%because because :drop)))
+    (if (and event drop (eql (third drop) (fourth event))
+             (not (%because because :rejected)))
+        (format nil "drop: ~A is not dropped on itself" (%node-text run (fourth event)))
+        (call-next-method))))
+
 ;;; ---- 2 to 4. The run's internal rules ----
 
 (defparameter +offline-strictness+ '((:block . 1) (:drop . 2) (:queue . 3))
   "The offline rules, strictest first: rule -> its rank.")
 
-(defparameter +offline-default-drop+ '(:resize :focus :pointer :key :range)
-  "The events that are :drop when no declaration matches; the rest are :queue.")
+(defparameter +offline-default-drop+ '(:resize :focus :pointer :key :range :search)
+  "The events that are :drop when no declaration matches; the rest are :queue.
+Slice UN: a combobox's :search (what was typed while away is not worth
+sending later).")
 
 (defparameter +request-events+ '((alert . :close) (file-chooser . :cancel))
   "The nodes that ask a view a question: class -> the event whose handler gets

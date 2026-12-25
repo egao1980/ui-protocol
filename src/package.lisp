@@ -188,6 +188,7 @@
    #:combobox
    #:ui-selection-rules
    #:node-owned-props
-   #:ui-node-state))
+   #:ui-node-state
+   #:ui-reported-props))
 
 (in-package #:ui-protocol)

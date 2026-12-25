@@ -1432,12 +1432,6 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                                 (mirror-roots mirror))))
     (and (= 1 (length windows)) (eq (first windows) mnode))))
 
-(defun %echo-prop (node event)
-  (case event
-    (:change (if (typep node 'canvas:checkbox) :checked :value))
-    (:toggle :open)
-    (:select :active)))
-
 (defun %dispatch-app (run event payload)
   (let ((sent nil))
     (dolist (entry (%run-subscriptions run) sent)
@@ -1462,9 +1456,11 @@ the backend's own display."
 (defun %event-message (mirror handle event payload)
   "What UI-DISPATCH does with EVENT on the node HANDLE (not 0) of MIRROR ->
 (values kind message prop). KIND: NIL (dropped: not mounted, disabled, no
-handler), :QUIT (the :close of the only window root, which has no handler), or
+handler), :QUIT (the :close of the only window root, which has no handler),
 :MESSAGE with the message it sends and PROP, the prop whose echo it records
-(or NIL)."
+(or NIL), or (slice UN) :STATE for an event that reports a view-owned prop:
+PROP is that prop, MESSAGE the message when the node has a handler, else
+NIL."
   (let ((e (%mirror-node mirror handle)))
     (when e
       (let ((node (mnode-node e)))
@@ -1477,11 +1473,16 @@ handler), :QUIT (the :close of the only window root, which has no handler), or
                     (%only-window-root-p mirror e))
                :quit)
               (t
-               (let ((handler (node-handler node event)))
-                 (and handler
-                      (values :message
-                              (if payload (append (%ensure-list handler) payload) handler)
-                              (and payload (%echo-prop node event)))))))))))
+               (let ((handler (node-handler node event))
+                     (owned (and payload (%owned-prop node event))))
+                 (cond (owned
+                        (values :state
+                                (and handler (append (%ensure-list handler) payload))
+                                owned))
+                       (handler
+                        (values :message
+                                (if payload (append (%ensure-list handler) payload) handler)
+                                (and payload (%reported-prop node event))))))))))))
 
 (defun %sender-class (run)
   "UI thread, slice UV: the class of the mirror the event UI-DISPATCH is given
@@ -1500,29 +1501,69 @@ per node and prop: the last report."
                            (%run-owed run))
                 (list (list handle prop value source class)))))
 
+(defun %ruled-event-p (node event)
+  "Slice UN: do the event rules judge EVENT on NODE whoever sends it, also the
+backend's own display and an agent that names no :COMMIT? A :select that
+reports :SELECTED (a node with the selection model: TABS reports :ACTIVE and
+stays 0.1.0's) and a :drop on a node that is no WINDOW (a window's is the
+platform's file drop, 0.1.0's). The one test for %DISPLAY-REFUSED-P and
+%ACT-PERFORM, so the two ways in cannot differ. Every other event is judged
+as in 0.7.0: a view's, and an agent's that names what it read."
+  (or (and (eq event :select) (eq (%reported-prop node :select) :selected))
+      (and (eq event :drop) (not (typep node 'window)))))
+
+(defun %display-refused-p (run handle event payload)
+  "UI thread: is EVENT on HANDLE the display's own (no view's, no agent's: they
+were judged before UI-DISPATCH), one the rules judge for the display too
+(%RULED-EVENT-P), and refused by the run's event rules?"
+  (and (null *%view*)
+       (null *%ticket*)
+       (let ((mnode (%mirror-node (%run-mirror run) handle)))
+         (and mnode (%ruled-event-p (mnode-node mnode) event)))
+       (%refusal run :display
+                 (%event-facts run :display :display handle event (%run-commit run)
+                               payload))
+       t))
+
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
   (let ((*%sender* (%sender run)))
     (%note-principal run *%sender*)
-    (if (eql handle 0)
-        (%dispatch-app run event payload)
-        ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
-        ;; of the sending view's class (UI-DELIVER), else the run's own
-        (let ((class (%sender-class run)))
-          (multiple-value-bind (kind message prop)
-              (%event-message (%mirror-of run class) handle event payload)
-            (case kind
-              (:quit (%quit run)
-               :quit)
-              (:message
-               (when prop
-                 ;; the echo: a change of the commit being made, by the sender
-                 (setf (%mirror-of run class)
-                       (%mirror-echo (%mirror-of run class) handle prop (first payload)))
-                 (%base-echo run handle prop *%sender* *%view* (null class))
-                 ;; who else is owed the value is asked with the commit, and
-                 ;; only when a rule can owe it to someone
-                 (when (%run-echo-ruled run)
-                   (%owe run handle prop (first payload) (or *%view* :display) class)))
-               (ui-send message run)
-               message)))))))
+    (cond
+      ((eql handle 0)
+       (%dispatch-app run event payload))
+      ;; slice UN: the display's own selection or drop is judged by the
+      ;; event rules, as a view's and an agent's are, and dropped when refused
+      ((%display-refused-p run handle event payload)
+       nil)
+      (t
+       ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
+       ;; of the sending view's class (UI-DELIVER), else the run's own
+       (let ((class (%sender-class run)))
+         (multiple-value-bind (kind message prop)
+             (%event-message (%mirror-of run class) handle event payload)
+           (case kind
+             (:quit (%quit run)
+              :quit)
+             (:state
+              ;; slice UN, a view-owned prop: no echo; the sender's view
+              ;; now shows the value, which its restoration record keeps.
+              ;; The message, when there is a handler, goes as usual
+              (%owned-write run (or *%view* :display)
+                            (%mirror-path (%mirror-of run class) handle)
+                            prop (first payload))
+              (when message
+                (ui-send message run))
+              (values message :state))
+             (:message
+              (when prop
+                ;; the echo: a change of the commit being made, by the sender
+                (setf (%mirror-of run class)
+                      (%mirror-echo (%mirror-of run class) handle prop (first payload)))
+                (%base-echo run handle prop *%sender* *%view* (null class))
+                ;; who else is owed the value is asked with the commit, and
+                ;; only when a rule can owe it to someone
+                (when (%run-echo-ruled run)
+                  (%owe run handle prop (first payload) (or *%view* :display) class)))
+              (ui-send message run)
+              message))))))))
