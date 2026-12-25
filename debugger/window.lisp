@@ -25,8 +25,9 @@
 ;;;   the answer is there at once, so a refresh shows in its own batch; an EFFECT
 ;;;   would run after the commit. From another thread the answer is a message.
 ;;;   Nothing blocks here, and nothing is asked in a trial update.
-;;; - A choice goes through UI-CHOOSE-RESTART like everybody's. The restart itself
-;;;   is invoked by the handler.
+;;; - A choice goes through UI-CHOOSE-RESTART and Decline through UI-DECLINE-STOP,
+;;;   like everybody's; an agent's click is judged by the target's policy there. The
+;;;   restart itself is invoked by the handler.
 
 (defclass debugger ()
   ((inspection :initarg :inspection :reader debugger-inspection
@@ -143,6 +144,18 @@ message. A trial update looks at nothing."
 (defun %blank-p (text)
   (every (lambda (char) (member char '(#\Space #\Tab #\Newline #\Return))) text))
 
+(defun %answer-text (function)
+  "Call FUNCTION, which answers a stop, with the agent whose event this is or NIL for
+a person -> the refusal to show, or NIL."
+  (handler-case
+      (progn (funcall function (and (eq stack-ui:*ui-event-origin* :agent)
+                                    stack-ui:*ui-agent*))
+        nil)
+    (stack-ui:ui-not-actionable (condition)
+      (format nil "~(~A~): ~A" (stack-ui:ui-error-reason condition) (%text-of condition)))
+    (ui-stale-stop (condition)
+      (format nil "stale: ~A" (%text-of condition)))))
+
 (defun %invoke (program model id index)
   "Answer the stop ID with its restart INDEX -> the refusal to show, or NIL."
   (let* ((name (getf (find index (getf (getf model :stop) :restarts)
@@ -158,21 +171,14 @@ message. A trial update looks at nothing."
       (handler-case (setf arguments (list (%read-text text)))
         (error (condition)
           (return-from %invoke (format nil "unreadable value: ~A" (%text-of condition))))))
-    (handler-case
-        (progn (ui-choose-restart (debugger-inspection program) id index
-                                  :arguments arguments
-                                  :agent (and (eq stack-ui:*ui-event-origin* :agent)
-                                              stack-ui:*ui-agent*))
-               nil)
-      (stack-ui:ui-not-actionable (condition)
-        (format nil "~(~A~): ~A" (stack-ui:ui-error-reason condition) (%text-of condition)))
-      (ui-stale-stop (condition)
-        (format nil "stale: ~A" (%text-of condition))))))
+    (%answer-text (lambda (agent)
+                    (ui-choose-restart (debugger-inspection program) id index
+                                       :arguments arguments :agent agent)))))
 
 (defun %decline (program id)
   "Decline the stop ID -> the refusal to show, or NIL."
-  (handler-case (progn (ui-decline-stop (debugger-inspection program) id) nil)
-    (ui-stale-stop (condition) (format nil "stale: ~A" (%text-of condition)))))
+  (%answer-text (lambda (agent)
+                  (ui-decline-stop (debugger-inspection program) id :agent agent))))
 
 (defmethod stack-ui:ui-update ((program debugger) model message)
   (values

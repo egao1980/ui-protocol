@@ -211,6 +211,22 @@ answered and is about to be resolved has that outcome already."
                        (list (parse-integer (read-line *query-io*) :junk-allowed t)))
         (setf id value)))))
 
+(defun %pending-stop (inspection id)
+  "The pending stop ID, or signal UI-STALE-STOP."
+  (or (%with-lock (inspection) (%open-p inspection id))
+      (%stale inspection id)))
+
+(defun %check-answer (inspection stop agent resource)
+  "Ask the target's policy whether AGENT may answer STOP with RESOURCE, or signal
+UI-NOT-ACTIONABLE. No AGENT: a person's answer, which is not asked about."
+  (when agent
+    (let ((stack-ui:*ui-agent* agent))
+      (stack-ui:ui-check-access
+       (ui-inspection-run inspection) :restart
+       :resource resource
+       :context (list (list 'condition
+                            (string-downcase (getf (%stop-plist stop) :condition))))))))
+
 (defun ui-choose-restart (inspection stop index &key arguments agent)
   "Any thread. Answer the pending stop with the id STOP by the restart at INDEX of
 its :RESTARTS, called with the list ARGUMENTS -> T. The restart is invoked by the
@@ -228,22 +244,25 @@ stop does not have: a TYPE-ERROR."
   (%call-with-stop
    stop
    (lambda (id)
-     (let ((stop (or (%with-lock (inspection) (%open-p inspection id))
-                     (%stale inspection id))))
-       (let ((restarts (%stop-restarts stop)))
-         (unless (typep index `(integer 0 (,(length restarts))))
-           (error 'type-error :datum index :expected-type `(integer 0 (,(length restarts)))))
-         (let ((name (restart-name (aref restarts index))))
-           (when agent
-             (let ((stack-ui:*ui-agent* agent))
-               (stack-ui:ui-check-access
-                (ui-inspection-run inspection) :restart
-                :resource (string-downcase name)
-                :context (list (list 'condition
-                                     (string-downcase (getf (%stop-plist stop) :condition)))))))
-           (%answer inspection id (list* name (aref restarts index) arguments))))))))
+     (let* ((stop (%pending-stop inspection id))
+            (restarts (%stop-restarts stop)))
+       (unless (typep index `(integer 0 (,(length restarts))))
+         (error 'type-error :datum index :expected-type `(integer 0 (,(length restarts)))))
+       (let ((name (restart-name (aref restarts index))))
+         (%check-answer inspection stop agent (string-downcase name))
+         (%answer inspection id (list* name (aref restarts index) arguments)))))))
 
-(defun ui-decline-stop (inspection stop)
+(defun ui-decline-stop (inspection stop &key agent)
   "Any thread. Give up the pending stop with the id STOP: its condition goes on -> T.
+
+AGENT (a string): the decline is an agent's, and the target's :AGENT-ACCESS policy is
+asked as for UI-CHOOSE-RESTART, for \"restart\" on \"decline\": anything but a permit is
+UI-NOT-ACTIONABLE with the reason :denied, and the stop stays pending.
+
 A stop that is not pending: UI-STALE-STOP, with the restart USE-VALUE."
-  (%call-with-stop stop (lambda (id) (%answer inspection id :declined))))
+  (check-type agent (or null string))
+  (%call-with-stop
+   stop
+   (lambda (id)
+     (%check-answer inspection (%pending-stop inspection id) agent "decline")
+     (%answer inspection id :declined))))
