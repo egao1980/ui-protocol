@@ -144,7 +144,9 @@
                (:file "debugger-window-test")
                (:file "restart-window-test")
                (:file "debugger-seam-test")
-               (:file "tool-gallery-test"))
+               (:file "tool-gallery-test")
+               ;; ui-protocol#39 (uses the bench of inspection-test)
+               (:file "display-id-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

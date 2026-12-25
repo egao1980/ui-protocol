@@ -425,7 +425,10 @@ is UI-VIEW-DENIED, with the restart USE-VALUE: another root, asked again."
   (check-type class symbol)
   (check-type transport (or null ui-transport))
   (loop
-    (check-type id (or null %view-designator))
+    ;; :DISPLAY names the backend's own display in the restoration functions,
+    ;; so it is not a view id (ui-protocol#39): a view under it would be
+    ;; handed the display's record, and its reports would replace it
+    (check-type id (or null (and %view-designator (not (eql :display)))))
     (let ((view (and id (%find-view run id))))
       (cond (view
              ;; the same view, back, with the class and the principal it had
