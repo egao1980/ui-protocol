@@ -17,4 +17,8 @@
    #:ui-stale-stop #:ui-stale-stop-id #:ui-stale-stop-outcome
    ;; the tool window
    #:debugger #:make-debugger #:debugger-panel #:debugger-panels
-   #:debug-ui))
+   #:debug-ui
+   #:debugger-inspection))
+
+;;; Beyond the contract's list: DEBUGGER-INSPECTION, the inspection of a tool
+;;; window's program (GALLERY-TOOL-TARGET of ui-protocol/gallery reads it).

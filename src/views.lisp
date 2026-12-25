@@ -213,16 +213,18 @@ indices are those of the children that are mounted."
 away timer's token and the cell that names this away (a timer whose stamp is
 no longer the view's does nothing). RESULTS: event id -> the result it got.
 EXPLANATIONS: event id -> (explanation . proof), made when the event was
-judged. Both go with the view. Slice UV: ROOT, the key path of the subtree it
-is shown, or NIL; TRANSPORT, what it is pushed its frames through, or NIL;
-MCLASS, the class of the mirror it is shown when that is not the run's own;
-SINCE, the commit it attached at: no op before it was made for this view;
-PUSHED, the commit of the last frame handed to its transport; DOOMED: the
-restart DETACH-VIEW asked for it to be given up, done when the run is through
-with what it is doing."
+judged. JUDGED: the event ids in the order they were first judged, newest
+first (slice UT). All three go with the view. Slice UV: ROOT, the key path of
+the subtree it is shown, or NIL; TRANSPORT, what it is pushed its frames
+through, or NIL; MCLASS, the class of the mirror it is shown when that is not
+the run's own; SINCE, the commit it attached at: no op before it was made for
+this view; PUSHED, the commit of the last frame handed to its transport;
+DOOMED: the restart DETACH-VIEW asked for it to be given up, done when the run
+is through with what it is doing."
   id class principal (link :connected) (timer nil) (stamp nil)
   (results (make-hash-table :test 'equal))
   (explanations (make-hash-table :test 'equal))
+  (judged '())
   root transport mclass since (pushed nil) (doomed nil))
 
 (deftype %view-designator ()
@@ -608,6 +610,7 @@ on a view-owned prop is applied with or without a handler."
                           (or (gethash id (%view-results view))
                               (multiple-value-bind (result explanation proof)
                                   (%judge-and-apply run view event)
+                                (push id (%view-judged view))
                                 (setf (gethash id (%view-explanations view))
                                       (cons explanation proof)
                                       (gethash id (%view-results view)) result)))))))))
@@ -619,6 +622,15 @@ on a view-owned prop is applied with or without a handler."
     (if entry
         (values (copy-tree (car entry)) (cdr entry))
         (values nil nil))))
+
+(defun ui-view-results (run view)
+  "UI thread. The results RUN remembers for the events of VIEW (a view id; one the
+run does not have: UI-UNKNOWN-VIEW), in the order the events were first judged:
+fresh copies of the plists UI-DELIVER returned. A resend adds none."
+  (%check-ui-thread run 'ui-view-results)
+  (let ((view (%known-view run view)))
+    (loop for id in (reverse (%view-judged view))
+          collect (copy-list (gethash id (%view-results view))))))
 
 ;;; ---- Slice UL (0.6.0): restoration records and the hand-off ----
 ;;;

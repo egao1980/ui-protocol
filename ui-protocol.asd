@@ -1,6 +1,6 @@
 (defsystem "ui-protocol"
-  :version "0.8.0"
-  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports, access per view; the wider vocabulary: headings, images, links, toolbars, scroll and split, sliders, switches and radio groups, popovers and context menus, listbox, tree and combobox on one selection model, view-owned node state, field states, drag and drop (U0, UA, UD, UR, UL, UV, UN)"
+  :version "0.9.0"
+  :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports, access per view; the wider vocabulary: headings, images, links, toolbars, scroll and split, sliders, switches and radio groups, popovers and context menus, listbox, tree and combobox on one selection model, view-owned node state, field states, drag and drop; a debugger and inspector of a running UI: the debugger seam, proofs of facts, event results and the act log as data, and tool windows in ui-protocol/debugger (U0, UA, UD, UR, UL, UV, UN, UT)"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "canvas-protocol" "0.9.0")
@@ -52,8 +52,9 @@
                (:file "headless")))
 
 (defsystem "ui-protocol/gallery"
-  :description "ui-protocol programs with scripts and checks, run by every backend probe"
-  :depends-on ("ui-protocol")
+  :description "ui-protocol programs with scripts and checks, run by every backend probe, and tool windows on live runs"
+  ;; the tool windows (slice UT): the debugger, on targets that have no display
+  :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/debugger" "bordeaux-threads")
   :pathname "gallery"
   :serial t
   :components ((:file "package")
@@ -63,11 +64,17 @@
 ;; written as ui-protocol programs. Only exported names of its dependencies.
 (defsystem "ui-protocol/debugger"
   :description "A debugger and inspector of a running ui-protocol UI: an inspection of a run, its snapshot, stops with the run's restarts, the tool window and its panels"
-  :depends-on ("ui-protocol" (:version "policy-protocol" "0.6.1"))
+  :depends-on ("ui-protocol" (:version "policy-protocol" "0.6.1") "bordeaux-threads")
   :pathname "debugger"
   :serial t
   :components ((:file "package")
-               (:file "debugger")))
+               (:file "debugger")
+               (:file "inspection")
+               (:file "snapshot")
+               (:file "stops")
+               (:file "window")
+               (:file "panels")
+               (:file "tool")))
 
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"

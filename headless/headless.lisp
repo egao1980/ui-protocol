@@ -366,14 +366,18 @@ removals in sibling order), any other by one walk that stops at it."
       (error 'stack-ui:ui-error :message (format nil "~S is not a headless run" run)))
     b))
 
+;;; Slice UT (0.9.0): MAKE-HEADLESS-UI also takes :DEBUGGER and :ACT-HISTORY, as
+;;; STACK-UI:MAKE-UI-RUN does.
+
 (defun make-headless-ui (program &rest options
                          &key backend name agent-access
                            commit-history away-timeout offline-rules event-rules
                            stale-rules restoration view-rules choose-rules
-                           view-class audience-rules view-access)
+                           view-class audience-rules view-access
+                           debugger act-history)
   (declare (ignore name agent-access commit-history away-timeout offline-rules event-rules
                    stale-rules restoration view-rules choose-rules
-                   view-class audience-rules view-access))
+                   view-class audience-rules view-access debugger act-history))
   ;; everything but :BACKEND is MAKE-UI-RUN's, with its defaults and checks
   (let ((run (apply #'stack-ui:make-ui-run program
                     (or backend (make-instance 'headless-backend))

@@ -77,6 +77,10 @@
 ;;; of the run as a :DETACHED link: while BACKEND-VIEW-LINK is on the stack
 ;;; for that, the same call answers the view's (:end OPS N) frame.
 
+;;; Slice UT (0.9.0): MAKE-UI-RUN also takes :DEBUGGER and :ACT-HISTORY, as
+;;; RUN-UI does (src/run.lisp, src/agent.lisp). No backend generic function was
+;;; added or changed.
+
 (defun make-ui-run (program backend &key name (agent-access :read)
                                       (commit-history 32) away-timeout offline-rules
                                       (event-rules (ui-event-rules)) stale-rules
@@ -84,7 +88,8 @@
                                       (choose-rules (ui-choose-rules))
                                       (view-class :full)
                                       (audience-rules (ui-audience-rules))
-                                      (view-access :act))
+                                      (view-access :act)
+                                      debugger (act-history 32))
   (check-type backend ui-backend)
   (%make-run program backend :name name :agent-access agent-access
                              :view-options (%view-options :commit-history commit-history
@@ -97,7 +102,9 @@
                                                           :choose-rules choose-rules
                                                           :view-class view-class
                                                           :audience-rules audience-rules
-                                                          :view-access view-access)))
+                                                          :view-access view-access
+                                                          :debugger debugger
+                                                          :act-history act-history)))
 
 (defun ui-run-start (run)
   (check-ui-thread run 'ui-run-start)
