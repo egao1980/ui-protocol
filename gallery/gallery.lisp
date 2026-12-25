@@ -420,7 +420,16 @@
   "The programs added after 0.5.0: (gallery-names) leaves them out, so a
 published probe that iterates it meets no node class it does not know.")
 
+(defparameter +un-names+ '(:vocabulary :selection)
+  "The programs slice UN (0.8.0) adds, by name: GALLERY-PROGRAM, GALLERY-SCRIPT,
+GALLERY-CHECKS and GALLERY-AGENT-SCRIPT take them. Whether (gallery-names :all
+t) lists them is open: the brief says so, a sealed test of 0.6.0 expects the
+eight names it has (.team-solve/task.md, \"Conflict\").")
+
 (defun %entry (name)
+  (when (member name +un-names+)
+    ;; the skeleton of slice UN: the two programs are named, not written
+    (error "ui-protocol 0.8.0 (slice UN) is not built yet: the gallery program ~S" name))
   (or (assoc name *gallery*)
       (error "no gallery program named ~S (one of ~S)" name (gallery-names :all t))))
 

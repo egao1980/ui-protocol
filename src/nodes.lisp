@@ -164,7 +164,15 @@
   ((key :initarg :key :initform nil :reader node-key)
    (enabled :initarg :enabled :initform t :reader node-enabled-p)
    (visible :initarg :visible :initform t :reader node-visible-p)
-   (a11y :initarg :a11y :initform nil :reader node-a11y))
+   (a11y :initarg :a11y :initform nil :reader node-a11y)
+   ;; slice UN (0.8.0), the extension props of every node (src/vocabulary.lisp)
+   (tooltip :initarg :tooltip :initform nil)
+   (context-menu :initarg :context-menu :initform nil)
+   (busy :initarg :busy :initform nil)
+   (drag :initarg :drag :initform nil)
+   (on-drop :initarg :on-drop :initform nil)
+   ;; the view-owned props: a plist, prop -> its initial value (:INITIAL-P)
+   (initial :initarg :initial :initform nil))
   (:documentation "Mixin of every ui-protocol node: key, enabled, visible, a11y."))
 
 (defclass ui-container (ui-node)
@@ -199,7 +207,11 @@
 (defclass table (canvas:table ui-node)
   ((on-sort :initarg :on-sort :initform nil)
    (on-page :initarg :on-page :initform nil)
-   (on-activate :initarg :on-activate :initform nil)))
+   (on-activate :initarg :on-activate :initform nil)
+   ;; slice UN: the selection model
+   (selection-mode :initarg :selection-mode :initform :none)
+   (selected :initarg :selected :initform nil)
+   (on-select :initarg :on-select :initform nil)))
 (defclass form (canvas:form ui-node on-submit-mixin) ())
 (defclass text-input (canvas:text-input ui-node on-change-mixin on-submit-mixin) ())
 (defclass textarea (canvas:textarea ui-node on-change-mixin on-submit-mixin) ())
@@ -232,18 +244,24 @@
 (defclass menu-bar (ui-container) ())
 
 (defclass menu (ui-container)
-  ((label :initarg :label :reader menu-label)))
+  ((label :initarg :label :reader menu-label)
+   ;; slice UN: a context menu says which node it was opened on
+   (on-open :initarg :on-open :initform nil)))
 
 (defclass menu-item (ui-node on-click-mixin)
   ((label :initarg :label :reader menu-item-label)
    (shortcut :initarg :shortcut :initform nil :reader menu-item-shortcut)
-   (checked :initarg :checked :initform nil :reader menu-item-checked-p)))
+   (checked :initarg :checked :initform nil :reader menu-item-checked-p)
+   ;; slice UN: :normal, :check or :radio
+   (kind :initarg :kind :initform :normal)))
 
 (defclass menu-separator (ui-node) ())
 
 (defclass dialog (ui-container on-close-mixin)
   ((title :initarg :title :initform nil :reader dialog-title)
-   (modal :initarg :modal :initform t :reader dialog-modal-p)))
+   (modal :initarg :modal :initform t :reader dialog-modal-p)
+   ;; slice UN: :none, :request or :any
+   (dismiss :initarg :dismiss :initform :request)))
 
 (defclass alert (ui-node on-close-mixin)
   ((text :initarg :text :reader alert-text)
@@ -271,6 +289,25 @@
 
 (defun %tree-error (node reason)
   (error 'ui-tree-error :node node :reason reason))
+
+;;; Slice UN (0.8.0), the contract's skeleton: what is not built yet signals
+;;; UN-PENDING, a plain ERROR and none of the conditions of conditions.lisp,
+;;; so that no test of a refusal passes by accident. The solver replaces
+;;; every call of %UN-PENDING and %UN-KEYS and then deletes the three forms.
+
+(define-condition un-pending (error)
+  ((what :initarg :what :reader un-pending-what))
+  (:report (lambda (condition stream)
+             (format stream "ui-protocol 0.8.0 (slice UN) is not built yet: ~S"
+                     (un-pending-what condition)))))
+
+(defun %un-pending (what)
+  (error 'un-pending :what what))
+
+(defun %un-keys (constructor &rest values)
+  "A constructor of 0.7.0 was given one of the arguments slice UN adds."
+  (when (some #'identity values)
+    (%un-pending constructor)))
 
 (defun %proper-list-p (object)
   (and (listp object) (handler-case (list-length object) (type-error () nil)) t))
@@ -570,12 +607,16 @@ string, or its PRINC text."
 
 ;;; ---- Constructors ----
 
-(defun text (string &key key (enabled t) (visible t) a11y)
+(defun text (string &key key (enabled t) (visible t) a11y
+                      tooltip context-menu busy drag on-drop)
+  (%un-keys 'text tooltip context-menu busy drag on-drop)
   (unless (stringp string) (%tree-error string :label))
   (%check-a11y a11y)
   (make-instance 'text :string string :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun button (label &key key on-click (enabled t) (visible t) a11y)
+(defun button (label &key key on-click (enabled t) (visible t) a11y
+                       tooltip context-menu busy drag on-drop)
+  (%un-keys 'button tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-click)
   (%check-a11y a11y)
@@ -583,25 +624,33 @@ string, or its PRINC text."
                          :enabled enabled :visible visible :a11y a11y))
 
 (defun stack (children &key (gap :m) (direction :vertical) id attrs key
-                         (enabled t) (visible t) a11y)
+                         (enabled t) (visible t) a11y
+                         tooltip context-menu busy drag on-drop)
+  (%un-keys 'stack tooltip context-menu busy drag on-drop)
   (%check-a11y a11y)
   (%canvas-node 'stack :children children :gap gap :direction direction :id id :attrs attrs
                        :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun grid (children &key (columns 2) (gap :m) id attrs key (enabled t) (visible t) a11y)
+(defun grid (children &key (columns 2) (gap :m) id attrs key (enabled t) (visible t) a11y
+                        tooltip context-menu busy drag on-drop)
+  (%un-keys 'grid tooltip context-menu busy drag on-drop)
   (%check-a11y a11y)
   (%canvas-node 'grid :children children :columns columns :gap gap :id id :attrs attrs
                       :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun card (children &key title footer id attrs key (enabled t) (visible t) a11y)
+(defun card (children &key title footer id attrs key (enabled t) (visible t) a11y
+                        tooltip context-menu busy drag on-drop)
+  (%un-keys 'card tooltip context-menu busy drag on-drop)
   (%check-label title)
   (%check-label footer)
   (%check-a11y a11y)
   (%canvas-node 'card :children children :title title :footer footer :id id :attrs attrs
                       :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun details (summary children &key open id attrs key on-toggle
-                                   (enabled t) (visible t) a11y)
+(defun details (summary children &key open (initial-open nil initial-open-p) id attrs key on-toggle
+                                   (enabled t) (visible t) a11y
+                                   tooltip context-menu busy drag on-drop)
+  (%un-keys 'details initial-open initial-open-p tooltip context-menu busy drag on-drop)
   (%check-label summary)
   (%check-handlers on-toggle)
   (%check-a11y a11y)
@@ -609,13 +658,18 @@ string, or its PRINC text."
                          :key key :on-toggle on-toggle :enabled enabled :visible visible
                          :a11y a11y))
 
-(defun fieldset (children &key legend id attrs key (enabled t) (visible t) a11y)
+(defun fieldset (children &key legend id attrs key (enabled t) (visible t) a11y
+                            tooltip context-menu busy drag on-drop)
+  (%un-keys 'fieldset tooltip context-menu busy drag on-drop)
   (%check-label legend)
   (%check-a11y a11y)
   (%canvas-node 'fieldset :children children :legend legend :id id :attrs attrs
                           :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun tabs (tabs &key id active content attrs key on-select (enabled t) (visible t) a11y)
+(defun tabs (tabs &key id active (initial-active nil initial-active-p) content attrs key on-select
+                    (enabled t) (visible t) a11y
+                    tooltip context-menu busy drag on-drop)
+  (%un-keys 'tabs initial-active initial-active-p tooltip context-menu busy drag on-drop)
   (%check-handlers on-select)
   (%check-a11y a11y)
   ;; Canvas's tabs check wants an :id (its tab buttons' hx-target); ui tabs do
@@ -628,25 +682,36 @@ string, or its PRINC text."
                                     :a11y a11y))))
     (if id node (reinitialize-instance node :id nil))))
 
-(defun code-block (text &key language id attrs key (enabled t) (visible t) a11y)
+(defun code-block (text &key language id attrs key (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag on-drop)
+  (%un-keys 'code-block tooltip context-menu busy drag on-drop)
   (check-type text string)
   (%check-a11y a11y)
   (%canvas-node 'code-block :text text :language language :id id :attrs attrs
                             :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun kv-list (pairs &key id attrs key (enabled t) (visible t) a11y)
+(defun kv-list (pairs &key id attrs key (enabled t) (visible t) a11y
+                        tooltip context-menu busy drag on-drop)
+  (%un-keys 'kv-list tooltip context-menu busy drag on-drop)
   (check-type pairs list)
   (%check-a11y a11y)
   (%canvas-node 'kv-list :pairs pairs :id id :attrs attrs
                          :key key :enabled enabled :visible visible :a11y a11y))
 
-(defun badge (text &key (status :neutral) id attrs key (enabled t) (visible t) a11y)
+(defun badge (text &key (status :neutral) id attrs key (enabled t) (visible t) a11y
+                     tooltip context-menu busy drag on-drop)
+  (%un-keys 'badge tooltip context-menu busy drag on-drop)
   (%check-a11y a11y)
   (%canvas-node 'badge :text text :status status :id id :attrs attrs
                        :key key :enabled enabled :visible visible :a11y a11y))
 
 (defun table (rows columns &key id sort page page-size caption (empty "No rows") attrs
-                             key on-sort on-page on-activate (enabled t) (visible t) a11y)
+                             key on-sort on-page on-activate
+                             (selection-mode :none) selected (initial-selected nil initial-selected-p) on-select
+                             (enabled t) (visible t) a11y
+                             tooltip context-menu busy drag on-drop)
+  (%un-keys 'table (not (eq selection-mode :none)) selected initial-selected initial-selected-p
+            on-select tooltip context-menu busy drag on-drop)
   (check-type rows sequence)
   (check-type columns list)
   (%check-label caption)
@@ -660,14 +725,20 @@ string, or its PRINC text."
                        :key key :on-sort on-sort :on-page on-page :on-activate on-activate
                        :enabled enabled :visible visible :a11y a11y))
 
-(defun form (children &key id attrs key on-submit (enabled t) (visible t) a11y)
+(defun form (children &key id attrs key on-submit (enabled t) (visible t) a11y
+                        tooltip context-menu busy drag on-drop)
+  (%un-keys 'form tooltip context-menu busy drag on-drop)
   (%check-handlers on-submit)
   (%check-a11y a11y)
   (%canvas-node 'form :children children :id id :attrs attrs :key key :on-submit on-submit
                       :enabled enabled :visible visible :a11y a11y))
 
-(defun text-input (name &key label value placeholder required error id attrs
-                          key on-change on-submit (enabled t) (visible t) a11y)
+(defun text-input (name &key label value (initial-value nil initial-value-p) placeholder required
+                          read-only description error id attrs
+                          key on-change on-submit (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag on-drop)
+  (%un-keys 'text-input initial-value initial-value-p read-only description
+            tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-change on-submit)
   (%check-a11y a11y)
@@ -676,8 +747,12 @@ string, or its PRINC text."
                             :key key :on-change on-change :on-submit on-submit
                             :enabled enabled :visible visible :a11y a11y))
 
-(defun textarea (name &key label value rows placeholder required error id attrs
-                        key on-change on-submit (enabled t) (visible t) a11y)
+(defun textarea (name &key label value (initial-value nil initial-value-p) rows placeholder required
+                        read-only description error id attrs
+                        key on-change on-submit (enabled t) (visible t) a11y
+                        tooltip context-menu busy drag on-drop)
+  (%un-keys 'textarea initial-value initial-value-p read-only description
+            tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-change on-submit)
   (%check-a11y a11y)
@@ -686,8 +761,12 @@ string, or its PRINC text."
                           :id id :attrs attrs :key key :on-change on-change
                           :on-submit on-submit :enabled enabled :visible visible :a11y a11y))
 
-(defun number-input (name &key label value min max step required error id attrs
-                            key on-change (enabled t) (visible t) a11y)
+(defun number-input (name &key label value (initial-value nil initial-value-p) min max step required
+                            read-only description error id attrs
+                            key on-change (enabled t) (visible t) a11y
+                            tooltip context-menu busy drag on-drop)
+  (%un-keys 'number-input initial-value initial-value-p read-only description
+            tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-change)
   (%check-a11y a11y)
@@ -696,8 +775,12 @@ string, or its PRINC text."
                               :attrs attrs :key key :on-change on-change
                               :enabled enabled :visible visible :a11y a11y))
 
-(defun date-input (name &key label value min max required error id attrs
-                          key on-change (enabled t) (visible t) a11y)
+(defun date-input (name &key label value (initial-value nil initial-value-p) min max required
+                          read-only description error id attrs
+                          key on-change (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag on-drop)
+  (%un-keys 'date-input initial-value initial-value-p read-only description
+            tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-change)
   (%check-a11y a11y)
@@ -706,8 +789,12 @@ string, or its PRINC text."
                             :key key :on-change on-change
                             :enabled enabled :visible visible :a11y a11y))
 
-(defun checkbox (name &key label checked (value "on") error id attrs
-                        key on-change (enabled t) (visible t) a11y)
+(defun checkbox (name &key label checked (initial-checked nil initial-checked-p) (value "on")
+                        read-only description error id attrs
+                        key on-change (enabled t) (visible t) a11y
+                        tooltip context-menu busy drag on-drop)
+  (%un-keys 'checkbox initial-checked initial-checked-p read-only description
+            tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-change)
   (%check-a11y a11y)
@@ -715,8 +802,12 @@ string, or its PRINC text."
                           :error error :id id :attrs attrs :key key :on-change on-change
                           :enabled enabled :visible visible :a11y a11y))
 
-(defun select-input (name options &key label value required error id attrs
-                                    key on-change (enabled t) (visible t) a11y)
+(defun select-input (name options &key label value (initial-value nil initial-value-p) required
+                                    read-only description error id attrs
+                                    key on-change (enabled t) (visible t) a11y
+                                    tooltip context-menu busy drag on-drop)
+  (%un-keys 'select-input initial-value initial-value-p read-only description
+            tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-change)
   (%check-a11y a11y)
@@ -725,7 +816,9 @@ string, or its PRINC text."
                               :key key :on-change on-change
                               :enabled enabled :visible visible :a11y a11y))
 
-(defun submit-button (label &key name value id attrs key on-click (enabled t) (visible t) a11y)
+(defun submit-button (label &key name value id attrs key on-click (enabled t) (visible t) a11y
+                              tooltip context-menu busy drag on-drop)
+  (%un-keys 'submit-button tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-click)
   (%check-a11y a11y)
@@ -734,7 +827,9 @@ string, or its PRINC text."
                                :enabled enabled :visible visible :a11y a11y))
 
 (defun chart (kind &key series x-axis y-axis title description (legend :auto)
-                     (width 640) (height 360) (bins 10) key (enabled t) (visible t) a11y)
+                     (width 640) (height 360) (bins 10) key (enabled t) (visible t) a11y
+                     tooltip context-menu busy drag on-drop)
+  (%un-keys 'chart tooltip context-menu busy drag on-drop)
   (%check-label title)
   (%check-label description)
   (%check-a11y a11y)
@@ -751,7 +846,9 @@ string, or its PRINC text."
     (%tree-error value :size)))
 
 (defun window (children &key key title width height min-width min-height (resizable t)
-                          on-close on-resize on-focus on-drop (enabled t) (visible t) a11y)
+                          on-close on-resize on-focus on-drop (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag)
+  (%un-keys 'window tooltip context-menu busy drag)
   (%check-label title)
   (mapc #'%check-size (list width height min-width min-height))
   (%check-handlers on-close on-resize on-focus on-drop)
@@ -761,14 +858,18 @@ string, or its PRINC text."
                          :on-close on-close :on-resize on-resize :on-focus on-focus
                          :on-drop on-drop :enabled enabled :visible visible :a11y a11y))
 
-(defun menu-bar (menus &key key (enabled t) (visible t) a11y)
+(defun menu-bar (menus &key key (enabled t) (visible t) a11y
+                         tooltip context-menu busy drag on-drop)
+  (%un-keys 'menu-bar tooltip context-menu busy drag on-drop)
   (dolist (m (%flatten menus))
     (unless (typep m 'menu) (%tree-error m :menu)))
   (%check-a11y a11y)
   (make-instance 'menu-bar :children menus :key key :enabled enabled :visible visible
                            :a11y a11y))
 
-(defun menu (label items &key key (enabled t) (visible t) a11y)
+(defun menu (label items &key key on-open (enabled t) (visible t) a11y
+                           tooltip context-menu busy drag on-drop)
+  (%un-keys 'menu on-open tooltip context-menu busy drag on-drop)
   (%check-label label)
   (dolist (i (%flatten items))
     (unless (typep i '(or menu-item menu-separator menu)) (%tree-error i :menu)))
@@ -776,7 +877,10 @@ string, or its PRINC text."
   (make-instance 'menu :label label :children items :key key :enabled enabled
                        :visible visible :a11y a11y))
 
-(defun menu-item (label &key key shortcut checked on-click (enabled t) (visible t) a11y)
+(defun menu-item (label &key key shortcut checked (kind :normal) on-click
+                          (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag on-drop)
+  (%un-keys 'menu-item (not (eq kind :normal)) tooltip context-menu busy drag on-drop)
   (%check-label label)
   (%check-handlers on-click)
   (%check-a11y a11y)
@@ -788,7 +892,10 @@ string, or its PRINC text."
 (defun menu-separator (&key key)
   (make-instance 'menu-separator :key key))
 
-(defun dialog (children &key key title (modal t) on-close (enabled t) (visible t) a11y)
+(defun dialog (children &key key title (modal t) (dismiss :request) on-close
+                          (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag on-drop)
+  (%un-keys 'dialog (not (eq dismiss :request)) tooltip context-menu busy drag on-drop)
   (%check-label title)
   (%check-handlers on-close)
   (%check-a11y a11y)
@@ -797,7 +904,9 @@ string, or its PRINC text."
 
 (defparameter +alert-kinds+ '(:info :warning :error :question))
 
-(defun alert (text &key key title (kind :info) buttons on-close (enabled t) (visible t) a11y)
+(defun alert (text &key key title (kind :info) buttons on-close (enabled t) (visible t) a11y
+                     tooltip context-menu busy drag on-drop)
+  (%un-keys 'alert tooltip context-menu busy drag on-drop)
   (unless (stringp text) (%tree-error text :label))
   (%check-label title)
   (unless (member kind +alert-kinds+) (%tree-error kind :kind))
@@ -813,7 +922,9 @@ string, or its PRINC text."
 (defparameter +file-chooser-modes+ '(:open :save :directory))
 
 (defun file-chooser (&key key (mode :open) title filters multiple directory on-choose
-                       on-cancel (enabled t) (visible t) a11y)
+                       on-cancel (enabled t) (visible t) a11y
+                       tooltip context-menu busy drag on-drop)
+  (%un-keys 'file-chooser tooltip context-menu busy drag on-drop)
   (unless (member mode +file-chooser-modes+) (%tree-error mode :mode))
   (%check-label title)
   (unless (and (%proper-list-p filters)
@@ -832,7 +943,9 @@ string, or its PRINC text."
                                :on-choose on-choose :on-cancel on-cancel
                                :enabled enabled :visible visible :a11y a11y))
 
-(defun tray (&key key icon tooltip menu on-click (enabled t) (visible t) a11y)
+(defun tray (&key key icon tooltip menu on-click (enabled t) (visible t) a11y
+               context-menu busy drag on-drop)
+  (%un-keys 'tray context-menu busy drag on-drop)
   (unless (or (null icon) (stringp icon)) (%tree-error icon :icon))
   (%check-label tooltip)
   (unless (or (null menu) (typep menu 'menu)) (%tree-error menu :menu))
@@ -841,7 +954,9 @@ string, or its PRINC text."
   (make-instance 'tray :key key :icon icon :tooltip tooltip :children (and menu (list menu))
                        :on-click on-click :enabled enabled :visible visible :a11y a11y))
 
-(defun drawing-view (&key key (enabled t) (visible t) a11y)
+(defun drawing-view (&key key (enabled t) (visible t) a11y
+                       tooltip context-menu busy drag on-drop)
+  (%un-keys 'drawing-view tooltip context-menu busy drag on-drop)
   (%check-a11y a11y)
   (make-instance 'drawing-view :key key :enabled enabled :visible visible :a11y a11y))
 
@@ -937,7 +1052,9 @@ string, or its PRINC text."
        (loop for (a b) on indices always (or (null b) (< a b)))))
 
 (defun collection (rows &key total offset indices on-range (gap :m) (direction :vertical)
-                          id attrs key (enabled t) (visible t) a11y)
+                          id attrs key (enabled t) (visible t) a11y
+                          tooltip context-menu busy drag on-drop)
+  (%un-keys 'collection tooltip context-menu busy drag on-drop)
   (let ((count (length (%flatten rows))))
     (unless (or (null total) (%index-p total))
       (%tree-error total :total))
