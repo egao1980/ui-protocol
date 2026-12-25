@@ -613,6 +613,18 @@ nothing is mounted any more, in any mirror (slice UV)."
   (check-type assume list)
   (%answers (%run-base run) pattern assume))
 
+(defun ui-why (run fact &key assume)
+  "UI thread. Why FACT, a ground atom, holds on RUN's fact base and rules, with the
+facts ASSUME (a list) added for this read -> (values base-facts proof): the base
+facts logic-protocol's proof rests on, and that proof; NIL and NIL when FACT does
+not hold. A given fact is its own base fact."
+  (%check-ui-thread run 'ui-why)
+  (check-type assume list)
+  (let ((proof (stack-logic:explain (%run-base run) fact :assume assume)))
+    (if (typep proof 'stack-logic:proof)
+        (values (copy-tree (stack-logic:proof-base-facts proof)) proof)
+        (values nil nil))))
+
 (defun %changes-since (run commit)
   "UI thread -> (values changes current complete-p): UI-CHANGES-SINCE."
   (let ((current (%run-commit run)))
@@ -1034,7 +1046,7 @@ from the forms, once, when a run is made: what no rule derives is not asked."
                         (event-rules (ui-event-rules)) stale-rules
                         restoration view-rules (choose-rules (ui-choose-rules))
                         (view-class :full) (audience-rules (ui-audience-rules))
-                        (view-access :act))
+                        (view-access :act) debugger (act-history 32))
   "The UD, UR, UL and UV options of a run, checked -> the initargs of UI-RUN
 that hold them. A bad value is a TYPE-ERROR; a logic backend without the
 features the rules need is a UI-ERROR; a bad rule set signals logic-protocol's
@@ -1046,6 +1058,8 @@ UI-QUERY. RESTORATION: an alist (view . record), checked as a report is.
 VIEW-ACCESS: a level or a policy, as AGENT-ACCESS-POLICY takes them."
   (check-type commit-history (integer 0))
   (check-type away-timeout (or null (real (0))))
+  (check-type debugger (or null function))
+  (check-type act-history (integer 0))
   (check-type event-rules list)
   (check-type view-rules list)
   (check-type choose-rules list)
@@ -1071,6 +1085,9 @@ VIEW-ACCESS: a level or a policy, as AGENT-ACCESS-POLICY takes them."
           ;; the TYPE-ERROR of a bad level is AGENT-ACCESS-POLICY's
           :view-policy (agent-access-policy view-access)
           :echo-ruled (%derives-p rules :echo-to)
+          ;; slice UT
+          :debugger debugger
+          :act-history act-history
           :base (%make-base rules)
           :rules-program (stack-logic:make-program
                           :rules +run-rules+

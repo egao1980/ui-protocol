@@ -215,6 +215,19 @@ what it returns, model and command, is dropped.")
     (setf (gethash +program-principal+ table) t)
     table))
 
+;;; ---- Slice UT (0.9.0), all additions: the debugger seam ----
+;;; RUN-UI and MAKE-UI-RUN take :DEBUGGER, a function of (condition run) or
+;;; NIL (the default). %WITH-RUN, which every start and every batch passes,
+;;; calls it for each UI-ERROR signalled there that no handler nearer to the
+;;; signal took: on the UI thread, inside the signal, with *UI* the run and the
+;;; restarts live, ABORT-RUN among them. It invokes a restart, or returns and
+;;; the condition goes on to the handlers around the run. The function is read
+;;; at the condition, so (setf (ui-run-debugger run) function), from any
+;;; thread, holds from the next one. A run without one pays a HANDLER-BIND per
+;;; batch.
+;;; They also take :ACT-HISTORY, how many records of the act log the run keeps
+;;; (UI-ACT-LOG, src/agent.lisp).
+
 ;;; ---- Slice UV (0.7.0), all additions: several views per run ----
 ;;; The run keeps its own mirror as before and, in CLASS-MIRRORS, one more per
 ;;; view class in use that the program lists (src/frames.lisp). What the UV
@@ -331,7 +344,10 @@ a list of view ids and :DISPLAY."
    (waiters :initform nil :accessor %run-waiters)
    (tickets :initform nil :accessor %run-tickets)
    (hub :initform nil :accessor %run-hub)
-   (commit-waiters :initform nil :accessor %run-commit-waiters))
+   (commit-waiters :initform nil :accessor %run-commit-waiters)
+   (debugger :initarg :debugger :initform nil :accessor %run-debugger)
+   (act-history :initarg :act-history :initform 32 :reader %run-act-history)
+   (act-log :initform nil :accessor %run-act-log))
   (:documentation "One run of a program on a backend. Slots other than PROGRAM,
 BACKEND, NAME and AGENT-ACCESS are the implementation's to use or replace.
 STATE: :new, :running, :done (quit) or :aborted. QUEUE: a FIFO of (:message m
@@ -353,7 +369,9 @@ gave up on. VIEW-RULES, CHOOSE-RULES: set once, when the run is made (they are
 in BASE beside the event rules). CHOICES: one record (key-path path-string
 choose index order) per CHOOSE of the tree last reconciled, in tree order.
 DEPENDS: the program that reads what a choose depends on from the rule forms,
-made when first asked. TICKETS (the agent tickets of the batch being
+made when first asked. DEBUGGER: one slot write or read, from any thread.
+ACT-LOG: the records of UI-ACT, newest first, at most ACT-HISTORY of them,
+under LOCK. TICKETS (the agent tickets of the batch being
 processed), VIEWS and everything else: only on the UI thread."))
 
 (setf (documentation 'ui-run-view-class 'function)
@@ -1243,13 +1261,38 @@ running) so a toolkit loop exits."
       (%end-views run nil)
       (%backend-op run 'backend-quit))))
 
+(defun ui-run-debugger (run)
+  "Any thread. The function of (condition run) RUN calls for a UI-ERROR of a start
+or a batch (the run option :DEBUGGER), or NIL. It is called for a condition that is
+signalled while *UI* is RUN, so not for one of a run stepped inside RUN's batch."
+  (%check-run run 'ui-run-debugger)
+  (%run-debugger run))
+
+(defun (setf ui-run-debugger) (function run)
+  "Any thread. FUNCTION, a function of (condition run) or NIL (else a TYPE-ERROR),
+holds from RUN's next condition."
+  (%check-run run 'ui-run-debugger)
+  (check-type function (or null function))
+  (setf (%run-debugger run) function))
+
+(defun %call-debugger (run condition)
+  "UI thread, inside the signal of CONDITION: RUN's debugger function, read now.
+When it returns, or there is none, the condition goes on. A condition signalled
+while *UI* is another run, one stepped inside RUN's batch, is not RUN's."
+  (let ((function (%run-debugger run)))
+    (when (and function (eq *ui* run))
+      (funcall function condition run))))
+
 (defmacro %with-run ((run) &body body)
-  "BODY with *UI* and *UI-BACKEND* bound and the ABORT-RUN restart."
+  "BODY with *UI* and *UI-BACKEND* bound, the ABORT-RUN restart and, inside it, the
+run's debugger function for every UI-ERROR (slice UT)."
   (let ((r (gensym "RUN")))
     `(let* ((,r ,run)
             (*ui* ,r)
             (*ui-backend* (ui-run-backend ,r)))
-       (restart-case (progn ,@body)
+       (restart-case
+           (handler-bind ((ui-error (lambda (condition) (%call-debugger ,r condition))))
+             ,@body)
          (abort-run ()
            :report "End the run."
            (%abort ,r))))))
@@ -1331,7 +1374,8 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                          stale-rules
                          restoration view-rules (choose-rules (ui-choose-rules))
                          (view-class :full) (audience-rules (ui-audience-rules))
-                         (view-access :act))
+                         (view-access :act)
+                         debugger (act-history 32))
   (let ((backend (or backend *ui-backend*
                      (restart-case (error 'ui-no-backend)
                        (use-value (other)
@@ -1355,7 +1399,9 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                                      :choose-rules choose-rules
                                      :view-class view-class
                                      :audience-rules audience-rules
-                                     :view-access view-access)))
+                                     :view-access view-access
+                                     :debugger debugger
+                                     :act-history act-history)))
     (flet ((here () (%run-ui program backend name agent-access view-options))
            (on-main ()
              (%call-on-main-thread

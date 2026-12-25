@@ -39,6 +39,19 @@
 ;;; :fire (the agent's :drop names its source by key path, an event carries
 ;;; the payload).
 
+;;;
+;;; Slice UT (0.9.0): two tool windows, listed by (gallery-names :tools t) only:
+;;; :debugger (the tool window of ui-protocol/debugger on a live run of :todo)
+;;; and :restarts (its panel :stops on a run whose update signals on :boom).
+;;; GALLERY-PROGRAM starts the target, a run on its own thread and a headless
+;;; backend, and returns the tool window's program; (gallery-tool-target
+;;; program) is the target, which the caller stops with UI-STOP. Three more
+;;; script steps, for tools only: (:target-send message), a UI-SEND to the
+;;; target; (:await key-path) and (:await-absent key-path), batches of the tool
+;;; window in real time, for at most ten seconds, until a node is mounted there
+;;; or none is. The target answers on its own thread, so a step that depends on
+;;; it comes after an :await.
+
 (defun put (plist key value)
   "A copy of PLIST with KEY set to VALUE."
   (let ((copy (copy-list plist)))
@@ -605,23 +618,132 @@ listed by neither (gallery-names) nor (gallery-names :all t). The brief leaves
 the listing to the owner: a sealed test of 0.6.0 pins (gallery-names :all t)
 to its eight names, and published backend probes iterate (gallery-names).")
 
+;;; ---- tools (slice UT): the debugger on a live run ----
+
+(defclass breakable ()
+  ()
+  (:documentation "The target of :restarts: its update signals on the message :BOOM."))
+
+(defmethod ui-init ((p breakable))
+  (values 0 nil))
+
+(defmethod ui-update ((p breakable) model message)
+  (values (case message
+            (:boom (error "the scripted condition of the gallery"))
+            (:count (1+ model))
+            (t model))
+          nil))
+
+(defmethod ui-view ((p breakable) model)
+  (window (list (text (format nil "~D" model) :key "count")
+                (button "Count" :key "add" :on-click :count)
+                (button "Break" :key "break" :on-click :boom))
+          :key "main" :title "Breakable"))
+
+(defparameter *tool-gallery*
+  '((:debugger (todo)
+               ((:await ("debugger" "panels" "tree" "rows" 1))
+                (:fire ("debugger" "panels" "tree" "rows" 1) :click)
+                (:target-send (:add "milk"))
+                (:fire ("debugger" "panels") :select "facts")
+                ;; the answer passes the target's loop after the message
+                (:fire ("debugger" "panels" "facts" "rows" "(:ENABLED 1)") :click)
+                (:await ("debugger" "panels" "facts" "why"))
+                (:fire ("debugger" "bar" "refresh") :click)
+                (:advance 1)
+                (:await ("debugger" "panels" "facts" "rows" "(:COMMIT 2)")))
+               ((:prop ("debugger" "panels") :active "facts")
+                (:prop ("debugger" "panels" "facts" "relation") :value "all")
+                (:prop ("debugger" "bar" "refresh") :enabled t)
+                (:absent ("debugger" "panels" "facts" "rows" "(:COMMIT 1)"))
+                (:absent ("debugger" "stop"))
+                (:quit-p nil)))
+    (:restarts (breakable :panels (:stops))
+               ((:target-send :boom)
+                (:await ("debugger" "stop" "restarts" "r1"))
+                ;; the second restart of a UI-UPDATE-ERROR is SKIP-MESSAGE
+                (:fire ("debugger" "stop" "restarts" "r1") :click)
+                (:await-absent ("debugger" "stop")))
+               ((:prop ("debugger" "panels") :active "stops")
+                (:absent ("debugger" "stop"))
+                (:quit-p nil))))
+  "(name (target-class . make-debugger-options) script checks) per tool window
+of slice UT (0.9.0), listed by (gallery-names :tools t).")
+
 (defun %entry (name)
   (or (assoc name *gallery*)
       (assoc name *un-gallery*)
+      (assoc name *tool-gallery*)
       (error "no gallery program named ~S (one of ~S, or of ~S)" name
-             (gallery-names :all t) (mapcar #'first *un-gallery*))))
+             (gallery-names :all t)
+             (append (mapcar #'first *un-gallery*) (gallery-names :tools t)))))
 
-(defun gallery-names (&key all)
+(defun gallery-names (&key all tools)
   "The program names, in order. Without ALL, the names of 0.5.0: what a
 published backend probe iterates. With ALL, also the programs later slices
-added."
-  (let ((names (mapcar #'first *gallery*)))
-    (if all
-        names
-        (remove-if (lambda (name) (member name +later-names+)) names))))
+added. With TOOLS, the tool windows instead: each has a target of its own
+(GALLERY-TOOL-TARGET), and script steps the other programs do not use."
+  (if tools
+      (mapcar #'first *tool-gallery*)
+      (let ((names (mapcar #'first *gallery*)))
+        (if all
+            names
+            (remove-if (lambda (name) (member name +later-names+)) names)))))
+
+(defun %start-target (program)
+  "A live run of PROGRAM on a thread of its own, on a headless backend, with
+:AGENT-ACCESS :ACT. The thread ends with the run. A stop nobody answers skips the
+message: a probe does not reach the Lisp debugger."
+  (let ((lock (bt:make-lock "gallery target"))
+        (known (bt:make-condition-variable))
+        (answer nil))
+    (flet ((tell (run)
+             (bt:with-lock-held (lock)
+               (unless answer
+                 (setf answer (list run))
+                 (bt:condition-notify known)))))
+      (bt:make-thread
+       (lambda ()
+         (unwind-protect
+              (handler-bind ((ui-update-error
+                               (lambda (condition)
+                                 (let ((skip (find-restart 'skip-message condition)))
+                                   ;; none: the condition goes on
+                                   (when skip (invoke-restart skip))))))
+                (let* ((backend (make-instance 'stack-ui-headless:headless-backend))
+                       (run (make-ui-run program backend :agent-access :act)))
+                  (unwind-protect (progn (ui-run-start run)
+                                    (tell run)
+                                    (backend-run-loop backend run))
+                    (backend-stop backend))))
+           ;; it did not start
+           (tell nil)))
+       :name "ui-protocol gallery target")
+      (bt:with-lock-held (lock)
+        (loop until answer do (bt:condition-wait known lock)))
+      (or (first answer)
+          (error "the gallery target ~S did not start" program)))))
+
+(defun %tool-program (target-class &rest options)
+  "The tool window's program on a new target, which has the inspection's debugger."
+  (let* ((target (%start-target (make-instance target-class)))
+         (inspection (stack-ui-debugger:ui-inspect target)))
+    (setf (ui-run-debugger target) (stack-ui-debugger:ui-inspection-debugger inspection))
+    (apply #'stack-ui-debugger:make-debugger inspection options)))
 
 (defun gallery-program (name)
-  (make-instance (second (%entry name))))
+  "A new program of the gallery. A tool's comes with its target, a live run on its own
+thread: stop that run (GALLERY-TOOL-TARGET, UI-STOP) when the tool is done."
+  (let ((maker (second (%entry name))))
+    (if (consp maker)
+        (apply #'%tool-program maker)
+        (make-instance maker))))
+
+(defun gallery-tool-target (program)
+  "The target run of PROGRAM, a tool of the gallery (GALLERY-PROGRAM); NIL for a
+program that is no tool window."
+  (when (typep program 'stack-ui-debugger:debugger)
+    (stack-ui-debugger:ui-inspection-run (stack-ui-debugger:debugger-inspection program))))
 
 (defun gallery-script (name)
   (copy-tree (third (%entry name))))

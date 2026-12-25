@@ -108,6 +108,18 @@
 ;;;   the list empty, when the run no longer keeps every commit after COMMIT:
 ;;;   read the tree again.
 
+;;; Slice UT (0.9.0), all additions:
+;;; - (ui-check-access run action &key resource context) any thread: the
+;;;   access check itself, for a tool that lets an agent do something to a run
+;;;   beside UI-ACT (ui-protocol/debugger: attaching is "read", a restart is
+;;;   "restart"). A read with no root asks through it.
+;;; - (ui-act-log &key run) any thread, a read -> the last :ACT-HISTORY records
+;;;   of the log above as data, oldest first: (:agent :action :path :payload
+;;;   :outcome), then :commit for :performed (left out when the batch did not
+;;;   return) or :reason for :refused. (ui-run-act-history run).
+;;; - (ui-tree-text tree &key depth): the levels below the nodes given that
+;;;   get a line; NIL, all of them.
+
 ;;; ---- Roles ----
 
 (defgeneric node-role (node)
@@ -774,16 +786,18 @@ request."
 
 (defun %decide (run action key-path role
                 &key (policy (agent-access-policy (ui-run-agent-access run)))
-                  (context (list (list 'run (ui-run-name run)))))
+                  (context (list (list 'run (ui-run-name run))))
+                  (resource (and key-path (ui-path-string key-path))))
   "The one policy evaluation of an access check -> the decision. ACTION is the
 request's action string; KEY-PATH NIL: no resource; ROLE NIL: no role fact.
 POLICY and CONTEXT (slice UV, the access of a view): the policy asked, the
-run's :AGENT-ACCESS by default, and the context facts ROLE is added to."
+run's :AGENT-ACCESS by default, and the context facts ROLE is added to.
+RESOURCE (slice UT): a resource that is no key path."
   (stack-policy:evaluate-policy
    policy
    (stack-policy:make-policy-request
     :action action
-    :resources (and key-path (list (ui-path-string key-path)))
+    :resources (and resource (list resource))
     :context (append context (and role (list (list 'role role)))))))
 
 (defun %granted-p (run action key-path payload decision)
@@ -803,14 +817,34 @@ when no handler takes one, nobody was there to say yes."
               nil)))
     (t nil)))
 
+(defun ui-check-access (run action &key resource context)
+  "Any thread. Ask the :AGENT-ACCESS policy of RUN (a run designator, as UI-TREE's)
+for ACTION, a keyword: the request's action is its name in lower case, its
+resource RESOURCE (a string, or NIL for none), its context (run NAME) and the
+facts CONTEXT, a list -> (values decision run) when it is permitted. :ASK asks the
+caller's handlers (UI-ACTION-NEEDS-APPROVAL). Anything but a permit:
+UI-NOT-ACTIONABLE with ACTION, the reason :denied, no key path and the decision."
+  (check-type action keyword)
+  (check-type resource (or null string))
+  (check-type context list)
+  (let* ((run (%designated-run run))
+         (decision (%decide run (string-downcase action) nil nil
+                            :resource resource
+                            :context (cons (list 'run (ui-run-name run)) context))))
+    (unless (%granted-p run action nil nil decision)
+      (%not-actionable run action nil :denied :decision decision))
+    (values decision run)))
+
 (defun %check-read (run root)
   "The access check of a read on ROOT (a key path, or NIL), before the tree is
 looked at: UI-NOT-ACTIONABLE with action :READ and reason :denied when refused."
   (check-type root list)
-  (let* ((role (and root (%on-ui-thread run (lambda () (%role-at run root)))))
-         (decision (%decide run "read" root role)))
-    (unless (%granted-p run :read root nil decision)
-      (%not-actionable run :read root :denied :decision decision))))
+  (if (null root)
+      (ui-check-access run :read)
+      (let* ((role (%on-ui-thread run (lambda () (%role-at run root))))
+             (decision (%decide run "read" root role)))
+        (unless (%granted-p run :read root nil decision)
+          (%not-actionable run :read root :denied :decision decision)))))
 
 ;;; ---- Reading ----
 
@@ -828,13 +862,14 @@ looked at: UI-NOT-ACTIONABLE with action :READ and reason :denied when refused."
     (%check-read run within)
     (values (%on-ui-thread run (lambda () (%find run role name class within))))))
 
-(defun ui-tree-text (tree)
+(defun ui-tree-text (tree &key depth)
   "TREE (one agent node, or a list of them) as an outline: one line per node,
 two spaces per level: role, name, [key path], the rows note of a collection,
 #index of a row, = value, (flags). The rows note (slice UL): rows A-B for a
 window by offset (the children not shown by :DEPTH count), runs separated by
 a comma for indices (rows 3, 40-41), no rows for an empty window, then
-of TOTAL when the total is known."
+of TOTAL when the total is known. DEPTH (slice UT): the levels printed below the
+nodes given (0: their own lines only); NIL, all."
   (with-output-to-string (out)
     (labels ((text (object)
                (with-standard-io-syntax
@@ -912,8 +947,9 @@ of TOTAL when the total is known."
                                         "<redacted>"
                                         (text (first value))))
                          (flags agent-node)))
-               (dolist (child (getf agent-node :children))
-                 (line child (1+ level)))))
+               (unless (eql level depth)
+                 (dolist (child (getf agent-node :children))
+                   (line child (1+ level))))))
       (if (keywordp (first tree))
           (line tree 0)
           (dolist (agent-node tree)
@@ -1085,6 +1121,22 @@ node's key path, when it has an :ON-OPEN."
                                (push box (%run-waiters run)))))))
                   nil)))))))
 
+(defun %note-act (run agent action key-path shown became commit)
+  "Slice UT, any thread: the record of one log line of UI-ACT, for UI-ACT-LOG.
+BECAME: :PERFORMED (COMMIT: the commit the call returns, or NIL), or the reason
+of the refusal. SHOWN: the payload as the log shows it."
+  (let ((history (%run-act-history run)))
+    (when (plusp history)
+      (let ((record (list* :agent agent :action action :path (copy-list key-path)
+                           :payload shown
+                           (if (eq became :performed)
+                               (list* :outcome :performed (and commit (list :commit commit)))
+                               (list :outcome :refused :reason became)))))
+        (bt:with-lock-held ((%run-lock run))
+          (let ((log (cons record (%run-act-log run))))
+            (setf (%run-act-log run)
+                  (if (> (length log) history) (subseq log 0 history) log))))))))
+
 (defun %act (run key-path action value agent &optional base)
   "UI-ACT's steps for one key path, in the calling thread -> (values plist
 commit): the commit report and the run's commit number after the action.
@@ -1113,10 +1165,12 @@ after REBASE or FORCE."
           ;; (the node stopped being actionable: one of the call's own checks)
           (became :performed))
       (unless (%granted-p run action key-path shown decision)
+        (%note-act run agent action key-path shown :denied nil)
         (apply #'stack-log:warn "ui-act refused" (append fields (list :reason :denied)))
         (%not-actionable run action key-path :denied :payload shown :decision decision))
       (let ((off-thread (not (%ui-thread-p run)))
-            (forced nil))
+            (forced nil)
+            (commit nil))
         (unwind-protect
              (loop
                (let* ((ticket (%make-ticket agent))
@@ -1129,13 +1183,16 @@ after REBASE or FORCE."
                  (cond ((null outcome)
                         (setf became :performed)
                         (return
-                         (cond ;; the ticket holds the commit number of its report
-                           (box (let ((plist (%box-wait box)))
-                                  (values plist (%ticket-commit ticket))))
-                           ((eq (%ticket-state ticket) :done)
-                            (values (%ticket-result ticket) (%ticket-commit ticket)))
-                           (t (values (list :ops 0 :changed nil :closed nil)
-                                      (ui-run-commit run))))))
+                         (multiple-value-bind (plist number)
+                             (cond ;; the ticket holds the commit number of its report
+                               (box (let ((plist (%box-wait box)))
+                                      (values plist (%ticket-commit ticket))))
+                               ((eq (%ticket-state ticket) :done)
+                                (values (%ticket-result ticket) (%ticket-commit ticket)))
+                               (t (values (list :ops 0 :changed nil :closed nil)
+                                          (ui-run-commit run))))
+                           (setf commit number)
+                           (values plist number))))
                        ((symbolp outcome)
                         (setf became nil)
                         (%not-actionable run action key-path outcome :payload shown))
@@ -1174,6 +1231,8 @@ after REBASE or FORCE."
                                   (%not-actionable run action key-path :denied
                                                    :payload shown :decision decision)))
                               (setf forced :last-wins))))))))
+          (when became
+            (%note-act run agent action key-path shown became commit))
           (cond ((eq became :performed)
                  (apply #'stack-log:info "ui-act" fields))
                 (became
@@ -1211,6 +1270,23 @@ after REBASE or FORCE."
                            (list (eval (read *query-io*))))
             :test mine-p
             (setf key-path other)))))))
+
+(defun ui-act-log (&key run)
+  "Any thread, a read of RUN (a run designator, as UI-TREE's). The last records of
+the act log, oldest first and fresh, one per UI-ACT call that writes a log line:
+(:agent NAME :action ACTION :path KEY-PATH :payload LIST :outcome :performed
+:commit N), or :outcome :refused :reason REASON. The payload of a secret node is
+(:redacted). The run keeps UI-RUN-ACT-HISTORY of them."
+  (let ((run (%designated-run run)))
+    (%check-read run nil)
+    (copy-tree (reverse (bt:with-lock-held ((%run-lock run))
+                          (%run-act-log run))))))
+
+(defun ui-run-act-history (run)
+  "Any thread. How many records of the act log RUN keeps (the run option
+:ACT-HISTORY, 32 by default); 0 keeps none."
+  (%check-run run 'ui-run-act-history)
+  (%run-act-history run))
 
 (defun ui-node-state (key-path &key run (view :display))
   "Any thread, read access. The view-owned props of the node mounted at

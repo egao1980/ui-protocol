@@ -10,10 +10,11 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 |--------|--|
 | `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations, run keys, restoration records and the hand-off, windowed collections, `choose` with facts about views |
 | `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals and restoration records |
-| `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks |
-| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL, UV, UN) |
+| `ui-protocol/debugger` | package `stack-ui-debugger`: a debugger and inspector of a running UI, written as ui-protocol programs: an inspection of a run, its snapshot, stops with the run's restarts, the tool window and its panels |
+| `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks, and two tool windows on live runs |
+| `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL, UV, UN, UT) |
 
-Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0), and **UN**, the wider vocabulary: twenty more nodes, one selection model, view-owned node state, field states, context menus, drag and drop (0.8.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
+Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0), and **UN**, the wider vocabulary: twenty more nodes, one selection model, view-owned node state, field states, context menus, drag and drop (0.8.0), and **UT**, a debugger and inspector of a running UI and the gallery's tool windows (0.9.0). Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
 
 ## Agent access
 
@@ -386,6 +387,73 @@ Slice UN (0.8.0) adds twenty nodes and what a desktop program needs around them.
 - **Drag and drop.** `:drag payload` makes a node a source (`(:drag H)`), `:on-drop` a target; the event `:drop` carries the payload, a position (`:on`, `:before`, `:after`) and a child key. `(ui-act target :drop :value (list source-path position key))` does it for an agent; a source that is not draggable is `ui-not-actionable` with `:not-draggable`, and a node dropped on itself is refused with `:drop`.
 - **Agent access and lint.** Roles, names, state (`:mixed`, `:expanded`, `:read-only`, `:error`, `:busy`, `:description`, `:owned`) and the actions `:search`, `:drop` and `:menu`; `a11y-violations` asks a slider, a switch, a radio group and a combobox for a name, an image for an `:alt`, and a `:context-menu` for its menu.
 - **Gallery.** `(gallery-program :vocabulary)` and `(gallery-program :selection)` with their scripts and checks. They are reached by name; `(gallery-names)` and `(gallery-names :all t)` keep their lists.
+
+## Debugging a running UI
+
+Slice UT (0.9.0) adds `ui-protocol/debugger`. An *inspection* observes one run, the target. It is not a view of it, and inspecting changes nothing in the target: no message, no commit, no op, no fact. A condition of the target's batch becomes a *stop*: the tool window shows the condition with the restarts that are active, and the restart somebody picks is invoked inside the signal. When nobody picks one the condition goes on, as without a debugger. Rules: the headers of `debugger/*.lisp`.
+
+```lisp
+(defclass fragile () ())
+(defvar *broken* t)
+(defmethod stack-ui:ui-init ((p fragile)) (values 0 nil))
+(defmethod stack-ui:ui-update ((p fragile) model message)
+  (declare (ignore message))
+  (when *broken* (error "no such column"))
+  (values (1+ model) nil))
+(defmethod stack-ui:ui-view ((p fragile) model)
+  (stack-ui:window (list (stack-ui:text (format nil "~D" model) :key "count")
+                         (stack-ui:button "Add" :key "add" :on-click :add))
+                   :key "w" :title "Fragile"))
+
+(defvar *target*
+  (stack-ui-headless:make-headless-ui (make-instance 'fragile) :name "fragile" :agent-access :act))
+
+;; ON-STOP answers here because target and tool window share one thread:
+;; fix the program, then click the first restart (RETRY-MESSAGE) in the tool window
+(defvar *inspection*
+  (stack-ui-debugger:ui-inspect
+   *target* :on-stop (lambda (inspection stop)
+                       (declare (ignore inspection stop))
+                       (setf *broken* nil)
+                       (stack-ui:ui-act '("debugger" "stop" "restarts" "r0") :click :run "tool"))))
+(defvar *tool*
+  (stack-ui-headless:make-headless-ui (stack-ui-debugger:make-debugger *inspection*)
+                                      :name "tool" :agent-access :act))
+
+(princ (stack-ui:ui-tree-text (stack-ui:ui-tree :run "tool")))
+;; window "Debugger: fragile" [debugger]
+;;   group [debugger bar]
+;;     text "fragile: running, commit 1" [debugger bar status]
+;;     button "Refresh" [debugger bar refresh]
+;;   tablist [debugger panels] = "tree"
+;;     group [debugger panels tree]
+;;       list "Nodes" [debugger panels tree rows] rows 0-2 of 3
+;;         button "window \"Fragile\" [w]" [debugger panels tree rows 1] #0
+;;         button "text \"0\" [w count]" [debugger panels tree rows 2] #1
+;;         button "button \"Add\" [w add]" [debugger panels tree rows 3] #2
+
+(stack-ui-debugger:with-ui-debugger (*inspection*)
+  (stack-ui-headless:ui-fire *target* '("w" "add") :click)
+  (stack-ui-headless:ui-step *target*))
+
+(mapcar (lambda (stop) (list (getf stop :id) (getf stop :condition) (getf stop :outcome)))
+        (stack-ui-debugger:ui-inspection-stops *inspection*))
+;; => ((1 UI-PROTOCOL:UI-UPDATE-ERROR (:INVOKED UI-PROTOCOL:RETRY-MESSAGE)))
+(getf (stack-ui:ui-tree :run "fragile" :root '("w" "count")) :name)      ; => "1"
+(getf (stack-ui-debugger:ui-inspection-snapshot *inspection* :since 1) :changes)
+;; => ((:COMMIT 2 :CHANGE :SET :PATH ("w" "count") :PROP :STRING :BY ((:PERSON "user")) :VIEWS NIL))
+
+(stack-ui:ui-stop *tool*)
+(stack-ui:ui-stop *target*)
+```
+
+- **In a live image.** `(stack-ui-debugger:debug-ui target :backend backend)` opens a tool window on a run (or its name) with `run-ui` on a new thread and makes it the target's debugger; it returns the inspection and the window's run. Closing the window takes both off the target. A debugger function the target had before, a program's own or another window's, gets every condition the window gives no restart for, and is back when the window closes. The target's thread waits in a stop while a window on another thread is live. The window's thread is a new one, so a backend that needs thread 0 cannot be used here: make the program with `make-debugger` and run it yourself.
+- **Attaching** is the action `"read"` on the target's `:agent-access`, asked once. An agent that picks a restart asks the same policy for `"restart"` on the restart's name; `:read` refuses it, `:act` permits it. A person at the window is not asked.
+- **The snapshot.** `(ui-inspection-snapshot inspection &key since)` is one plist of what the public read functions answer at one moment: the agent tree with handles, facts, changes, views, choices, event results, the act log, stops. No model and no raw props.
+- **Answering a stop** without a window: `ui-inspection-pending`, `(ui-choose-restart inspection id index &key arguments agent)`, `ui-decline-stop`. A stop that is not pending signals `ui-stale-stop` with its outcome and the restart `use-value`.
+- **Panels** (`:tree`, `:facts`, `:changes`, `:views`, `:choices`, `:log`, `:stops`) are methods of `(debugger-panel name snapshot state)`: add one with an `eql` method and name it in `make-debugger`'s `:panels`. Long lists are a window of `:rows` rows. `Query` in the facts panel takes a pattern (`(:handler ?h :click)`; a symbol with a package prefix is not read), and a click on a fact says which base facts it rests on.
+- **New in `ui-protocol`.** `:debugger`, a function of `(condition run)`, on `run-ui`, `make-ui-run` and `make-headless-ui`, with `ui-run-debugger` and its `setf`; `(ui-why run fact)`; `(ui-view-results run view)`; `(ui-act-log &key run)`, bounded by `:act-history` (default 32); `(ui-check-access run action &key resource context)`, the access question for a tool of your own; `:depth` on `ui-tree-text`.
+- **Gallery.** `(gallery-names :tools t)` lists `:debugger` and `:restarts`. `gallery-program` starts such a tool's target on its own thread; `(gallery-tool-target program)` is the run to stop afterwards. The other lists are unchanged.
 
 Writing a backend: implement the `backend-*` generic functions (`src/backend.lisp`). Drive the run through the exported run-engine interface in `src/engine.lisp`: `make-ui-run`, `ui-run-start`, `ui-run-step`, `ui-run-wait`, `ui-run-enqueue-call`, `ui-run-live-p`, `ui-run-state`, `ui-run-ui-thread`, `check-ui-thread`, `ui-handle-key`, `backend-clock` and `backend-wake`. `ui-protocol/headless` uses nothing else. For agent access a backend may specialize `backend-perform` (native state follows an agent's action, then the next method dispatches), `backend-wait` (how time passes) and `backend-capture`.
 
