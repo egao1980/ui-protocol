@@ -149,6 +149,45 @@ ON-STOP may name WINDOW) and WINDOW to a headless tool window of it, always stop
         (ok (getf during :card) "and the card stayed")
         (ok (eq :declined (getf (first (ui-inspection-stops inspection)) :outcome)))))))
 
+(deftest agent-decline-click-is-judged-by-the-target
+  (with-bench (run :access :read)
+    (let ((during nil))
+      (with-stop-window (window inspection run
+                                :on-stop (lambda (inspection stop)
+                                           (ui-act (stop-path "decline") :click :run window)
+                                           (setf during (list :error (stop-error window)
+                                                              :card (and (snap window "debugger" "stop") t)))
+                                           ;; still pending, so a person can answer it
+                                           (handler-case
+                                               (ui-choose-restart inspection (getf stop :id)
+                                                                  (stop-restart stop 'skip-message))
+                                             (ui-stale-stop () nil))))
+        (ok (handler-case (progn (with-ui-debugger (inspection)
+                                   (send-step run :boom))
+                            t)
+              (ui-update-error () nil))
+            "the agent's Decline did not let the condition go on")
+        (ok (eql 0 (search "denied:" (or (getf during :error) "")))
+            "the refusal is shown, the reason first")
+        (ok (getf during :card) "the card stayed")
+        (ok (equal '(:invoked skip-message)
+                   (getf (first (ui-inspection-stops inspection)) :outcome))
+            "the person's answer stands")))))
+
+(deftest person-decline-click-is-not-judged
+  (with-bench (run :access :read)
+    (let ((error :none))
+      (with-stop-window (window inspection run
+                                :on-stop (lambda (inspection stop)
+                                           (declare (ignore inspection stop))
+                                           (fire-step window (stop-path "decline") :click)
+                                           (setf error (stop-error window))))
+        (ok (signals (with-ui-debugger (inspection)
+                       (send-step run :boom))
+                     'ui-update-error))
+        (ok (null error) "nothing was refused")
+        (ok (eq :declined (getf (first (ui-inspection-stops inspection)) :outcome)))))))
+
 (deftest decline-button-lets-the-condition-go-on
   (with-bench (run :access :act)
     (with-stop-window (window inspection run

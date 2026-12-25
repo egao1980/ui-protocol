@@ -274,6 +274,49 @@ function, is called first with the inspection and the stop."
           (ok (equal '(:denied :restart nil) seen))
           (ok (ui-run-live-p run) "the run was not ended"))))))
 
+;; An agent's decline is the same question, on the resource "decline".
+(deftest-parametrize agent-decline-asks-the-target
+    ((access refused) :ids ("read" "act" "by-restart" "by-decline")
+     (:read t)
+     (:act nil)
+     ;; the agent may skip a message and may not give the stop up
+     ((stack-policy:make-policy
+       :name "ut-skip-only"
+       :rules '((permit :id "read-all" :action "read")
+                (permit :id "may-skip" :action "restart" :resource "skip-message")))
+      t)
+     ((stack-policy:make-policy
+       :name "ut-decline-only"
+       :rules '((permit :id "read-all" :action "read")
+                (permit :id "may-decline" :action "restart" :resource "decline")))
+      nil))
+  (with-bench (run :access access)
+    (let* ((seen :none)
+           (inspection
+             (ui-inspect run :on-stop
+                         (lambda (inspection stop)
+                           (let* ((id (getf stop :id))
+                                  (condition (refusal (lambda ()
+                                                        (ui-decline-stop inspection id
+                                                                         :agent "claude")))))
+                             (setf seen (and condition
+                                             (list (refusal-facts condition)
+                                                   (and (ui-error-decision condition) t))))
+                             (when condition
+                               ;; still pending: the person's answer is taken
+                               (ui-choose-restart inspection id
+                                                  (stop-restart stop 'skip-message))))))))
+      (ok (eq (not refused)
+              (handler-case (progn (with-ui-debugger (inspection)
+                                     (send-step run :boom))
+                              nil)
+                (ui-update-error () t)))
+          "the condition goes on only when the decline was permitted")
+      (ok (equal (if refused '((:denied :restart nil) t) nil) seen)
+          "refused with the decision")
+      (ok (equal (if refused '(:invoked skip-message) :declined)
+                 (getf (first (ui-inspection-stops inspection)) :outcome))))))
+
 ;;; ---- Whose condition ----
 
 (deftest condition-of-another-run-passes
