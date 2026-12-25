@@ -189,6 +189,11 @@
    #:ui-selection-rules
    #:node-owned-props
    #:ui-node-state
-   #:ui-reported-props))
+   #:ui-reported-props
+   #:ui-run-debugger
+   #:ui-why
+   #:ui-view-results
+   #:ui-act-log
+   #:ui-run-act-history))
 
 (in-package #:ui-protocol)
