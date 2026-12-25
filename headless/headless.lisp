@@ -163,6 +163,17 @@ where the last insert or remove ended (NIL: no such note)."
   "A fresh entry of a tree table: (class props children key kids)."
   (list class props '() key (%make-kids)))
 
+(defun %native-props (class props)
+  "A fresh copy of PROPS as a view first shows a node of CLASS (slice UN): a
+view-owned prop starts with the value of its :INITIAL-P."
+  (let ((props (copy-alist props)))
+    (loop for (nil prop initial-key) in (stack-ui:ui-reported-props class)
+          for initial = (and initial-key (assoc initial-key props))
+          for cell = (and initial (assoc prop props))
+          when cell
+            do (setf (cdr cell) (cdr initial)))
+    props))
+
 (defun %insert-child (entry handle index)
   "HANDLE becomes the child at INDEX of ENTRY (at the end when INDEX is the
 length or more). The list is changed in place: at the end and at the front
@@ -238,7 +249,7 @@ removals in sibling order), any other by one walk that stops at it."
 (defmethod stack-ui:backend-create ((b headless-backend) handle node props)
   (%refuse-op b :create)
   (let ((class (class-name (class-of node))))
-    (setf (gethash handle (%native b)) (%entry class (copy-alist props)))
+    (setf (gethash handle (%native b)) (%entry class (%native-props class props)))
     (%log-op b :create handle class props)))
 
 (defmethod stack-ui:backend-set ((b headless-backend) handle prop value node)
@@ -405,13 +416,14 @@ removals in sibling order), any other by one walk that stops at it."
 
 (defun %table-take-value (table handle event payload)
   "Like a native control: HANDLE's entry in TABLE takes the value EVENT reports
-(:change -> :value, checkbox :checked; :toggle -> :open; :select -> :active)."
+into the prop the protocol says EVENT reports for the entry's class
+(STACK-UI:UI-REPORTED-PROPS: :change -> :value, a checkbox's and a switch's
+:checked, a split's :position; :toggle -> :open, a tree-item's :expanded;
+:select -> :active, a listbox's and a tree's :selected; a combobox's :search
+-> :text), when the entry has that prop. Also for a view-owned prop."
   (let ((entry (gethash handle table)))
     (when (and entry payload)
-      (let* ((prop (case event
-                     (:change (if (%checkbox-class-p (first entry)) :checked :value))
-                     (:toggle :open)
-                     (:select :active)))
+      (let* ((prop (second (assoc event (stack-ui:ui-reported-props (first entry)))))
              (cell (and prop (assoc prop (second entry)))))
         (when cell (setf (cdr cell) (first payload)))))))
 
@@ -569,7 +581,7 @@ MAKE-HEADLESS-VIEW), or NIL: every root of its mirror.")
                ;; the key travels with the node: the view keeps it for nodes
                ;; the run removes while the view is away
                (setf (gethash h tree)
-                     (%entry class (copy-alist props) (stack-ui:ui-handle-key run h)))))
+                     (%entry class (%native-props class props) (stack-ui:ui-handle-key run h)))))
             (:set
              (destructuring-bind (h prop value) args
                (let* ((entry (gethash h tree))

@@ -165,6 +165,30 @@
    #:detach-view
    #:local-transport
    #:make-local-transport
-   #:local-transport-take))
+   #:local-transport-take
+   #:heading
+   #:separator
+   #:progress
+   #:image
+   #:icon
+   #:link
+   #:item-list
+   #:toolbar
+   #:status-bar
+   #:scroll
+   #:split
+   #:slider
+   #:switch
+   #:radio-group
+   #:popover
+   #:option
+   #:listbox
+   #:tree
+   #:tree-item
+   #:combobox
+   #:ui-selection-rules
+   #:node-owned-props
+   #:ui-node-state
+   #:ui-reported-props))
 
 (in-package #:ui-protocol)
