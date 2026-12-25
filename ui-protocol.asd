@@ -64,7 +64,12 @@
 ;; written as ui-protocol programs. Only exported names of its dependencies.
 (defsystem "ui-protocol/debugger"
   :description "A debugger and inspector of a running ui-protocol UI: an inspection of a run, its snapshot, stops with the run's restarts, the tool window and its panels"
-  :depends-on ("ui-protocol" (:version "policy-protocol" "0.6.1") "bordeaux-threads")
+  :depends-on ("ui-protocol"
+               ;; CANVAS:COLUMN, for the tables of the panels
+               (:version "canvas-protocol" "0.9.0")
+               "bordeaux-threads"
+               ;; the last stop's condition is kept weakly
+               "trivial-garbage")
   :pathname "debugger"
   :serial t
   :components ((:file "package")
@@ -72,6 +77,8 @@
                (:file "inspection")
                (:file "snapshot")
                (:file "stops")
+               ;; what is typed into Query and Value -> a datum
+               (:file "typed-text")
                (:file "window")
                (:file "panels")
                (:file "tool")))
@@ -153,7 +160,9 @@
                (:file "debugger-seam-test")
                (:file "tool-gallery-test")
                ;; ui-protocol#39 (uses the bench of inspection-test)
-               (:file "display-id-test"))
+               (:file "display-id-test")
+               ;; the review of slice UT (.team-solve/ut-review.md)
+               (:file "ut-review-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

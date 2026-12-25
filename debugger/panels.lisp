@@ -7,9 +7,10 @@
 ;;;   mounted, and a row's key is the identity of its item (a handle, a printed fact).
 ;;; - Every datum is printed one way (%PRINT); a name or a text is shown as it is; NIL
 ;;;   is an empty cell.
-;;; - Query is read as Value is: standard syntax, in CL-USER, *READ-EVAL* off. A
-;;;   keyword :?X is no logic variable. A text that does not read, or that the logic
-;;;   backend refuses, leaves the rows as they were: it is a pattern being typed.
+;;; - Query is read as Value is (typed-text.lisp): standard syntax, no symbol of
+;;;   another package, nothing circular, a bounded size. A keyword :?X is no logic
+;;;   variable. A text that does not read, or that the logic backend refuses, leaves
+;;;   the rows as they were: it is a pattern being typed.
 ;;; - The answers of a query and of why are asked of the target as the snapshot is:
 ;;;   there at once on its UI thread, else a message that names what it answers, and
 ;;;   dropped when that is asked no more. They are asked again with every snapshot.

@@ -707,7 +707,9 @@ message: a probe does not reach the Lisp debugger."
          (unwind-protect
               (handler-bind ((ui-update-error
                                (lambda (condition)
-                                 (invoke-restart (find-restart 'skip-message condition)))))
+                                 (let ((skip (find-restart 'skip-message condition)))
+                                   ;; none: the condition goes on
+                                   (when skip (invoke-restart skip))))))
                 (let* ((backend (make-instance 'stack-ui-headless:headless-backend))
                        (run (make-ui-run program backend :agent-access :act)))
                   (unwind-protect (progn (ui-run-start run)

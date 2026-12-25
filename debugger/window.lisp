@@ -37,6 +37,9 @@
    (value-restarts :initarg :value-restarts :reader %value-restarts))
   (:documentation "The program of a tool window (MAKE-DEBUGGER)."))
 
+(setf (documentation 'debugger-inspection 'function)
+      "The inspection that DEBUGGER, the program of a tool window, shows.")
+
 (defun debugger-panels ()
   "The names of the built-in panels, in the order of the tabs."
   (list :tree :facts :changes :views :choices :log :stops))
@@ -136,17 +139,6 @@ message. A trial update looks at nothing."
             nil)))
 
 ;;; ---- The update ----
-
-(defun %read-text (text)
-  "The one datum TEXT prints: standard syntax, *READ-EVAL* off. Anything else is an
-error."
-  (with-standard-io-syntax
-    (let ((*read-eval* nil) (end '#:end))
-      (with-input-from-string (stream text)
-        (let ((datum (read stream)))
-          (unless (eq end (read stream nil end))
-            (error "one datum is expected"))
-          datum)))))
 
 (defun %blank-p (text)
   (every (lambda (char) (member char '(#\Space #\Tab #\Newline #\Return))) text))

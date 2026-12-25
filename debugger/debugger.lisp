@@ -5,8 +5,8 @@
 ;;;
 ;;; The rules of this system:
 ;;; - It is one more program of the protocol. It uses only what ui-protocol
-;;;   and policy-protocol export (and CANVAS:COLUMN, as everybody who builds a
-;;;   UI-PROTOCOL table), and names no backend.
+;;;   exports (and CANVAS:COLUMN, as everybody who builds a UI-PROTOCOL table),
+;;;   and names no backend.
 ;;; - An inspection is a second run that reads the first. It is not a view of
 ;;;   its target, and inspecting changes nothing in the target: no message, no
 ;;;   UI-UPDATE or UI-VIEW call, no commit, no op, no frame, no fact, no view,
@@ -19,9 +19,10 @@
 ;;; - An agent's restart is the action "restart" on the target's access policy.
 ;;;
 ;;; The files: inspection (the object, its lock, its windows), snapshot (reading
-;;; the target), stops (the handler and the answers), window (the program, its
-;;; model and messages), panels (the built-in panels), tool (DEBUG-UI). The macro is
-;;; here, first, because it needs nothing.
+;;; the target), stops (the handler and the answers), typed-text (what a person or
+;;; an agent types -> a datum), window (the program, its model and messages), panels
+;;; (the built-in panels), tool (DEBUG-UI). The macro is here, first, because it
+;;; needs nothing.
 (defmacro with-ui-debugger ((inspection) &body body)
   "BODY with INSPECTION's handler around it: for a batch the caller drives on this
 thread (UI-RUN-STEP, RUN-UI, a headless step). Returns what BODY returns. The run

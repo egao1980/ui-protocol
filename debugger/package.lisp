@@ -1,8 +1,8 @@
 (defpackage #:stack-ui-debugger
   (:use #:cl)
   (:nicknames #:ui-protocol/debugger)
-  ;; Only exported names of ui-protocol and policy-protocol, written in the
-  ;; code with STACK-UI: and STACK-POLICY: (brief: "UT contract").
+  ;; Only exported names of ui-protocol, written in the code with STACK-UI:, and
+  ;; CANVAS:COLUMN (brief: "UT contract").
   (:export
    ;; an inspection: one observer of one run
    #:ui-inspect #:ui-inspection

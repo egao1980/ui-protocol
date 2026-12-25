@@ -30,13 +30,18 @@
   (find (bt:current-thread) (ui-inspection-windows inspection)
         :key #'stack-ui:ui-run-ui-thread :test-not #'eq))
 
+(defun %had-p (inspection condition)
+  "The lock is held. Was CONDITION INSPECTION's last stop?"
+  (let ((last (%last-condition inspection)))
+    (and last (eq condition (trivial-garbage:weak-pointer-value last)))))
+
 (defun %open-stop (inspection condition)
   "The new pending stop of CONDITION, with its snapshot; NIL when this condition is
 none of the inspection's: it is closed, inside a stop, or had this one."
   (when (%with-lock (inspection)
           (and (%live inspection)
                (null (%pending inspection))
-               (not (eq condition (%last-condition inspection)))))
+               (not (%had-p inspection condition))))
     (let* ((restarts (coerce (compute-restarts condition) 'vector))
            (plist (list :condition (class-name (class-of condition))
                         :commit (stack-ui:ui-run-commit (ui-inspection-run inspection))
@@ -50,7 +55,8 @@ none of the inspection's: it is closed, inside a stop, or had this one."
            (stop (%with-lock (inspection)
                    (let ((id (%next-id inspection)))
                      (setf (%next-id inspection) (1+ id)
-                           (%last-condition inspection) condition
+                           (%last-condition inspection)
+                           (trivial-garbage:make-weak-pointer condition)
                            (%pending inspection)
                            (%make-stop (list* :id id plist) restarts)))))
            (snapshot (car (%take-snapshot inspection 0 (getf (%stop-plist stop) :id)))))
@@ -64,10 +70,11 @@ none of the inspection's: it is closed, inside a stop, or had this one."
   (let ((answer (%stop-answer stop)))
     (if (consp answer) (list :invoked (first answer)) answer)))
 
-(defun %close-stop (inspection stop)
-  "STOP is resolved: by its answer, or declined -> the answer."
+(defun %close-stop (inspection stop finished)
+  "STOP is resolved -> the answer. FINISHED: by its answer, or declined when it has
+none; else it is left by a non-local exit, and declined whatever was answered."
   (%with-lock (inspection)
-    (unless (%stop-answer stop) (setf (%stop-answer stop) :declined))
+    (unless (and finished (%stop-answer stop)) (setf (%stop-answer stop) :declined))
     (let ((plist (copy-list (%stop-plist stop)))
           (kept (%stops-kept inspection)))
       (setf (getf plist :outcome) (%outcome stop)
@@ -78,6 +85,19 @@ none of the inspection's: it is closed, inside a stop, or had this one."
     (%wake inspection)
     (%stop-answer stop)))
 
+(defun %withdraw (inspection stop)
+  "STOP was resolved, and is left before its restart is invoked: it is declined."
+  (%with-lock (inspection)
+    (setf (%resolved inspection)
+          (loop with id = (getf (%stop-plist stop) :id)
+                for plist in (%resolved inspection)
+                collect (if (eql id (getf plist :id))
+                            (let ((plist (copy-list plist)))
+                              (setf (getf plist :outcome) :declined)
+                              plist)
+                            plist))))
+  (%tell-windows inspection))
+
 (defun %wait-for-answer (inspection stop)
   "Return when STOP has an answer or nobody is left to give one."
   (flet ((answered () (%stop-answer stop)))
@@ -87,8 +107,9 @@ none of the inspection's: it is closed, inside a stop, or had this one."
                    (t (return))))))
 
 (defun %hold (inspection stop)
-  "Show STOP, ask, wait -> its answer. A non-local exit from here declines it."
-  (let ((answer nil) (finished nil))
+  "Show STOP, ask, wait -> its answer. A non-local exit from here declines it, also
+when it has an answer: no restart is invoked then."
+  (let ((answer nil) (finished nil) (shown nil))
     (unwind-protect
          (progn
            (%tell-windows inspection)
@@ -98,9 +119,12 @@ none of the inspection's: it is closed, inside a stop, or had this one."
              (funcall (%on-stop inspection) inspection (copy-tree (%stop-plist stop))))
            (%wait-for-answer inspection stop)
            (setf finished t))
-      (setf answer (%close-stop inspection stop))
+      (setf answer (%close-stop inspection stop finished))
       (%tell-windows inspection))
-    (when finished (%step-windows inspection))
+    ;; and shows the outcome before the run goes on
+    (unwind-protect (progn (%step-windows inspection)
+                      (setf shown t))
+      (unless shown (%withdraw inspection stop)))
     answer))
 
 (defun %on-condition (inspection condition)

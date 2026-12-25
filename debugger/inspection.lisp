@@ -26,14 +26,22 @@
    (pending :initform nil :accessor %pending)
    ;; the plists of the resolved stops, newest first
    (resolved :initform '() :accessor %resolved)
-   ;; the condition of the last stop: the run option and WITH-UI-DEBUGGER may
-   ;; both be there, and one condition is one stop
+   ;; a weak pointer to the condition of the last stop, or NIL: the run option
+   ;; and WITH-UI-DEBUGGER may both be there, and one condition is one stop. The
+   ;; question is asked only while the condition is being signalled; weak, because
+   ;; it holds the model and the message that failed
    (last-condition :initform nil :accessor %last-condition)
    ;; the runs of the tool windows, in start order
    (windows :initform '() :accessor %windows)
-   (debugger :initform nil :accessor %debugger))
+   (debugger :initform nil :accessor %debugger)
+   ;; the target's debugger function before DEBUG-UI set this one's, or NIL
+   ;; (tool.lisp)
+   (before :initform nil :accessor %before))
   (:documentation "One observer of one run (UI-INSPECT). Not a view of it: the
 target does not know it."))
+
+(setf (documentation 'ui-inspection-run 'function)
+      "Any thread. The target of INSPECTION: the run it observes.")
 
 (defmethod print-object ((inspection ui-inspection) stream)
   (print-unreadable-object (inspection stream :type t :identity t)
@@ -60,6 +68,12 @@ RESTART . ARGUMENTS); the first one stands."
   (:documentation "A stop was answered that is not pending. UI-ERROR-RUN: the target.
 UI-STALE-STOP-ID: the id. UI-STALE-STOP-OUTCOME: the outcome of a resolved stop,
 NIL for an id the inspection never gave. Restart USE-VALUE: another id."))
+
+(setf (documentation 'ui-stale-stop-id 'function)
+      "The id a UI-STALE-STOP was signalled for: the stop that is not pending."
+      (documentation 'ui-stale-stop-outcome 'function)
+      "What became of the stop of a UI-STALE-STOP: (:invoked NAME) or :declined; NIL for
+an id the inspection never gave or keeps no more.")
 
 (defmacro %with-lock ((inspection) &body body)
   `(bt:with-lock-held ((%lock ,inspection)) ,@body))
@@ -96,7 +110,10 @@ for each stop; it may answer it (UI-CHOOSE-RESTART, UI-DECLINE-STOP) or return."
       (setf (%debugger inspection)
             (lambda (condition run)
               (when (eq run (ui-inspection-run inspection))
-                (%on-condition inspection condition))))
+                (%on-condition inspection condition)
+                ;; it goes on: first to the debugger function DEBUG-UI found
+                (let ((before (%with-lock (inspection) (%before inspection))))
+                  (when before (funcall before condition run))))))
       inspection)))
 
 (defun ui-inspection-live-p (inspection)
@@ -112,12 +129,14 @@ for each stop; it may answer it (UI-CHOOSE-RESTART, UI-DECLINE-STOP) or return."
   (member (stack-ui:ui-run-state run) '(:done :aborted)))
 
 (defun %add-window (inspection window)
-  "WINDOW, a run that starts, is a tool window of INSPECTION. Those that ended go."
+  "WINDOW, a run that starts, is a tool window of INSPECTION, the last in its start
+order. Those that ended go."
   (let ((ended (remove-if-not #'%ended-p
                               (%with-lock (inspection) (copy-list (%windows inspection))))))
     (%with-lock (inspection)
       (setf (%windows inspection)
-            (append (set-difference (%windows inspection) (cons window ended))
+            (append (remove-if (lambda (other) (or (eq other window) (member other ended)))
+                               (%windows inspection))
                     (list window))))))
 
 (defun %tell-windows (inspection)

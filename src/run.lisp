@@ -1263,7 +1263,8 @@ running) so a toolkit loop exits."
 
 (defun ui-run-debugger (run)
   "Any thread. The function of (condition run) RUN calls for a UI-ERROR of a start
-or a batch (the run option :DEBUGGER), or NIL."
+or a batch (the run option :DEBUGGER), or NIL. It is called for a condition that is
+signalled while *UI* is RUN, so not for one of a run stepped inside RUN's batch."
   (%check-run run 'ui-run-debugger)
   (%run-debugger run))
 
@@ -1276,9 +1277,10 @@ holds from RUN's next condition."
 
 (defun %call-debugger (run condition)
   "UI thread, inside the signal of CONDITION: RUN's debugger function, read now.
-When it returns, or there is none, the condition goes on."
+When it returns, or there is none, the condition goes on. A condition signalled
+while *UI* is another run, one stepped inside RUN's batch, is not RUN's."
   (let ((function (%run-debugger run)))
-    (when function
+    (when (and function (eq *ui* run))
       (funcall function condition run))))
 
 (defmacro %with-run ((run) &body body)
