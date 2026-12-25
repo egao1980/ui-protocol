@@ -199,6 +199,78 @@ ON-STOP may name WINDOW) and WINDOW to a headless tool window of it, always stop
                    'ui-update-error))
       (ok (eq :declined (getf (first (ui-inspection-stops inspection)) :outcome))))))
 
+;;; Closing the window gives a pending stop up, so an agent's close is judged as its
+;;; Decline is.
+
+(defun close-during-a-stop (run close)
+  "A stop of RUN; CLOSE, a function of the window, closes it while the stop is pending;
+a person then skips the message, if the stop still is -> what was seen, a plist."
+  (let ((seen nil))
+    (with-stop-window (window inspection run
+                              :on-stop (lambda (inspection stop)
+                                         (funcall close window)
+                                         (setf seen (list :live (and (ui-run-live-p window) t)
+                                                          :error (and (ui-run-live-p window)
+                                                                      (stop-error window))))
+                                         (when (ui-run-live-p window)
+                                           (ui-choose-restart inspection (getf stop :id)
+                                                              (stop-restart stop 'skip-message)))))
+      (handler-case (with-ui-debugger (inspection)
+                      (send-step run :boom))
+        (ui-update-error () nil))
+      (list* :outcome (getf (first (ui-inspection-stops inspection)) :outcome) seen))))
+
+(deftest-parametrize agent-close-during-a-stop-is-judged-by-the-target
+    ((access refused) :ids ("read" "act" "by-restart" "by-decline")
+     (:read t)
+     (:act nil)
+     ((stack-policy:make-policy
+       :name "ut-close-skip-only"
+       :rules '((permit :id "read-all" :action "read")
+                (permit :id "may-skip" :action "restart" :resource "skip-message")))
+      t)
+     ((stack-policy:make-policy
+       :name "ut-close-decline-only"
+       :rules '((permit :id "read-all" :action "read")
+                (permit :id "may-decline" :action "restart" :resource "decline")))
+      nil))
+  (with-bench (run :access access)
+    (let ((seen (close-during-a-stop
+                 run (lambda (window) (ui-act '("debugger") :close :run window)))))
+      (ok (eq refused (getf seen :live)) "a refused close leaves the window open")
+      (ok (eql (and refused 0) (search "denied:" (or (getf seen :error) "")))
+          "the refusal is shown on the card, the reason first")
+      (ok (equal (if refused '(:invoked skip-message) :declined) (getf seen :outcome))
+          "the stop is given up only by a close that was permitted"))))
+
+(deftest-parametrize view-close-during-a-stop-is-judged-for-an-agent
+    ((principal refused) :ids ("agent" "person")
+     ('(:agent "claude") t)
+     ("Ada" nil))
+  (with-bench (run :access :read)
+    (let ((seen (close-during-a-stop
+                 run (lambda (window)
+                       (headless-view-fire
+                        (make-headless-view window :id "tab" :principal principal)
+                        '("debugger") :close)
+                       (when (ui-run-live-p window)
+                         (ui-step window))))))
+      (ok (eq refused (getf seen :live)))
+      (ok (equal (if refused '(:invoked skip-message) :declined) (getf seen :outcome))))))
+
+(deftest person-close-during-a-stop-is-not-judged
+  (with-bench (run :access :read)
+    (ok (equal '(:outcome :declined :live nil :error nil)
+               (close-during-a-stop
+                run (lambda (window) (fire-step window '("debugger") :close)))))))
+
+(deftest agent-close-without-a-stop-is-not-judged
+  (with-bench (run :access :read)
+    (with-stop-window (window inspection run)
+      (ok (equal '(:ops 2 :changed nil :closed (("debugger")))
+                 (ui-act '("debugger") :close :run window)))
+      (ok (not (ui-run-live-p window))))))
+
 ;;; ---- A restart that takes a value ----
 
 (deftest value-restart-reads-the-value-field
@@ -318,4 +390,49 @@ from this thread, then the window closed -> what was seen, oldest first."
                  (:button (("debugger" "stop" "restarts" "r1")))
                  (:model t :target-live t :outcome (:invoked skip-message))
                  (:closed t :debugger-off t))
+               (and (eq :ok status) seen)))))
+
+(defun close-a-live-window ()
+  "DEBUG-UI on a live run that agents may only read: an agent's close of the window
+during a stop, a person's answer, and the agent's close after it -> what was seen."
+  (let ((seen nil))
+    (call-with-threaded-run
+     #'live-view
+     (lambda (run)
+       (multiple-value-bind (inspection window)
+           (debug-ui run :backend (make-instance 'headless-backend))
+         (unwind-protect
+              (progn
+                (ui-send :boom run)
+                (ui-wait-for '(:role :button :name "Decline") :run window :timeout 10)
+                (ui-act '("debugger") :close :run window)
+                (let ((stop (ui-inspection-pending inspection)))
+                  (push (list :refused (and (stop-error window) t)
+                              :window (and (ui-run-live-p window) t)
+                              :inspection (and (ui-inspection-live-p inspection) t)
+                              :pending (and stop t))
+                        seen)
+                  (when stop
+                    (ui-choose-restart inspection (getf stop :id)
+                                       (stop-restart stop 'skip-message))))
+                (push (list :answered (wait-until (lambda ()
+                                                    (null (ui-inspection-pending inspection))))
+                            :outcome (getf (first (ui-inspection-stops inspection)) :outcome))
+                      seen)
+                (when (ui-run-live-p window)
+                  (ui-act '("debugger") :close :run window))
+                (push (list :closed (wait-until (lambda ()
+                                                  (not (ui-inspection-live-p inspection)))))
+                      seen))
+           (when (ui-run-live-p window)
+             (ui-stop window)))))
+     :name (unique-run-name "live-read") :agent-access :read :update #'live-update)
+    (reverse seen)))
+
+(deftest agent-close-of-a-live-window-is-judged-during-a-stop
+  (multiple-value-bind (seen status) (call-with-deadline #'close-a-live-window :timeout 60)
+    (ok (eq :ok status) "it came back in time, without an error")
+    (ok (equal '((:refused t :window t :inspection t :pending t)
+                 (:answered t :outcome (:invoked skip-message))
+                 (:closed t))
                (and (eq :ok status) seen)))))
