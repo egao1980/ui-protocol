@@ -407,7 +407,7 @@ during a stop, a person's answer, and the agent's close after it -> what was see
                 (ui-wait-for '(:role :button :name "Decline") :run window :timeout 10)
                 (ui-act '("debugger") :close :run window)
                 (let ((stop (ui-inspection-pending inspection)))
-                  (push (list :refused (and (stop-error window) t)
+                  (push (list :refused (and (ui-find :run window :name '(:contains "denied:")) t)
                               :window (and (ui-run-live-p window) t)
                               :inspection (and (ui-inspection-live-p inspection) t)
                               :pending (and stop t))
