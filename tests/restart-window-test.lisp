@@ -188,6 +188,88 @@ ON-STOP may name WINDOW) and WINDOW to a headless tool window of it, always stop
         (ok (null error) "nothing was refused")
         (ok (eq :declined (getf (first (ui-inspection-stops inspection)) :outcome)))))))
 
+;;; The click of a view (UI-DELIVER) is the view's principal's: an agent's view is
+;;; judged as the agent's own UI-ACT (ui-protocol#52).
+
+(defun view-click (window principal path)
+  "A click on PATH from a new view of WINDOW with PRINCIPAL, and WINDOW's batch."
+  (headless-view-fire (make-headless-view window :principal principal) path :click)
+  (ui-step window))
+
+(defun answer-during-a-stop (access message click)
+  "A stop by MESSAGE of a bench with ACCESS. CLICK, a function of the window and the stop,
+answers it; a person then skips the message, if the stop still is pending -> a plist:
+:PENDING and the card's :ERROR after CLICK, :OUTCOME, and the bench's :COUNT."
+  (with-bench (run :access access)
+    (let ((seen nil))
+      (with-stop-window (window inspection run
+                                :on-stop (lambda (inspection stop)
+                                           (funcall click window stop)
+                                           (setf seen (list :error (stop-error window)))
+                                           (handler-case
+                                               (progn
+                                                 (ui-choose-restart inspection (getf stop :id)
+                                                                    (stop-restart stop 'skip-message))
+                                                 (setf seen (list* :pending t seen)))
+                                             (ui-stale-stop () nil))))
+        (handler-case (with-ui-debugger (inspection)
+                        (send-step run message))
+          (ui-update-error () nil))
+        (list* :outcome (getf (first (ui-inspection-stops inspection)) :outcome)
+               :count (bench-count run)
+               seen)))))
+
+(defun stop-button (stop name)
+  "The path of the button of the restart NAME of STOP, or of Decline for :DECLINE."
+  (if (eq name :decline)
+      (stop-path "decline")
+      (restart-button (stop-restart stop name))))
+
+(deftest-parametrize agent-view-answer-is-judged-as-the-agents-act
+    ((name access refused) :ids ("decline-read" "restart-read" "decline-act" "restart-act")
+     (:decline :read t)
+     ('skip-message :read t)
+     (:decline :act nil)
+     ('skip-message :act nil))
+  (let ((by-view (answer-during-a-stop
+                  access :boom
+                  (lambda (window stop)
+                    (view-click window '(:agent "claude") (stop-button stop name)))))
+        (by-act (answer-during-a-stop
+                 access :boom
+                 (lambda (window stop)
+                   (let ((*ui-agent* "claude"))
+                     (ui-act (stop-button stop name) :click :run window))))))
+    (ok (eq refused (getf by-view :pending)) "pending exactly when refused")
+    (ok (eq refused (eql 0 (search "denied:" (or (getf by-view :error) ""))))
+        "the refusal is shown, the reason first")
+    (ok (equal by-act by-view) "as the same click through UI-ACT")))
+
+(deftest-parametrize person-view-answer-is-not-judged
+    ((name outcome) :ids ("decline" "restart")
+     (:decline :declined)
+     ('use-value '(:invoked use-value)))
+  (let ((seen (answer-during-a-stop
+               :read :ask
+               (lambda (window stop)
+                 (headless-view-fire (make-headless-view window :principal "Ada")
+                                     (stop-path "value") :change "42")
+                 (view-click window "Ada" (stop-button stop name))))))
+    (ng (getf seen :pending))
+    (ng (getf seen :error))
+    (ok (equal outcome (getf seen :outcome)))))
+
+(deftest agent-view-value-restart-is-judged
+  (let ((seen (answer-during-a-stop
+               :read :ask
+               (lambda (window stop)
+                 (headless-view-fire (make-headless-view window :principal '(:agent "claude"))
+                                     (stop-path "value") :change "42")
+                 (view-click window '(:agent "claude") (stop-button stop 'use-value))))))
+    (ok (getf seen :pending) "the stop stayed pending")
+    (ok (eql 0 (search "denied:" (or (getf seen :error) ""))))
+    (ok (equal '(:invoked skip-message) (getf seen :outcome)))))
+
 (deftest decline-button-lets-the-condition-go-on
   (with-bench (run :access :act)
     (with-stop-window (window inspection run
