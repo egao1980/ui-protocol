@@ -266,3 +266,13 @@ A stop that is not pending: UI-STALE-STOP, with the restart USE-VALUE."
    (lambda (id)
      (%check-answer inspection (%pending-stop inspection id) agent "decline")
      (%answer inspection id :declined))))
+
+(defun %check-close (inspection agent)
+  "Ask whether AGENT may close a tool window of INSPECTION now, or signal
+UI-NOT-ACTIONABLE. While a stop has no answer a close gives it up, so it is judged as
+UI-DECLINE-STOP is; else nothing is asked."
+  (let ((stop (%with-lock (inspection)
+                (let ((pending (%pending inspection)))
+                  (and pending (null (%stop-answer pending)) pending)))))
+    (when stop
+      (%check-answer inspection stop agent "decline"))))

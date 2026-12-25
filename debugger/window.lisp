@@ -18,6 +18,7 @@
 ;;;   (:snapshot (SNAPSHOT . CONDITION))       the answer from another thread
 ;;;   (:tab KEY) (:value TEXT)
 ;;;   (:restart STOP-ID INDEX) (:decline STOP-ID)
+;;;   (:close)                                 the window's close: %CLOSE
 ;;;   (:set PANEL KEY VALUE)                   one entry of a panel's state
 ;;;   and those of the panels: %PANEL-UPDATE (panels.lisp)
 ;;;
@@ -27,7 +28,8 @@
 ;;;   Nothing blocks here, and nothing is asked in a trial update.
 ;;; - A choice goes through UI-CHOOSE-RESTART and Decline through UI-DECLINE-STOP,
 ;;;   like everybody's; an agent's click is judged by the target's policy there. The
-;;;   restart itself is invoked by the handler.
+;;;   restart itself is invoked by the handler. A close while a stop is pending gives
+;;;   the stop up, so an agent's is judged as its Decline.
 
 (defclass debugger ()
   ((inspection :initarg :inspection :reader debugger-inspection
@@ -144,6 +146,10 @@ message. A trial update looks at nothing."
 (defun %blank-p (text)
   (every (lambda (char) (member char '(#\Space #\Tab #\Newline #\Return))) text))
 
+(defun %refused-text (condition)
+  "The refusal CONDITION as the card shows it, the reason first."
+  (format nil "~(~A~): ~A" (stack-ui:ui-error-reason condition) (%text-of condition)))
+
 (defun %answer-text (function)
   "Call FUNCTION, which answers a stop, with the agent whose event this is or NIL for
 a person -> the refusal to show, or NIL."
@@ -152,7 +158,7 @@ a person -> the refusal to show, or NIL."
                                     stack-ui:*ui-agent*))
         nil)
     (stack-ui:ui-not-actionable (condition)
-      (format nil "~(~A~): ~A" (stack-ui:ui-error-reason condition) (%text-of condition)))
+      (%refused-text condition))
     (ui-stale-stop (condition)
       (format nil "stale: ~A" (%text-of condition)))))
 
@@ -180,6 +186,19 @@ a person -> the refusal to show, or NIL."
   (%answer-text (lambda (agent)
                   (ui-decline-stop (debugger-inspection program) id :agent agent))))
 
+(defun %close (program model)
+  "The close of the window -> (values model command): the quit, or for an agent the
+target's policy refuses it, the refusal on the card of the stop. The agent is the one
+the event is from: UI-ACT's, or the principal of a view."
+  (destructuring-bind (kind name) stack-ui:*ui-event-principal*
+    (handler-case
+        (progn (%check-close (debugger-inspection program) (and (eq kind :agent) name))
+          (values model :quit))
+      (stack-ui:ui-not-actionable (condition)
+        ;; the window may not have shown the stop yet
+        (values (%put (%look program model) :error (%refused-text condition))
+                nil)))))
+
 (defmethod stack-ui:ui-update ((program debugger) model message)
   (values
    (destructuring-bind (&optional name . arguments) (if (consp message) message (list message))
@@ -204,6 +223,11 @@ a person -> the refusal to show, or NIL."
         (if stack-ui:*ui-speculating*
             model
             (%put model :error (%decline program (first arguments)))))
+       ;; the one message with a command
+       (:close
+        (if stack-ui:*ui-speculating*
+            model
+            (return-from stack-ui:ui-update (%close program model))))
        (:set
         (destructuring-bind (panel key &optional value &rest more) arguments
           (declare (ignore more))
@@ -269,4 +293,4 @@ a person -> the refusal to show, or NIL."
                                      (debugger-panel active snapshot (%panel-state model active))
                                      :key (%key active)))))
      :key "debugger"
-     :title (format nil "Debugger: ~A" (getf snapshot :run)))))
+     :title (format nil "Debugger: ~A" (getf snapshot :run)) :on-close '(:close))))
