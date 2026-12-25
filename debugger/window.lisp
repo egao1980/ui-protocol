@@ -27,9 +27,10 @@
 ;;;   would run after the commit. From another thread the answer is a message.
 ;;;   Nothing blocks here, and nothing is asked in a trial update.
 ;;; - A choice goes through UI-CHOOSE-RESTART and Decline through UI-DECLINE-STOP,
-;;;   like everybody's; an agent's click is judged by the target's policy there. The
-;;;   restart itself is invoked by the handler. A close while a stop is pending gives
-;;;   the stop up, so an agent's is judged as its Decline.
+;;;   like everybody's; an agent's click, by UI-ACT or from a view whose principal is
+;;;   an agent, is judged by the target's policy there. The restart itself is invoked
+;;;   by the handler. A close while a stop is pending gives the stop up, so an agent's
+;;;   is judged as its Decline.
 
 (defclass debugger ()
   ((inspection :initarg :inspection :reader debugger-inspection
@@ -150,12 +151,17 @@ message. A trial update looks at nothing."
   "The refusal CONDITION as the card shows it, the reason first."
   (format nil "~(~A~): ~A" (stack-ui:ui-error-reason condition) (%text-of condition)))
 
+(defun %event-agent ()
+  "The name of the agent the event being handled is from, or NIL for a person: UI-ACT's
+caller, or the principal of a view."
+  (destructuring-bind (&optional kind name) stack-ui:*ui-event-principal*
+    (and (eq kind :agent) name)))
+
 (defun %answer-text (function)
   "Call FUNCTION, which answers a stop, with the agent whose event this is or NIL for
 a person -> the refusal to show, or NIL."
   (handler-case
-      (progn (funcall function (and (eq stack-ui:*ui-event-origin* :agent)
-                                    stack-ui:*ui-agent*))
+      (progn (funcall function (%event-agent))
         nil)
     (stack-ui:ui-not-actionable (condition)
       (%refused-text condition))
@@ -188,16 +194,14 @@ a person -> the refusal to show, or NIL."
 
 (defun %close (program model)
   "The close of the window -> (values model command): the quit, or for an agent the
-target's policy refuses it, the refusal on the card of the stop. The agent is the one
-the event is from: UI-ACT's, or the principal of a view."
-  (destructuring-bind (kind name) stack-ui:*ui-event-principal*
-    (handler-case
-        (progn (%check-close (debugger-inspection program) (and (eq kind :agent) name))
-          (values model :quit))
-      (stack-ui:ui-not-actionable (condition)
-        ;; the window may not have shown the stop yet
-        (values (%put (%look program model) :error (%refused-text condition))
-                nil)))))
+target's policy refuses it, the refusal on the card of the stop."
+  (handler-case
+      (progn (%check-close (debugger-inspection program) (%event-agent))
+        (values model :quit))
+    (stack-ui:ui-not-actionable (condition)
+      ;; the window may not have shown the stop yet
+      (values (%put (%look program model) :error (%refused-text condition))
+              nil))))
 
 (defmethod stack-ui:ui-update ((program debugger) model message)
   (values
