@@ -153,6 +153,31 @@ there with the mark gone (:UNMARKED)."
                             (ui-resync ui start :view (headless-view-id view)))))
               "the commits kept"))))))
 
+(deftest no-record-tells-the-length-of-a-secret
+  ;; #81: a caret mostly stands at the end of what was typed
+  (with-agent-run (ui (make-instance 'mover))
+    (let* ((ada (make-headless-view ui :id "ada"))
+           (bo (make-headless-view ui :id "bo"))
+           (path (list "w" "vault" "i" (run-key "p")))
+           (told (list (list path :focus t))))
+      (flet ((note (path)
+               (ui-report-restoration
+                ui "ada" (list (list path :caret 7731 :selection '(0 7731) :scroll 7731
+                                          :lines 7731 :focus t))))
+             (length-p (thing) (search "7731" (prin1-to-string thing))))
+        (note (list "w" "open" (run-key "p")))
+        (ok (length-p (ui-restoration ui "ada")) "in the open it is told")
+        (send-step ui :hidden)
+        (ok (equal told (ui-restoration ui "ada")) "noted before the field moved in")
+        (note path)
+        (ok (equal told (ui-restoration ui "ada")) "noted there")
+        (ok (length-p (ui-restoration ui "ada" :secrets t)) "the program has it")
+        (ok (equal told (ui-hand-off ui "ada" "bo")))
+        (ok (equal told (headless-view-restoration bo)))
+        (headless-view-drop ada)
+        (headless-view-return ada)
+        (ok (equal told (headless-view-restoration ada)) "not even back to the view it is from")))))
+
 (deftest a-view-below-the-mark-is-told-of-it
   ;; the mark is above the root of the view: its fields say it themselves
   (with-agent-run (ui (secret-run-view

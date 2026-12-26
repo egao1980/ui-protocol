@@ -55,8 +55,12 @@ secret node hides both (0.14.0).")
 (defparameter +secret-props+
   '(:value :initial-value :text :checked :initial-checked
     :selected :initial-selected :active :initial-active)
-  "What is typed into or chosen in a node: of a secret one a view's restoration
-record does not hold it, and what a view says it saw of it is not compared.")
+  "What is typed into or chosen in a node: what a view says it saw of it is not
+compared.")
+
+(defparameter +told-states+
+  '(:focus :open :initial-open :expanded :initial-expanded)
+  "What a view's restoration record tells of a secret node, when it is T or NIL.")
 
 (defparameter +layout-props+
   '((:gap . (member :none :s :m :l)) (:columns . (integer 1 24))
@@ -85,6 +89,12 @@ the empty string do not, but for a switch: they clear a field."
   (and (member prop +secret-props+)
        (or (member prop +switch-props+)
            (not (or (null value) (equal value ""))))))
+
+(defun %hidden-state-p (prop value)
+  "Is VALUE, of PROP in a view's record of a secret node, kept from views? All is but
++TOLD-STATES+ and what clears a field: a caret tells how much was typed (#81)."
+  (not (or (and (member prop +told-states+) (typep value 'boolean))
+           (and (or (null value) (equal value "")) (not (member prop +switch-props+))))))
 
 (defun %secrecy (mirror mnode)
   "Why MNODE of MIRROR is secret: :INSIDE, a node above it is marked; :OWN, only it
