@@ -141,6 +141,9 @@
 ;;; src/vocabulary.lisp). Inside the run a refusal stays data: a view's event
 ;;; is refused with the reason :selection or :drop.
 
+;;; 0.17.0: UI-NOT-ACTIONABLE has the reason :outside-text: a :select-text names a
+;;; place that the text of the field does not have.
+
 (define-condition ui-not-actionable (ui-error)
   ((run :initarg :run :initform nil :reader ui-error-run)
    (key-path :initarg :key-path :initform nil :reader ui-error-key-path)

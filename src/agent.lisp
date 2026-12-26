@@ -274,8 +274,11 @@ string. A node marked :A11Y (:SECRET T) has its public words only (0.13.0): the
 :drop, :menu).")
 
 (defparameter +valued-actions+
-  '(:change :toggle :select :sort :page :activate :search :choose :dismiss)
+  '(:change :toggle :select :sort :page :activate :search :choose :dismiss :insert-text)
   "The actions whose payload is (VALUE).")
+
+(defparameter +listed-actions+ '(:range :select-text)
+  "The actions whose VALUE, two numbers in a list, is the payload.")
 
 (defgeneric %focusable-p (node)
   (:documentation "Does NODE take the keyboard focus (the :FOCUS action)?")
@@ -361,15 +364,35 @@ of MNODE's window whose key it is, or NIL."
                            (and (typep (mnode-node m) 'menu) (equal key (mnode-key m))))
                          (mnode-children root)))))))
 
-(defun %actions-now (mirror mnode off)
+(defun %text-selection (run mnode)
+  "UI thread, 0.17.0: BACKEND-TEXT-SELECTION of MNODE -> (values text anchor caret),
+or NIL: no text field, or a backend that does not say."
+  (let ((backend (ui-run-backend run)))
+    (and (typep (mnode-node mnode) '(or canvas:text-input canvas:textarea))
+         (getf (backend-capabilities backend) :text-selection)
+         (backend-text-selection backend (mnode-handle mnode)))))
+
+(defun %text-actions (run mirror mnode actions)
+  "What MNODE, which takes ACTIONS, takes of :SELECT-TEXT and :INSERT-TEXT. An insert
+is a change of a field a user can edit. A secret field takes no :SELECT-TEXT:
+whether a place is in the text would tell how long it is."
+  (when (%text-selection run mnode)
+    (append (and (not (%secrecy mirror mnode))
+                 (list :select-text))
+            (and (member :change actions)
+                 (not (%current-prop mirror mnode :read-only))
+                 (list :insert-text)))))
+
+(defun %actions-now (run mirror mnode off)
   "MNODE's actions right now. OFF: an ancestor is disabled or invisible."
   (let ((node (mnode-node mnode)))
     (and (not off)
          (%mnode-on-p mirror mnode)
          (not (getf (%mnode-a11y mnode) :hidden))
-         (%actions node
-                   (and (typep node 'window) (%only-window-root-p mirror mnode))
-                   (and (%context-menu mirror mnode) t)))))
+         (let ((actions (%actions node
+                                  (and (typep node 'window) (%only-window-root-p mirror mnode))
+                                  (and (%context-menu mirror mnode) t))))
+           (append actions (%text-actions run mirror mnode actions))))))
 
 (defun %merged-names (mirror mnode)
   "The names of the agent nodes below MNODE, in tree order. A secret one with no
@@ -577,7 +600,20 @@ secret one does not tell which rows those are."
            (and owner (typep (mnode-node owner) 'listbox)
                 (selected-p owner (mnode-key mnode)))))))))
 
-(defun %agent-node (mirror mnode path depth off)
+(defun %caret-state (run mirror mnode record)
+  "UI thread, 0.17.0: (:caret N) of the text field MNODE on the backend's own display,
+and :selection (ANCHOR CARET) when something is selected; NIL when the backend
+does not say, for a secret field, and while the display shows another text than
+the value an agent is told, which the indices would not fit."
+  (multiple-value-bind (text anchor caret)
+      (and (not (%secrecy mirror mnode))
+           (%text-selection run mnode))
+    (when (and text (equal text (or (%shown-prop mirror mnode :value record) "")))
+      (list* :caret caret
+             (and (/= anchor caret)
+                  (list :selection (list anchor caret)))))))
+
+(defun %agent-node (run mirror mnode path depth off)
   "MNODE's agent node. PATH: its key path (fresh). DEPTH: NIL, or the levels of
 children to show. OFF: an ancestor is disabled or invisible. Slice UL: :RUN-KEY
 (the name) right after :PATH for a node with a run key, then :INDEX for a row
@@ -605,6 +641,7 @@ src/secrets.lisp."
                  (list :run-key (run-key-name (mnode-key mnode))))
             (and (mnode-row mnode) (list :index (mnode-row mnode)))
             (%told-state secrecy node (%node-state node get))
+            (%caret-state run mirror mnode *%record*)
             (%row-state mirror mnode)
             (%told-state secrecy node
                          (%present :read-only (and (funcall get :read-only) t)
@@ -613,13 +650,13 @@ src/secrets.lisp."
             (and owned (list :owned owned))
             (and (not enabled) (list :enabled nil))
             (and (not visible) (list :visible nil))
-            (list :actions (%actions-now mirror mnode off))
+            (list :actions (%actions-now run mirror mnode off))
             (cond ((null children) nil)
                   ((eql depth 0) (list :child-count (length children)))
                   (t (list :children
                            (loop with below = (or off (not enabled) (not visible))
                                  for child in children
-                                 collect (%agent-node mirror child
+                                 collect (%agent-node run mirror child
                                                       (append path (list (mnode-key child)))
                                                       (and depth (1- depth))
                                                       below))))))))
@@ -663,12 +700,12 @@ with the collection when a window may hide it, else :missing. Any thread."
         (multiple-value-bind (mnode ancestors) (%locate mirror root)
           (cond ((null mnode) (%missing run :read root))
                 ((%concealed-p mnode ancestors) (%not-actionable run :read root :hidden))
-                (t (%agent-node mirror mnode (copy-list root) depth
+                (t (%agent-node run mirror mnode (copy-list root) depth
                                 (notevery (lambda (ancestor) (%mnode-on-p mirror ancestor))
                                           ancestors)))))
         (loop for mnode in (and mirror (mirror-roots mirror))
               unless (getf (%mnode-a11y mnode) :hidden)
-                collect (%agent-node mirror mnode (list (mnode-key mnode)) depth nil)))))
+                collect (%agent-node run mirror mnode (list (mnode-key mnode)) depth nil)))))
 
 (defun %role-at (run key-path)
   "UI thread: the role of the node mounted at KEY-PATH, or NIL."
@@ -934,6 +971,10 @@ nodes given (0: their own lines only); NIL, all."
                          (and (eq t (getf agent-node :selected)) (list "selected"))
                          (and (not (eq expanded :absent))
                               (list (if expanded "expanded" "collapsed")))
+                         (let ((selection (getf agent-node :selection))
+                               (caret (getf agent-node :caret)))
+                           (cond (selection (list (format nil "selection ~{~D-~D~}" selection)))
+                                 (caret (list (format nil "caret ~D" caret)))))
                          (and (getf agent-node :required) (list "required"))
                          (and (getf agent-node :error) (list "invalid"))
                          (and (getf agent-node :read-only) (list "read-only"))
@@ -1015,7 +1056,7 @@ UL): VALUE is (offset count), and that is the payload. :DROP (slice UN): VALUE
 is (source-path position &optional key), and the payload is the source's :DRAG,
 the position and the key."
   (let* ((node (mnode-node mnode))
-         (payload (cond ((eq action :range) (copy-list value))
+         (payload (cond ((member action +listed-actions+) (copy-list value))
                         ((eq action :drop)
                          (let ((source (%drag-source mirror value)))
                            (list (and source
@@ -1034,7 +1075,7 @@ the position and the key."
         (list :redacted)
         payload)))
 
-(defun %act-reason (mirror mnode ancestors action)
+(defun %act-reason (run mirror mnode ancestors action)
   "Why ACTION cannot be done to MNODE now, or NIL: :hidden, :disabled,
 :no-handler, checked in that order, ancestors included."
   (let ((line (append ancestors (list mnode))))
@@ -1043,7 +1084,7 @@ the position and the key."
            :hidden)
           ((notevery (lambda (m) (%mnode-flag mirror m :enabled)) line)
            :disabled)
-          ((not (member action (%actions-now mirror mnode nil)))
+          ((not (member action (%actions-now run mirror mnode nil)))
            :no-handler))))
 
 (defun %act-subjects (mirror mnode action value)
@@ -1063,7 +1104,7 @@ a range of. SUBJECTS: %ACT-SUBJECTS."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (if mnode
-          (list (or (%act-reason mirror mnode ancestors action)
+          (list (or (%act-reason run mirror mnode ancestors action)
                     (%act-source-reason mirror action value))
                 (node-role (mnode-node mnode))
                 (%payload mirror mnode action value :shown t)
@@ -1072,10 +1113,28 @@ a range of. SUBJECTS: %ACT-SUBJECTS."
           (let ((collection (%window-over mirror key-path)))
             (list (if collection :outside-window :missing)
                   nil
-                  (cond ((eq action :range) (copy-list value))
+                  (cond ((member action +listed-actions+) (copy-list value))
                         ((member action +valued-actions+) (list value)))
                   collection
                   nil))))))
+
+(defun %text-after (run mnode action payload)
+  "UI thread: the whole text of the field MNODE after ACTION, :SELECT-TEXT or
+:INSERT-TEXT, with PAYLOAD, as its display shows it now."
+  (multiple-value-bind (text anchor caret) (%text-selection run mnode)
+    (if (eq action :insert-text)
+        (concatenate 'string (subseq text 0 (min anchor caret))
+                     (first payload)
+                     (subseq text (max anchor caret)))
+        text)))
+
+(defun %outside-text (run mnode action value)
+  "UI thread: :OUTSIDE-TEXT when ACTION is a :SELECT-TEXT whose VALUE names a place that
+the text on the display does not have now. Asked only when the access policy has
+permitted the action: the answer tells how long the text is."
+  (and (eq action :select-text)
+       (> (reduce #'max value) (length (%text-selection run mnode)))
+       :outside-text))
 
 (defun %act-judge (run mnode action payload base agent &optional source)
   "UI thread: the event rules on an agent action that names what it read. BASE:
@@ -1084,11 +1143,18 @@ read) and :FORCED (the stale rule a restart asked for). The action is judged
 as the event it dispatches (BACKEND-PERFORM's default method), from the view
 :AGENT, by the principal (:agent AGENT) -> NIL, or (reason text current).
 :FOCUS dispatches no event and is not judged. SOURCE (slice UN): the handle of
-the node a :DROP drags."
-  (unless (eq action :focus)
+the node a :DROP drags. 0.17.0: :INSERT-TEXT is judged as the :CHANGE it makes, and
+so is :SELECT-TEXT, whose places are of the text the agent read, when the field
+takes a :CHANGE; else its text is the program's and nothing is judged."
+  (unless (or (eq action :focus)
+              (and (eq action :select-text)
+                   (not (member :change (%actions (mnode-node mnode) nil)))))
     (let* ((handle (mnode-handle mnode))
-           (name (if (eq action :dismiss) :button action))
-           (payload (if (eq action :dismiss) (list (first payload)) payload))
+           (text-p (member action '(:select-text :insert-text)))
+           (name (cond ((eq action :dismiss) :button) (text-p :change) (t action)))
+           (payload (cond ((eq action :dismiss) (list (first payload)))
+                          (text-p (list (%text-after run mnode action payload)))
+                          (t payload)))
            (principal (list :agent agent))
            (id :act))
       (%note-principal run principal)
@@ -1126,7 +1192,7 @@ no read to find stale; every other action with no BASE is 0.7.0's, unjudged.
 node's key path, when it has an :ON-OPEN."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
-      (or (if mnode (%act-reason mirror mnode ancestors action) :missing)
+      (or (if mnode (%act-reason run mirror mnode ancestors action) :missing)
           (%act-source-reason mirror action value)
           (let ((backend (ui-run-backend run))
                 (payload (%payload mirror mnode action value))
@@ -1137,6 +1203,7 @@ node's key path, when it has an :ON-OPEN."
             (or (and base
                      (%act-judge run mnode action payload base (%ticket-agent ticket)
                                  (and source (mnode-handle source))))
+                (%outside-text run mnode action value)
                 (progn
                   (let ((*ui* run)
                         (*ui-backend* backend)
@@ -1199,7 +1266,10 @@ after REBASE or FORCE."
       (%on-ui-thread run (lambda () (%act-facts run key-path action value)))
     (when reason
       (%not-actionable run action key-path reason :payload shown :collection collection))
-    (let ((decision (%decide run (string-downcase action) key-path role))
+    (let ((decision (%decide run
+                             ;; an insert is a change: a rule about "change" holds for it
+                             (if (eq action :insert-text) "change" (string-downcase action))
+                             key-path role))
           (fields (list* :run (ui-run-name run) :key-path key-path :action action
                          :caller agent (and shown (list :payload shown))))
           ;; what became of the action: :PERFORMED, a refusal's reason, or NIL
@@ -1286,11 +1356,13 @@ after REBASE or FORCE."
 (defun ui-act (key-path action &key value run commit (saw nil saw-p))
   (check-type action symbol)
   (check-type commit (or null integer))
-  (when (eq action :range)
-    ;; slice UL: the two numbers of the event's payload
-    (unless (typep value '(cons (integer 0) (cons (integer 0) null)))
-      (error 'type-error :datum value
-                         :expected-type '(cons (integer 0) (cons (integer 0) null)))))
+  (case action
+    ;; two numbers: slice UL's window, 0.17.0's anchor and caret
+    ((:range :select-text)
+     (unless (typep value '(cons (integer 0) (cons (integer 0) null)))
+       (error 'type-error :datum value
+                          :expected-type '(cons (integer 0) (cons (integer 0) null)))))
+    (:insert-text (check-type value string)))
   (let ((run (%designated-run run))
         (agent *ui-agent*)
         ;; what the agent's read showed: with either, the event rules judge
@@ -1361,11 +1433,14 @@ run's own mirror."
            (cond ((null mnode) (%missing run :read key-path))
                  ((%concealed-p mnode ancestors)
                   (%not-actionable run :read key-path :hidden))
-                 (t (loop for prop in (node-owned-props (mnode-node mnode))
-                          collect prop
-                          collect (copy-tree
-                                   (%told (%secrecy mirror mnode) (mnode-node mnode) prop
-                                          (%shown-prop mirror mnode prop record))))))))))))
+                 (t (append
+                     (loop for prop in (node-owned-props (mnode-node mnode))
+                           collect prop
+                           collect (copy-tree
+                                    (%told (%secrecy mirror mnode) (mnode-node mnode) prop
+                                           (%shown-prop mirror mnode prop record))))
+                     (and (eq view :display)
+                          (%caret-state run mirror mnode record)))))))))))
 
 (defun %plain-copy (object)
   "A fresh copy of the prop value OBJECT, its lists, strings and vectors

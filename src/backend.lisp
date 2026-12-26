@@ -184,12 +184,43 @@ or the one value). The default method (on UI-BACKEND): :FOCUS calls
 LABEL); every other action calls (APPLY #'UI-DISPATCH *UI* HANDLE ACTION
 PAYLOAD), which records the echo. It returns what that call returned. A backend
 specializes it where native state must follow first, then calls the next
-method.")
+method.
+
+0.17.0: a backend with BACKEND-TEXT-SELECTION does these two itself, on the text
+its field shows NOW, which may be newer than what the agent read:
+- :SELECT-TEXT (ANCHOR CARET): select that. It sends no event. The run has checked
+  that both are in the text; a caret that cannot stand there goes to the nearest
+  place where it can.
+- :INSERT-TEXT (STRING): put STRING in place of the selection, at the caret when
+  there is none, and the caret behind it, as if it had been pasted. It is one step
+  for the field's own undo and one (UI-DISPATCH *UI* HANDLE :CHANGE TEXT) with the
+  whole new text, also when that is the text there was.
+The default method signals a UI-ERROR for them.")
   (:method ((backend ui-backend) handle action payload)
     (case action
       (:focus (backend-focus backend handle))
       (:dismiss (ui-dispatch *ui* handle :button (first payload)))
+      ((:select-text :insert-text)
+       (error 'ui-error
+              :message (format nil "~S reports a text selection and has no method for ~S"
+                               backend action)))
       (t (apply #'ui-dispatch *ui* handle action payload)))))
+
+(defgeneric backend-text-selection (backend handle)
+  (:documentation "UI thread, 0.17.0: where the caret of the text-input or textarea
+mounted at HANDLE is on the backend's own display -> (values text anchor caret), or
+NIL when the backend does not know (the default). TEXT is the string the field
+shows, \"\" when it is empty; ANCHOR and CARET are indices into it, in Lisp
+characters (CHAR TEXT I is the one behind index I), not UTF-16 units, bytes or
+what a user calls a character. The selection is the text between them; they are
+equal when nothing is selected. Never a guess: NIL for a place that is not known.
+
+It is called only when BACKEND-CAPABILITIES has :TEXT-SELECTION true. With it an
+agent reads :CARET and :SELECTION and may do :SELECT-TEXT and :INSERT-TEXT
+(BACKEND-PERFORM). It answers for a secret field too: the run tells nobody.")
+  (:method ((backend ui-backend) handle)
+    (declare (ignore handle))
+    nil))
 
 (defgeneric backend-wait (backend run seconds)
   (:documentation "UI thread, between batches: let up to SECONDS pass on the
