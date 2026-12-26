@@ -1515,7 +1515,9 @@ NIL."
   (let ((e (%mirror-node mirror handle)))
     (when e
       (let ((node (mnode-node e)))
-        (cond ((null (%current-prop mirror e :enabled)) nil)
+        (cond ((or (null (%current-prop mirror e :enabled))
+                   ;; ui-protocol#61: hidden, or inside a disabled or hidden node
+                   (%inactive mirror e)) nil)
               ((and (eq event :button) (typep node 'alert))
                (let ((handler (cdr (assoc (first payload) (alert-buttons node) :test #'equal))))
                  (and handler (values :message handler nil))))

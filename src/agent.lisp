@@ -309,11 +309,6 @@ hidden from agents (:A11Y :HIDDEN).")
 (defun %mnode-a11y (mnode)
   (cdr (assoc :a11y (mnode-props mnode))))
 
-(defun %mnode-flag (mirror mnode prop)
-  "MNODE's current :ENABLED or :VISIBLE; true for a node without that prop."
-  (or (null (assoc prop (mnode-props mnode)))
-      (and (%current-prop mirror mnode prop) t)))
-
 (defun %mnode-on-p (mirror mnode)
   (and (%mnode-flag mirror mnode :enabled) (%mnode-flag mirror mnode :visible)))
 

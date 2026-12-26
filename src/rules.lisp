@@ -65,11 +65,15 @@
 ;;;                                  and FORCE restarts)
 ;;;      (:rejected ID REASON)       the update refused the message (UI-REFUSE)
 ;;;                                  when the rules asked it
+;;;      (:inactive ID REASON BY)    a view's event on a node that is hidden, or
+;;;                                  inside the node BY that is REASON,
+;;;                                  :disabled or :hidden
 ;;;    The rules derive (:refused ID RANK REASON). No :refused fact: the event
 ;;;    is applied. Else the reason of the lowest rank; a tie gives the first
 ;;;    reason in logic-protocol's order. Default ranks: 10 :gone, 20 :stale
-;;;    (the commit), 25 :stale (the value: the stale rule), 30 :disabled,
-;;;    40 :no-handler, 50 the update's own reason.
+;;;    (the commit), 25 :stale (the value: the stale rule), 30 :disabled (the
+;;;    node or one above it), 35 :hidden (the same), 40 :no-handler, 50 the
+;;;    update's own reason.
 ;;;
 ;;;    The stale rule of an event, (:stale-rule ID RULE): the forced one, else
 ;;;    the strictest declared (:if-unchanged, :rebase, :last-wins), else
@@ -181,7 +185,9 @@ order. A read: any thread. The one call into the logic family."
     ;; (another mirror, outside its subtree) and (:denied ID) when the run's
     ;; :VIEW-ACCESS policy does not permit the event
     (stack-logic:rule (:refused ?e 10 :gone) :- (:outside ?e))
-    (stack-logic:rule (:refused ?e 15 :denied) :- (:denied ?e)))
+    (stack-logic:rule (:refused ?e 15 :denied) :- (:denied ?e))
+    (stack-logic:rule (:refused ?e 30 :disabled) :- (:inactive ?e :disabled ?by))
+    (stack-logic:rule (:refused ?e 35 :hidden) :- (:inactive ?e :hidden ?by)))
   "The default event rules (file header): UD's six, then UR's.")
 
 (defparameter +selection-rules+
@@ -758,7 +764,8 @@ node and the view."
     (if (typep proof 'stack-logic:proof)
         (let ((because (copy-tree (stack-logic:proof-base-facts proof))))
           (values (if (and (not (%because because :event))
-                           (or (%because because :outside) (%because because :denied)))
+                           (or (%because because :outside) (%because because :denied)
+                               (%because because :inactive)))
                       (cons (copy-tree (first facts)) because)
                       because)
                   proof))
@@ -847,10 +854,24 @@ the update refused the message\". No text contains a value.")
                      (sixth event) (second commit)))
             (t (call-next-method)))))
   (:method ((reason (eql :disabled)) because run)
-    (let ((event (%because because :event)))
-      (if (and event (not (%because because :rejected)))
-          (format nil "disabled: ~A is disabled" (%node-text run (fourth event)))
-          (call-next-method))))
+    (let ((event (%because because :event))
+          (inactive (%because because :inactive)))
+      (cond ((or (null event) (%because because :rejected))
+             (call-next-method))
+            (inactive
+             (format nil "disabled: ~A is inside ~A, which is disabled"
+                     (%node-text run (fourth event)) (%node-text run (fourth inactive))))
+            (t (format nil "disabled: ~A is disabled" (%node-text run (fourth event)))))))
+  (:method ((reason (eql :hidden)) because run)
+    (let ((event (%because because :event))
+          (inactive (%because because :inactive)))
+      (cond ((or (null event) (null inactive))
+             (call-next-method))
+            ((eql (fourth event) (fourth inactive))
+             (format nil "hidden: ~A is hidden" (%node-text run (fourth event))))
+            (t (format nil "hidden: ~A is inside ~A, which is hidden"
+                       (%node-text run (fourth event))
+                       (%node-text run (fourth inactive)))))))
   (:method ((reason (eql :no-handler)) because run)
     (let ((event (%because because :event)))
       (if (and event (not (%because because :rejected)))
