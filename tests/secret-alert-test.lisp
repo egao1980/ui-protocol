@@ -96,6 +96,19 @@
     (send-step ui :own)
     (ok (equal '(:redacted) (last-payload ui)))))
 
+(deftest a-label-is-a-string
+  (with-agent-run (ui (fixed-view
+                       (lambda (model)
+                         (declare (ignore model))
+                         (window (make-instance 'alert :text "m" :key "n"
+                                                       :buttons (list (cons (list :pw +secret+) :ok))
+                                                       :enabled t :visible t
+                                                       :a11y '(:secret t))
+                                 :key "w"))))
+    (ok (eq :redacted (getf (ui-tree :run ui :root '("w" "n")) :options)))
+    (ui-act '("w" "n") :dismiss :value (list :pw +secret+) :run ui)
+    (ok (equal '(:redacted) (last-payload ui)))))
+
 ;;; ---- The mark comes and goes ----
 
 (deftest the-labels-follow-the-mark
@@ -174,6 +187,22 @@
       (ok (equal '(("Retry" . t) ("Later")) (view-value view +alert-path+ :buttons)))
       (ok (not (leak-p (headless-view-snapshot view)))
           "the message of a button is taken back"))))
+
+(deftest a-view-is-not-told-that-a-hidden-message-changed
+  ;; one op per change would count what is typed into it
+  (with-agent-run (ui (stepped-program
+                       (lambda (typed)
+                         (list (alert "m" :key "a" :buttons (list (list "Retry" :pw typed))
+                                          :a11y '(:secret t))
+                               (button "b" :key "b" :on-click (list :pw typed)
+                                           :a11y '(:secret t))))
+                       (lambda (model message) (declare (ignore model)) message)))
+    (let ((view (make-headless-view ui))
+          (commit (ui-run-commit ui)))
+      (dolist (typed '("h" "hu" "hun"))
+        (send-step ui typed))
+      (ok (= 3 (- (ui-run-commit ui) commit)))
+      (ok (null (nth-value 1 (ui-resync ui commit :view (headless-view-id view))))))))
 
 ;;; ---- Classes of another system ----
 
