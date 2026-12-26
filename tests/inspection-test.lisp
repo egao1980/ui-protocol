@@ -29,6 +29,10 @@
   (:documentation "Model (:count N :name STRING). MESSAGES: every message the update
 was called with, newest first. VIEWS: how often the view was called."))
 
+(defmethod print-object ((p bench) stream)
+  "Without the address: reports print the bench, and a collection moves it (#66)."
+  (print-unreadable-object (p stream :type t)))
+
 (defmethod ui-init ((p bench))
   (values (list :count 0 :name "") nil))
 
