@@ -121,9 +121,21 @@
 ;;;   get a line; NIL, all of them.
 
 ;;; 0.10.0 (ui-protocol#47, #33): (ui-node-props key-path &key run) -> the
-;;; current props of one node, a plist, with T for a handler and :HIDDEN for
+;;; current props of one node, a plist, with T for a handler and :REDACTED for
 ;;; what a :SECRET node holds. A capture (UI-CAPTURE) is what :CAPTURE names in
 ;;; the backend's capabilities: an image, or rows of text.
+;;;
+;;; Secrets (ui-protocol#56): the value of a node marked :A11Y (:SECRET T) goes
+;;; to the program and to a display, nowhere else. The mark is :REDACTED in
+;;; every read of this file, the act log, the log and the conditions of UI-ACT.
+;;; - The program gets it in messages and in its model; a view-owned value with
+;;;   UI-RESTORATION, on the UI thread.
+;;; - A UI-UPDATE-ERROR on a message that carries one has :REDACTED in
+;;;   UI-ERROR-UI-MESSAGE, and its report names the cause by type. The cause
+;;;   itself (UI-ERROR-CAUSE) is the program's condition, untouched.
+;;; - Ops, frames and restoration records are for displays and hold the value.
+;;; - A call of UI-ACT on a key path with no node: the run cannot know that it is
+;;;   a secret, so the condition's payload is the caller's value.
 
 ;;; ---- Roles ----
 
@@ -308,6 +320,16 @@ hidden from agents (:A11Y :HIDDEN).")
 
 (defun %mnode-a11y (mnode)
   (cdr (assoc :a11y (mnode-props mnode))))
+
+(defparameter +secret-props+ '(:value :initial-value :text)
+  "The props whose value is a secret on a node marked :A11Y (:SECRET T).")
+
+(defun %concealed (mnode prop value)
+  "VALUE of PROP of MNODE as a reader of the run may see it: :REDACTED for what a
+:SECRET node holds, NIL when it holds nothing."
+  (if (and value (member prop +secret-props+) (getf (%mnode-a11y mnode) :secret))
+      :redacted
+      value))
 
 (defun %mnode-on-p (mirror mnode)
   (and (%mnode-flag mirror mnode :enabled) (%mnode-flag mirror mnode :visible)))
@@ -528,7 +550,8 @@ of MNODE's window whose key it is, or NIL."
 
 (defmethod %node-state ((node combobox) get secret)
   (append (%value-state get secret)
-          (%present :text (funcall get :text))
+          (let ((text (funcall get :text)))
+            (%present :text (if (and secret text) :redacted text)))
           (call-next-method)
           (%validity-state get)))
 
@@ -1068,7 +1091,8 @@ the node a :DROP drags."
                         (multiple-value-bind (kind message)
                             (%event-message (%run-mirror run) handle name payload)
                           (and (eq kind :message)
-                               (%trial run message :agent agent :principal principal)))))
+                               (%trial run message :agent agent :principal principal
+                                                   :shown (%shown-message (%run-mirror run) handle name payload))))))
             (when reason
               (list reason
                     (ui-refusal-text reason (%explain-refusal run id reason rank facts) run)
@@ -1294,10 +1318,12 @@ the act log, oldest first and fresh, one per UI-ACT call that writes a log line:
 KEY-PATH with the values VIEW shows (a view id of the run; :DISPLAY, the
 default, is the backend's own display): a fresh plist, prop then value, in
 prop order. A value is the one VIEW's restoration record holds under KEY-PATH,
-else the initial value the tree gives (:INITIAL-P). NIL for a node with no
-view-owned prop. Signals UI-NOT-ACTIONABLE with the reasons of a rooted
-UI-TREE (:missing, :outside-window, :hidden, :denied) and UI-UNKNOWN-VIEW for
-a view the run does not have. The node is read in the run's own mirror."
+else the initial value the tree gives (:INITIAL-P); :REDACTED for what a node
+marked :A11Y (:SECRET T) holds (a program reads that with UI-RESTORATION). NIL
+for a node with no view-owned prop. Signals UI-NOT-ACTIONABLE with the reasons
+of a rooted UI-TREE (:missing, :outside-window, :hidden, :denied) and
+UI-UNKNOWN-VIEW for a view the run does not have. The node is read in the
+run's own mirror."
   (check-type key-path list)
   (let ((run (%designated-run run)))
     (%check-read run key-path)
@@ -1313,10 +1339,10 @@ a view the run does not have. The node is read in the run's own mirror."
                   (%not-actionable run :read key-path :hidden))
                  (t (loop for prop in (node-owned-props (mnode-node mnode))
                           collect prop
-                          collect (copy-tree (%shown-prop mirror mnode prop record)))))))))))
-
-(defparameter +secret-props+ '(:value :initial-value :text)
-  "The props UI-NODE-PROPS conceals on a node marked :A11Y (:SECRET T).")
+                          collect (copy-tree
+                                   (%concealed mnode prop
+                                               (%shown-prop mirror mnode prop
+                                                            record))))))))))))
 
 (defun %plain-copy (object)
   "A fresh copy of the prop value OBJECT, its lists, strings and vectors
@@ -1335,14 +1361,13 @@ itself."
     (function :function)
     (t object)))
 
-(defun %props-value (node prop value secret)
-  "What UI-NODE-PROPS says for PROP of NODE, whose current value is VALUE."
-  (cond ((and (eq prop :buttons) (typep node 'alert))
+(defun %props-value (mnode prop value)
+  "What UI-NODE-PROPS says for PROP of MNODE, whose current value is VALUE."
+  (cond ((and (eq prop :buttons) (typep (mnode-node mnode) 'alert))
          (loop for (label . handler) in value
                collect (cons (%plain-copy label) (and handler t))))
         ((assoc prop +handler-props+) (and value t))
-        ((and secret value (member prop +secret-props+)) :hidden)
-        (t (%plain-copy value))))
+        (t (%plain-copy (%concealed mnode prop value)))))
 
 (defun ui-node-props (key-path &key run)
   "Any thread, read access. The current props of the node mounted at KEY-PATH:
@@ -1354,7 +1379,7 @@ gives. Three things are not given as they are:
 - a function anywhere else in a value (a node class of another system may hold
   one): :FUNCTION;
 - what a node marked :A11Y (:SECRET T) holds (:VALUE, :INITIAL-VALUE, :TEXT):
-  :HIDDEN, or NIL when there is none.
+  :REDACTED, or NIL when there is none.
 A view-owned prop is here as the tree gives it (:INITIAL-P); UI-NODE-STATE
 reads what a view shows. Signals UI-NOT-ACTIONABLE as UI-NODE-STATE does
 (:missing, :outside-window, :hidden, :denied). The node is read in the run's
@@ -1370,11 +1395,10 @@ own mirror."
            (cond ((null mnode) (%missing run :read key-path))
                  ((%concealed-p mnode ancestors)
                   (%not-actionable run :read key-path :hidden))
-                 (t (loop with secret = (getf (%mnode-a11y mnode) :secret)
-                          for (prop) in (mnode-props mnode)
+                 (t (loop for (prop) in (mnode-props mnode)
                           collect prop
-                          collect (%props-value (mnode-node mnode) prop
-                                                (%current-prop mirror mnode prop) secret))))))))))
+                          collect (%props-value mnode prop
+                                                (%current-prop mirror mnode prop)))))))))))
 
 (defun ui-changes-since (commit &key run)
   (check-type commit integer)

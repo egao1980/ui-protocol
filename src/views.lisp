@@ -571,7 +571,8 @@ on a view-owned prop is applied with or without a handler."
                       (multiple-value-bind (kind message)
                           (%event-message mirror handle name payload)
                         (and (eq kind :message)
-                             (%trial run message :view view-id :principal principal)))))
+                             (%trial run message :view view-id :principal principal
+                                                 :shown (%shown-message mirror handle name payload))))))
           (flet ((refused (reason because proof)
                    (let ((result (list :id id :status :refused :reason reason)))
                      (values result

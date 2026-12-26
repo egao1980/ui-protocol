@@ -61,10 +61,17 @@
 (define-condition ui-update-error (ui-error)
   ((program :initarg :program :initform nil :reader ui-error-program)
    (ui-message :initarg :ui-message :initform nil :reader ui-error-ui-message)
-   (cause :initarg :cause :initform nil :reader ui-error-cause))
+   (cause :initarg :cause :initform nil :reader ui-error-cause)
+   ;; true: UI-MESSAGE has :REDACTED for what a :SECRET node reported, and the
+   ;; report names CAUSE by its type (its text may hold the value)
+   (secret :initarg :secret :initform nil :reader %update-error-secret-p))
   (:report (lambda (c s)
-             (format s "ui-protocol: UI-UPDATE of ~S on the message ~S failed: ~A"
-                     (ui-error-program c) (ui-error-ui-message c) (ui-error-cause c)))))
+             (format s "ui-protocol: UI-UPDATE of ~S on the message ~S failed: ~:[~A~;~S (its text is left out: the message holds a secret)~]"
+                     (ui-error-program c) (ui-error-ui-message c)
+                     (%update-error-secret-p c)
+                     (if (%update-error-secret-p c)
+                         (type-of (ui-error-cause c))
+                         (ui-error-cause c))))))
 
 (define-condition ui-view-error (ui-error)
   ((program :initarg :program :initform nil :reader ui-error-program)
