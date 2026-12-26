@@ -225,6 +225,36 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
       (when (%view-root view)
         (pushnew (cons (%view-mclass view) (%view-root view)) roots :test #'equal)))))
 
+(defun %sets (ops)
+  "The (handle prop value) of each :SET of OPS."
+  (loop for (kind . args) in ops
+        when (eq kind :set)
+          collect args))
+
+(defun %secret-handles (sets &rest mirrors)
+  "The handles of SETS, ((handle prop value ...) ...), that name a node which is
+secret in one of MIRRORS (the one before a commit and the one after it; NIL:
+nothing mounted) and give its value away."
+  (loop for (handle prop value) in sets
+        when (and (%secret-prop-p prop value)
+                  (cl:some (lambda (mirror)
+                             (and mirror (%secret-mnode-p (%mirror-node mirror handle))))
+                           mirrors))
+          collect handle))
+
+(defun %without-secrets (ops &optional handles)
+  "OPS as a view may have them (0.12.0, #65): no value of a secret node, whoever
+typed it. In a :CREATE it is NIL; a :SET of it on one of HANDLES is left out,
+unless it clears the field. The backend's own display is not a view."
+  (loop for op in ops
+        for (kind handle what value) = op
+        unless (and (eq kind :set) (member handle handles) (%secret-prop-p what value))
+          collect (if (and (eq kind :create) (getf (cdr (assoc :a11y value)) :secret))
+                      (list :create handle what
+                            (loop for (prop . held) in value
+                                  collect (cons prop (if (%secret-prop-p prop held) nil held))))
+                      op)))
+
 (defun %commit-extra (run skip ops old new parts echoes)
   "UI thread, from %NOTE-COMMIT: what the commit being made has beside the
 display's ops -> a %EXTRA. SKIP: how many reported values lead the display's
@@ -241,36 +271,47 @@ per class mirror; ECHOES: the reported values owed."
                                    (cond ((null class) (%project ops old new root))
                                          (part (%project (second part) (third part)
                                                          (fourth part) root)))))
-               echoes))
+               echoes
+               (append (%secret-handles (%sets ops) old new)
+                       (loop for (nil class-ops class-old class-new) in parts
+                             append (%secret-handles (%sets class-ops) class-old class-new))
+                       (apply #'%secret-handles echoes old new
+                              (loop for (nil nil class-old class-new) in parts
+                                    collect class-old
+                                    collect class-new)))))
 
 (defun %view-frame-ops (run view ops extra)
   "UI thread: the ops VIEW is owed for one commit of RUN (fresh): OPS is the
 commit's log entry, EXTRA its %EXTRA or NIL. The reported values it is owed
-first, then the ops of its mirror, inside its root."
+first, then the ops of its mirror, inside its root, without the secrets."
   (declare (ignore run))
   (let ((id (%view-id view)))
     (copy-tree
-     (append (and extra
-                  (loop for (handle prop value audience) in (%extra-echoes extra)
-                        when (member id audience :test #'equal)
-                          collect (list :set handle prop value)))
-             (cond ((%view-root view)
-                    (and extra
-                         (cdr (assoc (cons (%view-mclass view) (%view-root view))
-                                     (%extra-subtrees extra) :test #'equal))))
-                   ((%view-mclass view)
-                    (and extra (cdr (assoc (%view-mclass view) (%extra-mirrors extra)))))
-                   (extra (nthcdr (%extra-skip extra) ops))
-                   (t ops))))))
+     (%without-secrets
+      (append (and extra
+                   (loop for (handle prop value audience) in (%extra-echoes extra)
+                         when (member id audience :test #'equal)
+                           collect (list :set handle prop value)))
+              (cond ((%view-root view)
+                     (and extra
+                          (cdr (assoc (cons (%view-mclass view) (%view-root view))
+                                      (%extra-subtrees extra) :test #'equal))))
+                    ((%view-mclass view)
+                     (and extra (cdr (assoc (%view-mclass view) (%extra-mirrors extra)))))
+                    (extra (nthcdr (%extra-skip extra) ops))
+                    (t ops)))
+      (and extra (%extra-secrets extra))))))
 
 (defun %view-mount-ops (run view)
   "UI thread: the mount ops of what VIEW is shown now (fresh): its mirror, or
-the subtree at its root (none while no node is mounted there)."
+the subtree at its root (none while no node is mounted there), without the
+secrets."
   (let ((mirror (%view-mirror run view)))
-    (copy-tree (if (%view-root view)
-                   (let ((root (%view-root-mnode run view)))
-                     (and root (%mount-ops mirror root)))
-                   (%mount-ops mirror)))))
+    (copy-tree
+     (%without-secrets (if (%view-root view)
+                           (let ((root (%view-root-mnode run view)))
+                             (and root (%mount-ops mirror root)))
+                           (%mount-ops mirror))))))
 
 (defun %view-resync (run view commit)
   "UI thread: what VIEW, which has COMMIT (or NIL: nothing), is owed to be at

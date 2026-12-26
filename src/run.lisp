@@ -277,14 +277,15 @@ facts of its first mount, which is no commit and so leaves with no commit:
 they go with the mirror."
   mirror tree (choices nil) made-facts)
 
-(defstruct (%extra (:constructor %make-extra (skip mirrors subtrees echoes)))
+(defstruct (%extra (:constructor %make-extra (skip mirrors subtrees echoes secrets)))
   "What a kept commit has beside the display's ops (slice UV). SKIP: how many
 leading ops of its log entry are reported values owed to the display. MIRRORS:
 ((class . ops) ...) of the class mirrors that have ops. SUBTREES: (((class .
 root) . ops) ...), the projection of the commit for each root in use (CLASS
 NIL: the run's mirror). ECHOES: ((handle prop value audience) ...), AUDIENCE
-a list of view ids and :DISPLAY."
-  skip mirrors subtrees echoes)
+a list of view ids and :DISPLAY. SECRETS (0.12.0): the handles of the secret
+nodes whose value the commit sets, which no view is told."
+  skip mirrors subtrees echoes secrets)
 
 (defclass ui-run ()
   ((program :initarg :program :reader ui-run-program)

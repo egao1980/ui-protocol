@@ -318,16 +318,10 @@ hidden from agents (:A11Y :HIDDEN).")
 
 ;;; ---- The mounted tree, as agents see it ----
 
-(defun %mnode-a11y (mnode)
-  (cdr (assoc :a11y (mnode-props mnode))))
-
-(defparameter +secret-props+ '(:value :initial-value :text)
-  "The props whose value is a secret on a node marked :A11Y (:SECRET T).")
-
 (defun %concealed (mnode prop value)
   "VALUE of PROP of MNODE as a reader of the run may see it: :REDACTED for what a
 :SECRET node holds, NIL when it holds nothing."
-  (if (and value (member prop +secret-props+) (getf (%mnode-a11y mnode) :secret))
+  (if (and value (member prop +secret-props+) (%secret-mnode-p mnode))
       :redacted
       value))
 
@@ -569,7 +563,7 @@ prop the current one."
                                  :test #'equal))))
           (multiple-value-bind (key value tail) (get-properties state (list prop))
             (declare (ignore key))
-            (if tail value (cdr initial))))
+            (if tail (%unsealed value) (cdr initial))))
         (%current-prop mirror mnode prop))))
 
 (defun %tree-line (mirror mnode)

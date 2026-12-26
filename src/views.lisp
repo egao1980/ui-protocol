@@ -145,6 +145,9 @@
 ;;; the attach's with (role ROLE). An :ask refuses too: nobody is there to ask.
 ;;; A request is cancelled when a detach leaves no view that shows its node.
 ;;; A run that ends gives its views up (%END-VIEWS, src/frames.lisp).
+;;; Secrets (0.12.0, #65): the ops for a view hold no value of a secret node
+;;; (%WITHOUT-SECRETS, src/frames.lisp); UI-RESYNC without VIEW, the display's
+;;; own, does.
 
 ;;; ---- Resync ----
 
@@ -537,6 +540,13 @@ has gets none of them: it is :gone by the rules."
         ((%handle-mirror run handle)
          (list (list :outside id)))))
 
+(defun %secret-event-p (mirror handle name)
+  "Does the event NAME of the node HANDLE of MIRROR report the value of a secret
+node?"
+  (let ((mnode (and mirror (%mirror-node mirror handle))))
+    (and (%secret-mnode-p mnode)
+         (member (%reported-prop (mnode-node mnode) name) +secret-props+))))
+
 (defun %judge-and-apply (run view event)
   "UI thread: EVENT (a plist) of VIEW, which RUN has -> (values result
 explanation proof). The result is 0.4.0's; the explanation is what UI-EXPLAIN
@@ -563,7 +573,9 @@ on a view-owned prop is applied with or without a handler."
           (apply #'%event-facts run view-id id handle name (or commit (%run-commit run))
                  payload :author (second principal) :queued queued :mirror mirror
                  :source source
-                 (and saw-p (list :saw saw)))
+                 ;; no view is told a secret (0.12.0), so what it saw says
+                 ;; nothing: such an event is judged by its commit
+                 (and saw-p (not (%secret-event-p mirror handle name)) (list :saw saw)))
         (setf facts (append facts (%sender-facts run view id handle name holds)))
         (multiple-value-bind (reason rank facts)
             (%judge run id facts
@@ -654,7 +666,9 @@ fresh copies of the plists UI-DELIVER returned. A resend adds none."
 ;;;     new key path goes at the end; an entry with no state removes its key
 ;;;     path. :REPLACE T: ENTRIES are the record. A malformed entry is a
 ;;;     TYPE-ERROR and changes nothing. VIEW: :DISPLAY or a view the run has.
-;;; (ui-restoration run view) -> a fresh record, NIL when there is none
+;;; (ui-restoration run view &key secrets) -> a fresh record, NIL when there is
+;;;     none. Without the values of secret nodes for a view (0.12.0, below);
+;;;     SECRETS true: with them, for the program.
 ;;; (ui-forget-restoration run view) -> true when there was one
 ;;; (ui-hand-off run from to) -> TO's record: FROM's entries laid over TO's
 ;;;     own; NIL, and nothing happens, when FROM has no record. FROM keeps
@@ -708,6 +722,72 @@ the end, an entry with no state removes its key path."
               (cell (setf (car cell) entry))
               (t (setf record (append record (list entry)))))))))
 
+;;; Secrets in a record (0.12.0, #65): the value of a secret node is held
+;;; sealed, so the record still says so when the node is gone. The program and
+;;; the backend's own display get it opened; a view never gets it, its own
+;;; neither.
+
+(defstruct (%sealed (:constructor %seal (value)) (:copier nil) (:predicate %sealed-p))
+  "The value of a secret node in a restoration record."
+  value)
+
+(defmethod print-object ((sealed %sealed) stream)
+  (print-unreadable-object (sealed stream) (write-string "secret" stream)))
+
+(defun %unsealed (value)
+  (if (%sealed-p value) (%sealed-value value) value))
+
+(defun %map-states (function entries)
+  "ENTRIES with each state (prop value ...) rebuilt from what FUNCTION, called
+with key path, prop and value, returns: a list to append (fresh). An entry
+with no state left is dropped."
+  (loop for (path . state) in entries
+        for kept = (loop for (prop value) on state by #'cddr
+                         append (funcall function path prop value))
+        when kept
+          collect (cons (copy-list path) kept)))
+
+(defun %secret-at-p (run view key-path)
+  "Is the node at KEY-PATH of what VIEW (a view id, :DISPLAY, or a view that is
+gone) shows a secret one now?"
+  (let* ((view (%find-view run view))
+         (mirror (if view (%view-mirror run view) (%run-mirror run))))
+    (and mirror (%secret-mnode-p (%mirror-lookup mirror key-path)))))
+
+(defun %seal-entries (run view entries)
+  "ENTRIES of VIEW, the values of secret nodes sealed (fresh). An entry with no
+state, which removes its key path, stays."
+  (loop for entry in entries
+        append (if (cdr entry)
+                   (%map-states (lambda (path prop value)
+                                  (list prop
+                                        (if (and (%secret-prop-p prop value)
+                                                 (not (%sealed-p value))
+                                                 (%secret-at-p run view path))
+                                            (%seal value)
+                                            value)))
+                                (list entry))
+                   (list entry))))
+
+(defun %record-without-secrets (run view record)
+  "RECORD of VIEW without the values of secret nodes (fresh)."
+  (copy-tree
+   (%map-states (lambda (path prop value)
+                  (unless (or (%sealed-p value)
+                              (and (%secret-prop-p prop value) (%secret-at-p run view path)))
+                    (list prop value)))
+                record)))
+
+(defun %record-for (run view record &optional secrets)
+  "RECORD of VIEW as it leaves the run (fresh): whole for :DISPLAY and with
+SECRETS, else without the values of secret nodes."
+  (if (or secrets (eq view :display))
+      (copy-tree (%map-states (lambda (path prop value)
+                                (declare (ignore path))
+                                (list prop (%unsealed value)))
+                              record))
+      (%record-without-secrets run view record)))
+
 (defun %owned-write (run view key-path prop value)
   "UI thread, slice UN: VIEW (a view id, or :DISPLAY) now shows VALUE for the
 view-owned PROP of the node at KEY-PATH. The run writes that key of the node's
@@ -719,7 +799,8 @@ entry whole stands for views."
          (state (copy-list (cdr (assoc key-path record :test #'equal)))))
     (setf (getf state prop) value)
     (setf (gethash view table)
-          (%restoration-merge record (list (cons (copy-list key-path) state))))))
+          (%restoration-merge record (%seal-entries run view
+                                                    (list (cons (copy-list key-path) state)))))))
 
 (defun %restoration-table (records)
   "The :RESTORATION option of a run, an alist (view . record), checked as a
@@ -745,11 +826,11 @@ Anything else: UI-UNKNOWN-VIEW, with the restart USE-VALUE."
           (%known-view run view))))
 
 (defun %hand-restoration (run view)
-  "UI thread: hand the backend a fresh copy of VIEW's record, when it is not
-empty."
-  (let ((record (gethash view (%run-restoration run))))
+  "UI thread: hand the backend a fresh copy of VIEW's record, without the secrets
+of a view, when it is not empty."
+  (let ((record (%record-for run view (gethash view (%run-restoration run)))))
     (when record
-      (%backend-op run 'backend-view-restoration run view (copy-tree record)))))
+      (%backend-op run 'backend-view-restoration run view record))))
 
 (defun %restoration-follow (run ops old new &optional class)
   "UI thread, with a commit: OPS took a mirror OLD to NEW. In every record an
@@ -798,17 +879,17 @@ class mirror (slice UV)."
 (defun ui-report-restoration (run view entries &key replace)
   (%check-ui-thread run 'ui-report-restoration)
   (%designated-view run view)
-  (let* ((entries (%restoration-entries entries))
+  (let* ((entries (%seal-entries run view (%restoration-entries entries)))
          (table (%run-restoration run))
          (record (%restoration-merge (if replace nil (gethash view table)) entries)))
     (if record
         (setf (gethash view table) record)
         (remhash view table))
-    (copy-tree record)))
+    (%record-for run view record)))
 
-(defun ui-restoration (run view)
+(defun ui-restoration (run view &key secrets)
   (%check-ui-thread run 'ui-restoration)
-  (copy-tree (gethash view (%run-restoration run))))
+  (%record-for run view (gethash view (%run-restoration run)) secrets))
 
 (defun ui-forget-restoration (run view)
   (%check-ui-thread run 'ui-forget-restoration)
@@ -820,7 +901,11 @@ class mirror (slice UV)."
   (let* ((table (%run-restoration run))
          (given (gethash from table)))
     (when given
-      (setf (gethash to table)
-            (%restoration-merge (gethash to table) (copy-tree given)))
-      (%hand-restoration run to)
-      (copy-tree (gethash to table)))))
+      (let ((record (%restoration-merge (gethash to table)
+                                        (if (eq to :display)
+                                            (copy-tree given)
+                                            (%record-without-secrets run from given)))))
+        (when record
+          (setf (gethash to table) record)
+          (%hand-restoration run to)
+          (%record-for run to record))))))
