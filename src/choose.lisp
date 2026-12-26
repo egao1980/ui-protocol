@@ -266,6 +266,36 @@ for a relation?"
             thereis (or (member key depends :test #'equal)
                         (member (list (first key)) depends :test #'equal)))))
 
+(defun %decide-again (run changed principal view)
+  "%REVALIDATE's work, when it is due."
+  (let ((decided (make-hash-table :test 'equal))
+        (differs nil))
+    (dolist (choice (%run-choices run))
+      (let* ((mounted (%choice-index choice))
+             (index (if (%concerned-p run choice changed)
+                        (%choose-index run (%choice-choose choice) (%choice-string choice))
+                        mounted)))
+        (unless (eql index mounted)
+          (setf differs t))
+        (setf (gethash (%choice-string choice) decided)
+              (cons (%choice-choose choice) index))))
+    (loop for (nil . entry) in (%run-class-mirrors run)
+          do (dolist (choice (%class-mirror-choices entry))
+               (when (and (%concerned-p run choice changed)
+                          (not (eql (%choice-index choice)
+                                    (%choose-index run (%choice-choose choice)
+                                                   (%choice-string choice)))))
+                 (setf differs t))))
+    (when differs
+      (let ((by (%run-batch-by run))
+            (views (%run-batch-views run)))
+        (setf (%run-batch-by run) nil
+              (%run-batch-views run) nil)
+        (%batch-note run principal view)
+        (unwind-protect (%commit-tree run (%run-tree run) decided)
+          (setf (%run-batch-by run) by
+                (%run-batch-views run) views))))))
+
 (defun %revalidate (run changed principal view)
   "UI thread, after facts changed outside a batch (CHANGED: the keys, as
 %CONCERNED-P reads them): decide again, once, the chooses that read them;
@@ -273,40 +303,16 @@ when a choice differs from the mounted one, reconcile the kept tree and
 commit, for PRINCIPAL through VIEW (an id, or NIL). The commit takes the
 decisions made here and keeps the choice of every choose that does not read
 CHANGED; only a choose the new choice brings into the tree is decided by it.
-A batch that still has to render decides with its own commit. Slice UV: a
-choose of a class mirror that reads CHANGED and would choose otherwise makes
-the commit too; the commit decides the chooses of the class mirrors again."
-  (when (and changed
-             (%run-live-p run)
-             (%run-mirror run)
-             (not (%run-dirty run)))
-    (let ((decided (make-hash-table :test 'equal))
-          (differs nil))
-      (dolist (choice (%run-choices run))
-        (let* ((mounted (%choice-index choice))
-               (index (if (%concerned-p run choice changed)
-                          (%choose-index run (%choice-choose choice) (%choice-string choice))
-                          mounted)))
-          (unless (eql index mounted)
-            (setf differs t))
-          (setf (gethash (%choice-string choice) decided)
-                (cons (%choice-choose choice) index))))
-      (loop for (nil . entry) in (%run-class-mirrors run)
-            do (dolist (choice (%class-mirror-choices entry))
-                 (when (and (%concerned-p run choice changed)
-                            (not (eql (%choice-index choice)
-                                      (%choose-index run (%choice-choose choice)
-                                                     (%choice-string choice)))))
-                   (setf differs t))))
-      (when differs
-        (let ((by (%run-batch-by run))
-              (views (%run-batch-views run)))
-          (setf (%run-batch-by run) nil
-                (%run-batch-views run) nil)
-          (%batch-note run principal view)
-          (unwind-protect (%commit-tree run (%run-tree run) decided)
-            (setf (%run-batch-by run) by
-                  (%run-batch-views run) views)))))))
+A batch that still has to render decides with its own commit. While a commit is
+being applied (a fact reported from BACKEND-COMMIT) its choices are made: this
+is queued, and the next batch decides (#73). Slice UV: a choose of a class
+mirror that reads CHANGED and would choose otherwise makes the commit too; the
+commit decides the chooses of the class mirrors again."
+  (cond ((not (and changed (%run-live-p run) (%run-mirror run))))
+        ((eq run *%committing*)
+         (%enqueue run (list :call (lambda () (%revalidate run changed principal view)))))
+        ((not (%run-dirty run))
+         (%decide-again run changed principal view))))
 
 ;;; ---- Facts ----
 
@@ -500,11 +506,13 @@ nothing at all. The fact goes when the node leaves KEY-PATH (removed, built
 again, or moved to another parent: report it again there) and when VIEW is
 given up.
 
+Called inside an op or BACKEND-COMMIT (UI-CALL on the UI thread calls at once),
+the fact stands at once and the chooses are decided in the next batch, which is
+queued: a backend may measure the nodes a commit mounted and report there.
+
 Signals UI-UNKNOWN-VIEW, and UI-NOT-ACTIONABLE with the action :node-fact and
 the reason :missing when VIEW shows no node at KEY-PATH (NIL is then nothing to
-retract). A backend does not call it inside an op or BACKEND-COMMIT, where no
-choose is decided again: it queues the report with UI-CALL, and the node may be
-gone when that runs."
+retract)."
   (%check-ui-thread run 'ui-set-node-fact)
   (check-type key-path list)
   (%check-constant name)

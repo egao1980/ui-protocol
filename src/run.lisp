@@ -188,6 +188,10 @@ performed. UI-SEND puts it on the queue item of the message it queues.")
 (defvar *%stepping* nil
   "The run whose batch (%RUN-STEP) is on this thread's stack, or NIL.")
 
+(defvar *%committing* nil
+  "The run that is applying a commit (%COMMIT-TREE: its ops, BACKEND-COMMIT, the
+frames of its views) on this thread's stack, or NIL.")
+
 (defvar *ui-event-principal* nil
   "The principal (KIND NAME) whose message UI-UPDATE is handling: a view's, an
 agent's (:agent NAME), the backend's own display (:person \"user\") or the run
@@ -1183,23 +1187,24 @@ own mirror."
                 reconciled t))))
     (let ((parts (and (%run-class-mirrors run)
                       (%reconcile-classes run class-trees decided))))
-      (when (or reconciled echoes
-                (cl:some (lambda (part) (not (eq (third part) (fourth part)))) parts))
-        ;; a commit: ops in some mirror, or a reported value someone is owed
-        (let ((commit (or committed echoes (cl:some #'second parts))))
-          (when commit
-            (%note-commit run committed old new parts echoes)
-            (setf stale (append (%drop-node-facts run (cons committed (mapcar #'second parts)))
-                                (%forget-secrets run (cons (cons old committed)
-                                                           (loop for (nil ops before) in parts
-                                                                 collect (cons before ops))))))
-            (%follow-moves run committed old new parts))
-          (when echoes
-            (%apply-ops run (%display-echo-ops echoes) old))
-          (%apply-ops run committed new)
-          (%backend-op run 'backend-commit)
-          (when (and commit (%run-views run))
-            (%push-frames run)))))
+      (let ((*%committing* run))
+        (when (or reconciled echoes
+                  (cl:some (lambda (part) (not (eq (third part) (fourth part)))) parts))
+          ;; a commit: ops in some mirror, or a reported value someone is owed
+          (let ((commit (or committed echoes (cl:some #'second parts))))
+            (when commit
+              (%note-commit run committed old new parts echoes)
+              (setf stale (append (%drop-node-facts run (cons committed (mapcar #'second parts)))
+                                  (%forget-secrets run (cons (cons old committed)
+                                                             (loop for (nil ops before) in parts
+                                                                   collect (cons before ops))))))
+              (%follow-moves run committed old new parts))
+            (when echoes
+              (%apply-ops run (%display-echo-ops echoes) old))
+            (%apply-ops run committed new)
+            (%backend-op run 'backend-commit)
+            (when (and commit (%run-views run))
+              (%push-frames run))))))
     (setf (%run-dirty run) nil
           ;; the batch is over: its principals were the commit's, if it made one
           (%run-batch-by run) nil

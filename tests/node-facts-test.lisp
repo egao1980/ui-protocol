@@ -181,6 +181,48 @@
       (ok (eq :narrow (side-label ui)))
       (ok (= (+ 2 commit) (ui-run-commit ui)) "there and back, once"))))
 
+;;; ui-protocol#73: a backend that reports a width in each commit.
+(defclass reporting-backend (headless-backend)
+  ((run :accessor reporting-run)
+   (width :initarg :width :accessor reporting-width)
+   (commits :initform 0 :accessor reporting-commits)))
+
+(defmethod backend-start :after ((b reporting-backend) run)
+  (setf (reporting-run b) run))
+
+(defmethod backend-commit :after ((b reporting-backend))
+  (incf (reporting-commits b))
+  (let ((run (reporting-run b)))
+    (ui-call (lambda ()
+               (when (ui-handle run +side+)
+                 (ui-set-node-fact run :display +side+ :width (reporting-width b))))
+             :run run)))
+
+(deftest node-fact-reported-in-a-commit
+  (let ((backend (make-instance 'reporting-backend :width 700)))
+    (with-agent-run (ui (make-program
+                         :model nil
+                         :update (lambda (model message) (declare (ignore model)) message)
+                         :view (lambda (shown)
+                                 (if shown (side-view '(:n 0)) (window '() :key "w"))))
+                        :backend backend)
+      (testing "a choose that this commit mounts"
+        (send-step ui t)
+        (ui-step ui)
+        (ok (equal '((:node-fact :display "w/side" :width 700)) (ui-node-facts ui)))
+        (ok (eq :wide (side-label ui)) "decided again, with no message"))
+      (testing "and then nothing more"
+        (let ((commits (reporting-commits backend)))
+          (ok (zerop (ui-step ui)))
+          (ok (= commits (reporting-commits backend)))))
+      (testing "the commit that follows a report may report too"
+        (setf (reporting-width backend) 500)
+        (ui-set-node-fact ui :display +side+ :width 400)
+        (ok (eq :narrow (side-label ui)))
+        (ui-step ui)
+        (ok (equal '((:node-fact :display "w/side" :width 500)) (ui-node-facts ui)))
+        (ok (eq :narrow (side-label ui)))))))
+
 (defun ui-quit-facts-check (run)
   "A run that quits keeps no fact about a node."
   (ui-fire run '("w") :close)
