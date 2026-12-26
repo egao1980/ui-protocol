@@ -191,12 +191,12 @@ acting on it."
                         (ui-inspection-close inspection))))))
 
 (defun sample-roads (class s mode)
+  "AGENT-ROADS of the sample of CLASS that says S."
   (let ((*poison* s)
         (*poison-captions* (eq mode :inside)))
     (multiple-value-bind (view path) (sample-view class s mode)
       (with-agent-run (ui (fixed-view (lambda (model) (declare (ignore model)) view)))
-        (values (agent-roads ui path)
-                (ui-tree :run ui))))))
+        (agent-roads ui path)))))
 
 (deftest the-vocabulary-is-sampled
   (ok (< 45 (length (vocabulary))))
@@ -216,12 +216,16 @@ acting on it."
                     when (leak-p answer) collect road))
         (string-downcase class))))
 
-(deftest two-secrets-give-one-tree
-  ;; neither the text nor its length can be told from the tree
-  (dolist (class (remove 'menu-separator (vocabulary)))
-    (ok (equal (nth-value 1 (sample-roads class +secret+ :own))
-               (nth-value 1 (sample-roads class "another, longer secret" :own)))
-        (string-downcase class))))
+(deftest two-secrets-give-one-answer
+  ;; neither the text nor its length can be told from what an agent gets
+  (flet ((answers (class secret)
+           (loop for (road answer) on (sample-roads class secret :own) by #'cddr
+                 ;; these name the run and the time
+                 unless (member road '(:runs :log :snapshot))
+                   append (list road (princ-to-string answer)))))
+    (dolist (class (remove 'menu-separator (vocabulary)))
+      (ok (equal (answers class +secret+) (answers class "another-longer-secret"))
+          (string-downcase class)))))
 
 ;;; ---- Names ----
 
