@@ -201,6 +201,7 @@
    #:ui-set-node-fact
    #:ui-node-facts
    #:ui-node-secrecy
-   #:ui-told-prop))
+   #:ui-told-prop
+   #:backend-text-selection))
 
 (in-package #:ui-protocol)

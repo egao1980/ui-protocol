@@ -142,7 +142,8 @@
    (timers :initform nil :accessor %timers)
    (seq :initform 0 :accessor %seq)
    (views :initform nil :accessor %views)
-   (restorations :initform (make-hash-table :test 'equal) :reader %restorations))
+   (restorations :initform (make-hash-table :test 'equal) :reader %restorations)
+   (selections :initform (make-hash-table) :reader %selections))
   (:documentation "A backend that records ops on a Lisp tree, with a virtual clock.
 NATIVE: handle -> (class props children-handles NIL kids), 0 the app (%ENTRY).
 TIMERS: (due seq token thunk) entries. VIEWS: the scripted views
@@ -281,7 +282,8 @@ removals in sibling order), any other by one walk that stops at it."
                (let ((entry (gethash h native)))
                  (when entry
                    (remhash h native)
-                   (mapc #'forget (third entry))))))
+                   (mapc #'forget (third entry))
+                   (remhash h (%selections b))))))
       (forget handle))
     (%log-op b :destroy handle)))
 
@@ -439,8 +441,52 @@ view-owned prop."
                      (append (second entry) (list (cons prop (first payload)))))))))))
 
 (defun %take-value (b handle event payload)
-  "The native state of B takes the value EVENT reports."
+  "The native state of B takes the value EVENT reports; the caret is then at its end."
+  (when (eq event :change)
+    (remhash handle (%selections b)))
   (%table-take-value (%native b) handle event payload))
+
+(defun %text-class-p (class)
+  (and (find-class class nil)
+       (or (subtypep class 'canvas:text-input) (subtypep class 'canvas:textarea))))
+
+(defmethod stack-ui:backend-text-selection ((b headless-backend) handle)
+  ;; A caret that nobody put anywhere is at the end of the text, and one in a text
+  ;; that the program made shorter is held to it.
+  (let ((entry (gethash handle (%native b))))
+    (when (and entry
+               (getf (stack-ui:backend-capabilities b) :text-selection)
+               (%text-class-p (first entry)))
+      (let* ((text (or (%prop entry :value) ""))
+             (end (length text))
+             (place (gethash handle (%selections b))))
+        (values text
+                (min end (or (first place) end))
+                (min end (or (second place) end)))))))
+
+(defun %edit-text (b run handle action payload)
+  "What :SELECT-TEXT and :INSERT-TEXT do to the native field at HANDLE, by the person
+(UI-FIRE) or an agent (BACKEND-PERFORM). An insert is dispatched as the :CHANGE it
+is: what UI-DISPATCH returns; NIL for a selection, which is no event."
+  (multiple-value-bind (text anchor caret) (stack-ui:backend-text-selection b handle)
+    (unless text
+      (error 'stack-ui:ui-error
+             :message (format nil "no caret is reported at ~S: it takes a text field, and :capabilities with :text-selection t"
+                              (stack-ui:ui-handle-key run handle))))
+    (flet ((place (anchor caret)
+             (setf (gethash handle (%selections b)) (list anchor caret))))
+      (ecase action
+        (:select-text
+         (place (first payload) (second payload))
+         nil)
+        (:insert-text
+         (let* ((start (min anchor caret))
+                (after (+ start (length (first payload))))
+                (new (concatenate 'string (subseq text 0 start) (first payload)
+                                  (subseq text (max anchor caret)))))
+           (%take-value b handle :change (list new))
+           (place after after)
+           (stack-ui:ui-dispatch run handle :change new)))))))
 
 (defun ui-fire (run key-path event &rest payload)
   (stack-ui:check-ui-thread run 'ui-fire)
@@ -450,6 +496,8 @@ view-owned prop."
                          (error 'stack-ui:ui-error
                                 :message (format nil "no node is mounted at ~S" key-path)))
                      0)))
+    (when (member event '(:select-text :insert-text))
+      (return-from ui-fire (%edit-text b run handle event payload)))
     (unless (eql handle 0)
       (let* ((native (%native b))
              (entry (gethash handle native))
@@ -459,8 +507,7 @@ view-owned prop."
         (when (and entry (null payload) (eq event :submit))
           (cond ((and (find-class class nil) (subtypep class 'canvas:form))
                  (setf payload (list (%form-fields native handle))))
-                ((and (find-class class nil)
-                      (or (subtypep class 'canvas:text-input) (subtypep class 'canvas:textarea)))
+                ((%text-class-p class)
                  (setf payload (list (or (%prop entry :value) ""))))))))
     (apply #'stack-ui:ui-dispatch run handle event payload)))
 
@@ -512,9 +559,12 @@ view-owned prop."
 (defmethod stack-ui:backend-perform ((b headless-backend) handle action payload)
   ;; An agent action drives the same path as the matching UI-FIRE: the native
   ;; state takes the value, then the default method dispatches (:FOCUS: it
-  ;; calls BACKEND-FOCUS, which records HEADLESS-FOCUS).
-  (%take-value b handle action payload)
-  (call-next-method))
+  ;; calls BACKEND-FOCUS, which records HEADLESS-FOCUS). What is done at the caret
+  ;; has no default.
+  (if (member action '(:select-text :insert-text))
+      (%edit-text b stack-ui:*ui* handle action payload)
+      (progn (%take-value b handle action payload)
+        (call-next-method))))
 
 (defmethod stack-ui:backend-wait ((b headless-backend) run seconds)
   ;; Virtual time: nothing passes while something is queued; else the next
