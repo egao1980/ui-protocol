@@ -12,6 +12,8 @@
 (defparameter +scale-bound+ 16
   "The largest ratio a linear reconciler is allowed between the two sizes.")
 
+(defparameter +scale-round+ 1/20 "How long a round of LEAST-SECONDS runs, in seconds.")
+
 (defun many-inputs (n tick &optional (first 0))
   "A window of a text and N keyed text inputs, the keys FIRST and up."
   (window (cons (text (format nil "~D" tick) :key "tick")
@@ -20,18 +22,25 @@
           :key "w"))
 
 (defun least-seconds (rounds thunk)
-  "The least real time of THUNK over ROUNDS calls, in seconds."
-  (loop repeat rounds
-        minimize (let ((start (get-internal-real-time)))
-                   (funcall thunk)
-                   (/ (- (get-internal-real-time) start)
-                      (float internal-time-units-per-second 1d0)))))
+  "The least real time of a call of THUNK over ROUNDS rounds, in seconds. A round
+repeats the call for +SCALE-ROUND+ seconds: GET-INTERNAL-REAL-TIME moves once a
+millisecond on Linux, and one call can take less (ui-protocol#63)."
+  (let ((units (* +scale-round+ internal-time-units-per-second)))
+    (loop repeat rounds
+          minimize (let ((start (get-internal-real-time))
+                         (calls 0)
+                         (elapsed 0))
+                     (loop while (< elapsed units)
+                           do (funcall thunk)
+                              (incf calls)
+                              (setf elapsed (- (get-internal-real-time) start)))
+                     (/ elapsed calls (float internal-time-units-per-second 1d0))))))
 
 (defun scale-ratio (time-of)
   "(funcall TIME-OF n) at the large size over the small one."
   (let ((small (funcall time-of +scale-small+))
         (large (funcall time-of (* +scale-factor+ +scale-small+))))
-    (/ large (max small 1d-9))))
+    (/ large small)))
 
 (defun commit-seconds (n)
   "One commit of a headless run: a message, the view, the reconcile, the ops."
@@ -57,6 +66,10 @@
   (let ((mirror (mirror-of (many-inputs n 0)))
         (tree (many-inputs n 0 8)))
     (least-seconds 5 (lambda () (dotimes (i 5) (reconcile mirror tree))))))
+
+(deftest short-call-has-a-time
+  (ok (plusp (least-seconds 1 (lambda () nil)))
+      "a call shorter than a step of the clock is not measured as 0"))
 
 (deftest commit-time-is-linear-in-siblings
   (let ((ratio (scale-ratio #'commit-seconds)))
