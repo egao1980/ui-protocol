@@ -98,7 +98,9 @@
         (headless-view-return ada)
         (clean-p "back after an absence")
         (send-step run (list :put :secret nil :value (concatenate 'string +secret+ "-7")))
-        (ok (not (secret-in-p (taken transport))) "changed as the mark goes")
+        (let ((sent (prin1-to-string (taken transport))))
+          (ok (search "-7" sent) "told as the mark goes (#78)")
+          (ok (not (search "-6" sent)) "but not what it was before"))
         (ok (equal (concatenate 'string +secret+ "-7") (snap-prop run '("w" "f" "p") :value))
             "the backend's own display has every value")))))
 
@@ -116,6 +118,77 @@
       (headless-view-fire ada '("w" "f" "p") :change "abc")
       (send-step run '(:put :value nil))
       (ok (null (view-value ada '("w" "f" "p") :value))))))
+
+;;; The mark goes (ui-protocol#78): the commit that removes it sends the value the
+;;; field has then.
+
+(deftest the-value-is-told-when-the-mark-goes
+  (with-vault (run (list :value +secret+))
+    (let ((ada (make-headless-view run))
+          (bo (make-headless-view run))
+          (form (make-headless-view run :root '("w" "f")))
+          (away (make-headless-view run))
+          (field '("w" "f" "p")))
+      (headless-view-fire ada field :change "abc")
+      (ui-step run)
+      (headless-view-drop away)
+      (send-step run '(:put :secret nil))
+      (ok (equal "abc" (view-value ada field :value)) "the view it was typed in")
+      (ok (equal "abc" (view-value bo field :value)) "another view")
+      (ok (equal "abc" (view-value form '("f" "p") :value)) "a view of the form")
+      (headless-view-return away)
+      (ok (equal "abc" (view-value away field :value)) "a view that was away")
+      ;; it is an ordinary field now, and a secret one when the mark is back
+      (send-step run '(:put :value "next"))
+      (ok (equal "next" (view-value bo field :value)))
+      (send-step run '(:put :secret t))
+      (ok (null (view-value bo field :value)))
+      (ok (null (view-value ada field :value))))))
+
+(deftest a-value-set-as-the-mark-goes
+  (with-vault (run (list :value +secret+))
+    (let ((bo (make-headless-view run)))
+      (headless-view-frames bo :clear t)
+      (send-step run '(:put :secret nil :value "new"))
+      (ok (equal "new" (view-value bo '("w" "f" "p") :value)))
+      (ok (not (leak-p (headless-view-frames bo))) "not what it was before"))))
+
+(deftest a-view-that-shows-something-else-as-the-mark-goes
+  ;; the program keeps the box off and the field empty, whatever the user does; a
+  ;; view is not told of a box the program turned back
+  (with-agent-run (run (make-program
+                        :model '(:secret t)
+                        :update (lambda (model message)
+                                  (if (eq (first message) :mark) (rest message) model))
+                        :view (lambda (model)
+                                (window (list (stack (checkbox "c" :label "C" :checked nil
+                                                                   :on-change '(:box) :key "c")
+                                                     :key "s"
+                                                     :a11y (and (getf model :secret) '(:secret t))))
+                                        :key "w"))))
+    (let ((ada (make-headless-view run))
+          (box '("w" "s" "c")))
+      (headless-view-fire ada box :change t)
+      (ui-step run)
+      (ok (eq t (view-value ada box :checked)) "it is not told that the program keeps it off")
+      (send-step run '(:mark :secret nil))
+      (ok (null (view-value ada box :checked)) "now it is"))))
+
+(deftest what-a-view-owns-stays-when-the-mark-goes
+  (with-agent-run (run (make-program
+                        :model t
+                        :update (lambda (model message) (declare (ignore model)) (second message))
+                        :view (lambda (secret)
+                                (window (list (text-input "o" :label "O" :initial-value +secret+ :key "o"
+                                                              :a11y (and secret '(:secret t))))
+                                        :key "w"))))
+    (let ((ada (make-headless-view run))
+          (field '("w" "o")))
+      (headless-view-fire ada field :change "mine")
+      (send-step run '(:mark nil))
+      (ok (equal "mine" (view-value ada field :value)) "the view's own text")
+      (ok (equal +secret+ (view-value ada field :initial-value)))
+      (ok (equal +secret+ (view-value (make-headless-view run) field :value)) "a new view"))))
 
 (deftest an-ordinary-value-is-told-as-before
   (with-vault (run (list :value "abc" :secret nil :note "x"))
