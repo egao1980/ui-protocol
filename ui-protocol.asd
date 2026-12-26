@@ -167,7 +167,9 @@
                (:file "node-facts-test")
                ;; ui-protocol#56
                (:file "secret-test")
-               (:file "secret-view-test"))
+               (:file "secret-view-test")
+               ;; ui-protocol#71
+               (:file "secret-names-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
