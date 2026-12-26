@@ -722,10 +722,10 @@ the end, an entry with no state removes its key path."
               (cell (setf (car cell) entry))
               (t (setf record (append record (list entry)))))))))
 
-;;; Secrets in a record (0.12.0, #65): the value of a secret node is held
-;;; sealed, so the record still says so when the node is gone. The program and
-;;; the backend's own display get it opened; a view never gets it, its own
-;;; neither.
+;;; Secrets in a record (0.12.0, #65; every key since 0.16.0, #81): what a view
+;;; holds of a secret node is held sealed, so the record still says so when the
+;;; node is gone. The program and the backend's own display get it opened; a view
+;;; never gets it, its own neither. +TOLD-STATES+ are told.
 
 (defstruct (%sealed (:constructor %seal (value)) (:copier nil) (:predicate %sealed-p))
   "The value of a secret node in a restoration record."
@@ -761,7 +761,7 @@ state, which removes its key path, stays."
         append (if (cdr entry)
                    (%map-states (lambda (path prop value)
                                   (list prop
-                                        (if (and (%secret-prop-p prop value)
+                                        (if (and (%hidden-state-p prop value)
                                                  (not (%sealed-p value))
                                                  (%secret-at-p run view path))
                                             (%seal value)
@@ -774,7 +774,7 @@ state, which removes its key path, stays."
   (copy-tree
    (%map-states (lambda (path prop value)
                   (unless (or (%sealed-p value)
-                              (and (%secret-prop-p prop value) (%secret-at-p run view path)))
+                              (and (%hidden-state-p prop value) (%secret-at-p run view path)))
                     (list prop value)))
                 record)))
 
