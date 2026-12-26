@@ -1028,7 +1028,9 @@ the position and the key."
                         ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
                         ((typep node '(or canvas:text-input canvas:textarea))
                          (list (or (%current-prop mirror mnode :value) ""))))))
-    (if (and shown payload (%secrecy mirror mnode))
+    (if (and shown payload
+             (%payload-hidden-p (%secrecy mirror mnode) node
+                                (and (eq action :dismiss) (%button-label-p node value))))
         (list :redacted)
         payload)))
 
@@ -1045,12 +1047,14 @@ the position and the key."
            :no-handler))))
 
 (defun %act-subjects (mirror mnode action value)
-  "The handles of the nodes whose text the payload of ACTION on MNODE holds."
+  "(label-p . handles): the nodes whose text the payload of ACTION on MNODE holds.
+LABEL-P: it is the label of a button of an alert."
   (let ((source (and (eq action :drop) (%drag-source mirror value))))
-    (append (and source (list (mnode-handle source)))
-            (if (eq action :submit)
-                (mapcar #'mnode-handle (%subtree-mnodes mnode))
-                (list (mnode-handle mnode))))))
+    (cons (and (eq action :dismiss) (%button-label-p (mnode-node mnode) value))
+          (append (and source (list (mnode-handle source)))
+                  (if (eq action :submit)
+                      (mapcar #'mnode-handle (%subtree-mnodes mnode))
+                      (list (mnode-handle mnode)))))))
 
 (defun %act-facts (run key-path action value)
   "UI thread, step 1 -> (reason role shown-payload collection subjects).
@@ -1154,21 +1158,25 @@ node's key path, when it has an :ON-OPEN."
                   nil)))))))
 
 (defun %note-act (run agent action key-path shown subjects became commit)
-  "Slice UT, any thread: the record of one log line of UI-ACT, for UI-ACT-LOG.
-BECAME: :PERFORMED (COMMIT: the commit the call returns, or NIL), or the reason
-of the refusal. SHOWN: the payload as the log shows it. The log keeps (SUBJECTS .
-record): when one of those nodes becomes secret, the payload is forgotten."
-  (let ((history (%run-act-history run)))
-    (when (plusp history)
-      (let ((record (list* :agent agent :action action :path (copy-list key-path)
-                           :payload shown
-                           (if (eq became :performed)
-                               (list* :outcome :performed (and commit (list :commit commit)))
-                               (list :outcome :refused :reason became)))))
-        (bt:with-lock-held ((%run-lock run))
-          (let ((log (acons subjects record (%run-act-log run))))
+  "Slice UT, any thread: the record of one log line of UI-ACT, for UI-ACT-LOG -> its
+payload. BECAME: :PERFORMED (COMMIT: the commit the call returns, or NIL), or the
+reason of the refusal. SHOWN: the payload as the call began, hidden here when the
+action itself made its node secret. The log keeps (SUBJECTS . record): when one of
+those nodes becomes secret, the payload is forgotten."
+  (let ((history (%run-act-history run))
+        (record (list* :agent agent :action action :path (copy-list key-path)
+                       :payload shown
+                       (if (eq became :performed)
+                           (list* :outcome :performed (and commit (list :commit commit)))
+                           (list :outcome :refused :reason became)))))
+    (bt:with-lock-held ((%run-lock run))
+      ;; the mirror is read under the lock: a commit after it forgets by itself
+      (let ((entry (%kept-act (%run-mirror run) (cons subjects record))))
+        (when (plusp history)
+          (let ((log (cons entry (%run-act-log run))))
             (setf (%run-act-log run)
-                  (if (> (length log) history) (subseq log 0 history) log))))))))
+                  (if (> (length log) history) (subseq log 0 history) log))))
+        (getf (rest entry) :payload)))))
 
 (defun %act (run key-path action value agent &optional base)
   "UI-ACT's steps for one key path, in the calling thread -> (values plist
@@ -1266,7 +1274,9 @@ after REBASE or FORCE."
                                                    :payload shown :decision decision)))
                               (setf forced :last-wins))))))))
           (when became
-            (%note-act run agent action key-path shown subjects became commit))
+            (let ((kept (%note-act run agent action key-path shown subjects became commit)))
+              (when shown
+                (setf (getf fields :payload) kept))))
           (cond ((eq became :performed)
                  (stack-log:log-record :info "UI-PROTOCOL" "ui-act" fields))
                 (became
@@ -1315,7 +1325,9 @@ UI-RUN-ACT-HISTORY of them."
   (let ((run (%designated-run run)))
     (%check-read run nil)
     (let ((mirror (%run-mirror run)))
-      (copy-tree (mapcar (lambda (entry) (%told-act mirror (cdr entry)))
+      (copy-tree (mapcar (lambda (entry)
+                           (destructuring-bind (subjects . record) entry
+                             (%told-act mirror (first subjects) record)))
                          (reverse (bt:with-lock-held ((%run-lock run))
                                     (%run-act-log run))))))))
 
@@ -1374,13 +1386,14 @@ itself."
 
 (defun %props-value (secrecy mnode prop value)
   "What UI-NODE-PROPS says for PROP of MNODE, whose current value is VALUE."
-  (cond ((and (eq prop :buttons) (typep (mnode-node mnode) 'alert))
-         (if secrecy
-             (%told secrecy (mnode-node mnode) prop value)
-             (loop for (label . handler) in value
-                   collect (cons (%plain-copy label) (and handler t)))))
-        ((assoc prop +handler-props+) (and value t))
-        (t (%plain-copy (%told secrecy (mnode-node mnode) prop value)))))
+  (let ((node (mnode-node mnode)))
+    (cond ((and (eq prop :buttons) (typep node 'alert))
+           (if secrecy
+               (%plain-copy (%told secrecy node prop value))
+               (loop for (label . handler) in value
+                     collect (cons (%plain-copy label) (and handler t)))))
+          ((assoc prop +handler-props+) (and value t))
+          (t (%plain-copy (%told secrecy node prop value))))))
 
 (defun ui-node-props (key-path &key run)
   "Any thread, read access. The current props of the node mounted at KEY-PATH:

@@ -170,8 +170,9 @@ NIL, neither, or HANDLE is 0. A handle that is not mounted answers :INSIDE."
 
 (defun ui-told-prop (run handle prop value)
   "UI thread. VALUE, of PROP of the node mounted at HANDLE in RUN, as an agent is told
-it in UI-TREE and UI-NODE-PROPS: VALUE, or :REDACTED. For BACKEND-CAPTURE, whose
-picture an agent reads."
+it in UI-TREE and UI-NODE-PROPS: VALUE, or :REDACTED. The :BUTTONS of an alert that
+is marked itself are (label . T or NIL): its labels are public, the messages of its
+buttons are not. For BACKEND-CAPTURE, whose picture an agent reads."
   (let ((secrecy (ui-node-secrecy run handle)))
     (if secrecy
         (%told secrecy
