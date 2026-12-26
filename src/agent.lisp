@@ -1166,7 +1166,8 @@ after REBASE or FORCE."
           (became :performed))
       (unless (%granted-p run action key-path shown decision)
         (%note-act run agent action key-path shown :denied nil)
-        (apply #'stack-log:warn "ui-act refused" (append fields (list :reason :denied)))
+        (stack-log:log-record :warn "UI-PROTOCOL" "ui-act refused"
+                              (append fields (list :reason :denied)))
         (%not-actionable run action key-path :denied :payload shown :decision decision))
       (let ((off-thread (not (%ui-thread-p run)))
             (forced nil)
@@ -1234,10 +1235,10 @@ after REBASE or FORCE."
           (when became
             (%note-act run agent action key-path shown became commit))
           (cond ((eq became :performed)
-                 (apply #'stack-log:info "ui-act" fields))
+                 (stack-log:log-record :info "UI-PROTOCOL" "ui-act" fields))
                 (became
-                 (apply #'stack-log:warn "ui-act refused"
-                        (append fields (list :reason became))))))))))
+                 (stack-log:log-record :warn "UI-PROTOCOL" "ui-act refused"
+                                       (append fields (list :reason became))))))))))
 
 (defun ui-act (key-path action &key value run commit (saw nil saw-p))
   (check-type action symbol)

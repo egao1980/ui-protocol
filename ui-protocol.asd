@@ -6,7 +6,7 @@
   :depends-on ((:version "canvas-protocol" "0.9.0")
                (:version "event-protocol" "0.2.2")
                (:version "policy-protocol" "0.6.1")
-               (:version "log-protocol" "0.1.4")
+               (:version "log-protocol" "0.3.0")
                ;; the run's rule sets (src/rules.lisp); the Datalog backend
                ;; sets LOGIC-PROTOCOL:*LOGIC-BACKEND* when it loads
                (:version "logic-protocol" "0.8.1")

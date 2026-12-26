@@ -104,6 +104,32 @@
       (ok (performed-record-p (one-record records) run +name+ '("Bot")))
       (ok (equal "Bot" (desk-name run))))))
 
+;;; ---- the logger's name (ui-protocol#60) ----
+
+(defclass name-log-backend ()
+  ((names :initform '() :accessor name-log-names)))
+
+(defmethod stack-log:backend-log ((backend name-log-backend) level logger-name message
+                                  &key fields layout format)
+  (declare (ignore fields layout format))
+  (push (list level message logger-name) (name-log-names backend)))
+
+(deftest act-log-lines-name-ui-protocol
+  (let ((backend (make-instance 'name-log-backend)))
+    (flet ((act (access)
+             (with-desk (run '() :agent-access access)
+               (let ((*package* (find-package '#:common-lisp-user))
+                     (stack-log:*log-backend* backend)
+                     (stack-log:*log-async* nil)
+                     (stack-log:*log-level* :info)
+                     (stack-log:*log-filters* nil))
+                 (refusal (lambda () (act-on-name run "Bot")))))))
+      (act :act)
+      (act :read))
+    (ok (equal '((:info "ui-act" "UI-PROTOCOL") (:warn "ui-act refused" "UI-PROTOCOL"))
+               (reverse (name-log-names backend)))
+        "not the package that is current when the action runs")))
+
 ;;; ---- the text of UI-UNKNOWN-VIEW ----
 
 (defun unknown-view-text (thunk)
