@@ -592,7 +592,11 @@ src/secrets.lisp."
          (secrecy (%secrecy mirror mnode))
          (name (%agent-name mirror mnode secrecy))
          (children (and (not (getf a11y :merge)) (%agent-children mnode)))
-         (get (lambda (prop) (%shown-prop mirror mnode prop *%record*)))
+         (get (lambda (prop)
+                ;; also for NIL: a state that is left out would say "not checked"
+                (if (and secrecy (member prop +switch-props+))
+                    :redacted
+                    (%shown-prop mirror mnode prop *%record*))))
          (owned (node-owned-props node)))
     (append (list :role (node-role node))
             (and name (list :name name))

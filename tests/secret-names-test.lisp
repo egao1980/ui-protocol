@@ -118,7 +118,7 @@
 
 (defun sample-view (class s mode)
   "-> (values view key-path): the sample of CLASS where it may stand. MODE: :OWN,
-the node is marked secret; :INSIDE, the window it is in is."
+the node is marked secret; :INSIDE, the window it is in is; else nothing is."
   (let* ((mark '(:secret t))
          (node (sample-node class s (and (eq mode :own) mark))))
     (flet ((in-window (child &rest keys)
@@ -564,7 +564,13 @@ acting on it."
 
 (deftest what-an-agent-saw-of-an-open-prop
   (with-agent-run (ui (secret-run-view
+                       (details "D" (text "x" :key "x") :open t :on-toggle :c :key "d"
+                                                        :a11y '(:secret t))
                        (checkbox "c" :label "C" :checked t :on-change :c :key "c"
                                      :a11y '(:secret t))))
-    (ok (ui-act '("w" "c") :change :value nil :saw t :run ui) "it read :CHECKED T")
-    (ok (signals (ui-act '("w" "c") :change :value t :saw nil :run ui) 'ui-stale-change))))
+    (ok (ui-act '("w" "d") :toggle :value nil :saw t :run ui) "it read :OPEN T")
+    (ok (signals (ui-act '("w" "d") :toggle :value t :saw nil :run ui) 'ui-stale-change))
+    (testing "a switch is hidden (#77), so no guess about it is confirmed"
+      (ok (signals (ui-act '("w" "c") :change :value nil :saw t :run ui) 'ui-stale-change))
+      (ok (signals (ui-act '("w" "c") :change :value nil :saw nil :run ui) 'ui-stale-change))
+      (ok (ui-act '("w" "c") :change :value nil :run ui)))))

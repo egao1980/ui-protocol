@@ -199,6 +199,8 @@
    #:ui-check-access
    #:ui-node-props
    #:ui-set-node-fact
-   #:ui-node-facts))
+   #:ui-node-facts
+   #:ui-node-secrecy
+   #:ui-told-prop))
 
 (in-package #:ui-protocol)

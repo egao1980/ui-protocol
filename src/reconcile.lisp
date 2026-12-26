@@ -190,10 +190,6 @@ MNODE or the nearest node above it."
   (let ((runs (and mirror (mirror-runs mirror))))
     (and runs (values (gethash name runs)))))
 
-(defparameter +secret-props+ '(:value :initial-value :text)
-  "The props of a secret node that no view is sent. What everyone else is told of
-one is src/secrets.lisp.")
-
 (defun %mnode-a11y (mnode)
   (cdr (assoc :a11y (mnode-props mnode))))
 
@@ -204,11 +200,6 @@ may leave :A11Y out of its NODE-PROPS: then the node itself says it."
        (or (getf (%mnode-a11y mnode) :secret)
            (let ((node (mnode-node mnode)))
              (and (typep node 'ui-node) (getf (node-a11y node) :secret))))))
-
-(defun %secret-prop-p (prop value)
-  "Does VALUE, of PROP of a secret node, give something away? NIL and the empty
-string do not: they clear a field."
-  (and (member prop +secret-props+) (not (null value)) (not (equal value ""))))
 
 (defun %moved-p (old op)
   "Is OP, an (:insert parent handle index), the arrival of a mover: a node
