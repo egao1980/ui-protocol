@@ -120,6 +120,11 @@
 ;;; - (ui-tree-text tree &key depth): the levels below the nodes given that
 ;;;   get a line; NIL, all of them.
 
+;;; 0.10.0 (ui-protocol#47, #33): (ui-node-props key-path &key run) -> the
+;;; current props of one node, a plist, with T for a handler and :HIDDEN for
+;;; what a :SECRET node holds. A capture (UI-CAPTURE) is what :CAPTURE names in
+;;; the backend's capabilities: an image, or rows of text.
+
 ;;; ---- Roles ----
 
 (defgeneric node-role (node)
@@ -1314,6 +1319,67 @@ a view the run does not have. The node is read in the run's own mirror."
                           collect prop
                           collect (copy-tree (%shown-prop mirror mnode prop record)))))))))))
 
+(defparameter +secret-props+ '(:value :initial-value :text)
+  "The props UI-NODE-PROPS conceals on a node marked :A11Y (:SECRET T).")
+
+(defun %plain-copy (object)
+  "A fresh copy of the prop value OBJECT, its lists, strings and vectors
+included, with :FUNCTION in the place of each function. Another object is
+itself."
+  (typecase object
+    (cons (let* ((head (list (%plain-copy (car object))))
+                 (last head))
+            (loop for rest = (cdr object) then (cdr rest)
+                  while (consp rest)
+                  do (setf last (setf (cdr last) (list (%plain-copy (car rest)))))
+                  finally (setf (cdr last) (%plain-copy rest)))
+            head))
+    (string (copy-seq object))
+    (vector (map 'vector #'%plain-copy object))
+    (function :function)
+    (t object)))
+
+(defun %props-value (node prop value secret)
+  "What UI-NODE-PROPS says for PROP of NODE, whose current value is VALUE."
+  (cond ((and (eq prop :buttons) (typep node 'alert))
+         (loop for (label . handler) in value
+               collect (cons (%plain-copy label) (and handler t))))
+        ((assoc prop +handler-props+) (and value t))
+        ((and secret value (member prop +secret-props+)) :hidden)
+        (t (%plain-copy value))))
+
+(defun ui-node-props (key-path &key run)
+  "Any thread, read access. The current props of the node mounted at KEY-PATH:
+a fresh plist, prop then value, with the props NODE-PROPS gives and in their
+order. A value is the one the display last reported, else the one the tree
+gives. Three things are not given as they are:
+- a handler: T when the node has one, else NIL (UI-TREE's :ACTIONS says what an
+  agent can do with it); an alert's :BUTTONS are (label . T or NIL);
+- a function anywhere else in a value (a node class of another system may hold
+  one): :FUNCTION;
+- what a node marked :A11Y (:SECRET T) holds (:VALUE, :INITIAL-VALUE, :TEXT):
+  :HIDDEN, or NIL when there is none.
+A view-owned prop is here as the tree gives it (:INITIAL-P); UI-NODE-STATE
+reads what a view shows. Signals UI-NOT-ACTIONABLE as UI-NODE-STATE does
+(:missing, :outside-window, :hidden, :denied). The node is read in the run's
+own mirror."
+  (check-type key-path list)
+  (let ((run (%designated-run run)))
+    (%check-read run key-path)
+    (%on-ui-thread
+     run
+     (lambda ()
+       (let ((mirror (%run-mirror run)))
+         (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
+           (cond ((null mnode) (%missing run :read key-path))
+                 ((%concealed-p mnode ancestors)
+                  (%not-actionable run :read key-path :hidden))
+                 (t (loop with secret = (getf (%mnode-a11y mnode) :secret)
+                          for (prop) in (mnode-props mnode)
+                          collect prop
+                          collect (%props-value (mnode-node mnode) prop
+                                                (%current-prop mirror mnode prop) secret))))))))))
+
 (defun ui-changes-since (commit &key run)
   (check-type commit integer)
   (let ((run (%designated-run run)))
@@ -1430,6 +1496,13 @@ something happened (a message queued, a timer due now)."
 ;;; ---- Screenshots ----
 
 (defun ui-capture (key-path &key run)
+  "Any thread, read access. A capture of the node mounted at KEY-PATH, as
+BACKEND-CAPTURE returns it. What it is, is what :CAPTURE names in the
+BACKEND-CAPABILITIES of the run's backend:
+  T or :IMAGE  an image-protocol image
+  :TEXT        a list of strings, one per row
+  NIL          there is none: UI-NOT-ACTIONABLE with the reason :unsupported
+UI-NOT-ACTIONABLE also with :denied and :missing."
   (let ((run (%designated-run run)))
     ;; access, then the capability, then the node
     (%check-read run key-path)

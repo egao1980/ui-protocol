@@ -114,6 +114,9 @@
 ;;; unreported. The base holds the run's :VIEW-RULES and :CHOOSE-RULES beside
 ;;; the event rules. The offline default of :range is :drop.
 
+;;; 0.10.0: (:node-fact VIEW PATH NAME VALUE), a fact a view reported about a
+;;; node (src/choose.lisp).
+
 (defun %answers (program pattern &optional facts)
   "The answers of PATTERN on PROGRAM with FACTS assumed, in logic-protocol's
 order. A read: any thread. The one call into the logic family."
@@ -597,8 +600,9 @@ UI-CHANGES-SINCE, which is about the run's own mirror."
   "UI thread, from %QUIT, before MIRROR is emptied (the quit is no commit):
 nothing is mounted any more, in any mirror (slice UV)."
   (%resolve-echoes run mirror)
+  (clrhash (%run-node-facts run))
   (%base-update run nil (loop for relation in '(:mounted :enabled :handler :changed
-                                                :run-key :total :row :mirror)
+                                                :run-key :total :row :mirror :node-fact)
                               append (%base-relation run relation))))
 
 (defun ui-facts (run &optional relation)
