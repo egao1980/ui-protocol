@@ -293,20 +293,27 @@ string. A node marked :A11Y (:SECRET T) has its public words only (0.13.0): the
   (define-focusable button canvas:submit-button canvas:text-input canvas:textarea
     canvas:number-input canvas:date-input canvas:checkbox canvas:select-input))
 
+(defun %takes-event-p (node event)
+  "Does NODE take EVENT by its handler, or because the prop it reports is view-owned?"
+  (or (node-handler node event) (%owned-prop node event)))
+
 (defun %actions (node sole-window &optional menu)
   "The actions NODE's handlers and class give, whatever its enabled, visible and
 hidden state. SOLE-WINDOW: closing NODE quits the run, so it takes :CLOSE.
 MENU: its :CONTEXT-MENU names a mounted menu, so it takes :MENU. Slice UN: the
 action of a view-owned prop is offered without a handler; a window's :on-drop
-is the platform's file drop and no action."
-  (loop for action in +agent-actions+
+is the platform's file drop and no action. A :READ-ONLY node takes no action that
+reports a new value of a prop (ui-protocol#91): a person cannot change it either."
+  (loop with read-only = (%ext-prop node :read-only)
+        for action in +agent-actions+
         when (case action
                (:dismiss (and (typep node 'alert) (some #'cdr (alert-buttons node))))
                (:focus (%focusable-p node))
                (:close (or (node-handler node :close) sole-window))
                (:menu menu)
                (:drop (and (not (typep node 'window)) (node-handler node :drop)))
-               (t (or (node-handler node action) (%owned-prop node action))))
+               (t (and (%takes-event-p node action)
+                       (not (and read-only (%reported-prop node action))))))
           collect action))
 
 (defgeneric node-actions (node)
@@ -380,7 +387,6 @@ whether a place is in the text would tell how long it is."
     (append (and (not (%secrecy mirror mnode))
                  (list :select-text))
             (and (member :change actions)
-                 (not (%current-prop mirror mnode :read-only))
                  (list :insert-text)))))
 
 (defun %actions-now (run mirror mnode off)
@@ -1148,7 +1154,7 @@ so is :SELECT-TEXT, whose places are of the text the agent read, when the field
 takes a :CHANGE; else its text is the program's and nothing is judged."
   (unless (or (eq action :focus)
               (and (eq action :select-text)
-                   (not (member :change (%actions (mnode-node mnode) nil)))))
+                   (not (%takes-event-p (mnode-node mnode) :change))))
     (let* ((handle (mnode-handle mnode))
            (text-p (member action '(:select-text :insert-text)))
            (name (cond ((eq action :dismiss) :button) (text-p :change) (t action)))
