@@ -516,8 +516,9 @@ fresh list), or NIL: every root, or no such view."
 (:outside ID) for a node another tree of the run has; (:denied ID) when the
 run's :VIEW-ACCESS policy does not permit the event on a node the view shows:
 the action is the event's name, the resource the node's path, the context the
-view's with (role ROLE). A node no tree has gets neither: it is :gone by the
-rules."
+view's with (role ROLE); (:inactive ID REASON BY) for a node that is hidden, or
+inside the node BY that is disabled or hidden (ui-protocol#61). A node no tree
+has gets none of them: it is :gone by the rules."
   (cond (holds
          (let* ((mirror (%view-mirror run view))
                 (mnode (%mirror-node mirror handle))
@@ -527,8 +528,12 @@ rules."
                                    :policy (%run-view-policy run)
                                    :context (%view-context run (%view-class view)
                                                            (%view-principal view)))))
-           (unless (eq :permit (stack-policy:decision-effect decision))
-             (list (list :denied id)))))
+           (multiple-value-bind (reason by) (%inactive mirror mnode)
+             (append (unless (eq :permit (stack-policy:decision-effect decision))
+                       (list (list :denied id)))
+                     ;; its own :enabled is a standing fact
+                     (when (and reason (not (and (eq reason :disabled) (eql by handle))))
+                       (list (list :inactive id reason by)))))))
         ((%handle-mirror run handle)
          (list (list :outside id)))))
 

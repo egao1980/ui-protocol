@@ -165,6 +165,26 @@ is the depth), or NIL when MIRROR has no such node."
           do (push (mnode-key m) path))
     path))
 
+(defun %mnode-flag (mirror mnode prop)
+  "MNODE's current :ENABLED or :VISIBLE; true for a node without that prop."
+  (or (null (assoc prop (mnode-props mnode)))
+      (and (%current-prop mirror mnode prop) t)))
+
+(defun %inactive (mirror mnode)
+  "Why no user can act on MNODE now -> (values reason handle), or NIL. REASON is
+:DISABLED or, when nothing disables it, :HIDDEN; HANDLE is the node that is so:
+MNODE or the nearest node above it."
+  (flet ((off (prop)
+           (loop for m = mnode then (%mirror-node mirror (mnode-parent m))
+                 while m
+                 unless (%mnode-flag mirror m prop)
+                   return (mnode-handle m))))
+    (let ((disabled (off :enabled)))
+      (if disabled
+          (values :disabled disabled)
+          (let ((hidden (off :visible)))
+            (and hidden (values :hidden hidden)))))))
+
 (defun %mirror-run-node (mirror name)
   "The mnode of MIRROR whose run key is NAME, or NIL."
   (let ((runs (and mirror (mirror-runs mirror))))
