@@ -116,6 +116,7 @@
    #:ui-choose-rules
    #:ui-run-choose-rules
    #:ui-choices
+   #:ui-run-choices
    #:ui-report-restoration
    #:ui-restoration
    #:ui-forget-restoration
