@@ -200,9 +200,6 @@ role of its own is a :GROUP.")
 
 ;;; ---- Names ----
 
-(defun %non-empty (value)
-  (and (stringp value) (plusp (length value)) value))
-
 (defun %label (node)
   "The LABEL slot of one of slice UN's own classes."
   (slot-value node 'label))
@@ -214,15 +211,18 @@ role of its own is a :GROUP.")
   (:documentation "The accessible name of NODE, a non-empty string, or NIL: its
 :A11Y :LABEL, else what its class shows as a name (label, title, summary,
 legend, caption, alt, text), else (slice UN) its :TOOLTIP when that is a
-string.")
+string. A node marked :A11Y (:SECRET T) has its public words only (0.13.0): the
+:LABEL, else a field's caption, else NIL.")
   (:method (node)
     (declare (ignore node))
     nil)
   (:method :around (node)
-    (or (%non-empty (getf (%written-a11y node) :label))
-        (%non-empty (call-next-method))
-        (let ((tooltip (%ext-prop node :tooltip)))
-          (and (stringp tooltip) (%non-empty tooltip))))))
+    (if (getf (%written-a11y node) :secret)
+        (%public-name :own node)
+        (or (%non-empty (getf (%written-a11y node) :label))
+            (%non-empty (call-next-method))
+            (let ((tooltip (%ext-prop node :tooltip)))
+              (and (stringp tooltip) (%non-empty tooltip)))))))
 
 (macrolet ((define-names (&rest table)
              `(progn
@@ -318,13 +318,6 @@ hidden from agents (:A11Y :HIDDEN).")
 
 ;;; ---- The mounted tree, as agents see it ----
 
-(defun %concealed (mnode prop value)
-  "VALUE of PROP of MNODE as a reader of the run may see it: :REDACTED for what a
-:SECRET node holds, NIL when it holds nothing."
-  (if (and value (member prop +secret-props+) (%secret-mnode-p mnode))
-      :redacted
-      value))
-
 (defun %mnode-on-p (mirror mnode)
   (and (%mnode-flag mirror mnode :enabled) (%mnode-flag mirror mnode :visible)))
 
@@ -378,20 +371,25 @@ of MNODE's window whose key it is, or NIL."
                    (and (typep node 'window) (%only-window-root-p mirror mnode))
                    (and (%context-menu mirror mnode) t)))))
 
-(defun %merged-names (mnode)
-  "The names of the agent nodes below MNODE, in tree order."
-  (loop for child in (%agent-children mnode)
-        for merged = (getf (%mnode-a11y child) :merge)
-        for name = (node-name (mnode-node child))
-        append (cond (name (list name))
-                     (merged (%merged-names child)))
-        unless merged
-          append (%merged-names child)))
+(defun %merged-names (mirror mnode)
+  "The names of the agent nodes below MNODE, in tree order. A secret one with no
+public name is <redacted>, once for all that is below it."
+  (labels ((names (parent hidden)
+             (loop for child in (%agent-children parent)
+                   for secrecy = (%secrecy mirror child)
+                   for merged = (getf (%mnode-a11y child) :merge)
+                   for name = (%told-name secrecy (mnode-node child))
+                   append (cond ((stringp name) (list name))
+                                (name (and (not hidden) (list "<redacted>")))
+                                (merged (names child hidden)))
+                   unless merged
+                     append (names child (or hidden (and secrecy t))))))
+    (names mnode nil)))
 
-(defun %agent-name (mnode)
-  (or (node-name (mnode-node mnode))
+(defun %agent-name (mirror mnode secrecy)
+  (or (%told-name secrecy (mnode-node mnode))
       (and (getf (%mnode-a11y mnode) :merge)
-           (let ((names (%merged-names mnode)))
+           (let ((names (%merged-names mirror mnode)))
              (and names (format nil "~{~A~^ ~}" names))))))
 
 ;;; The state keys per class, from the mirror's current props. GET: prop ->
@@ -403,69 +401,61 @@ of MNODE's window whose key it is, or NIL."
         when value
           append (list key value)))
 
-(defun %value-state (get secret)
-  (let ((value (funcall get :value)))
-    (and value (list :value (if secret :redacted value)))))
+(defun %value-state (get)
+  (%present :value (funcall get :value)))
 
 (defun %validity-state (get)
   (%present :required (and (funcall get :required) t)
             :error (funcall get :error)))
 
-(defgeneric %node-state (node get secret)
-  (:documentation "The state part of NODE's agent node (a fresh plist).")
-  (:method (node get secret)
-    (declare (ignore node get secret))
+(defgeneric %node-state (node get)
+  (:documentation "The state part of NODE's agent node (a fresh plist), as it is:
+%TOLD-STATE hides what a secret node does not tell.")
+  (:method (node get)
+    (declare (ignore node get))
     nil))
 
 (macrolet ((define-text-inputs (&rest classes)
              `(progn
                 ,@(loop for class in classes
-                        collect `(defmethod %node-state ((node ,class) get secret)
-                                   (append (%value-state get secret)
+                        collect `(defmethod %node-state ((node ,class) get)
+                                   (append (%value-state get)
                                            (%validity-state get)))))))
   (define-text-inputs canvas:text-input canvas:textarea canvas:number-input
     canvas:date-input))
 
-(defmethod %node-state ((node canvas:select-input) get secret)
-  (append (%value-state get secret)
+(defmethod %node-state ((node canvas:select-input) get)
+  (append (%value-state get)
           (%present :options (funcall get :options))
           (%validity-state get)))
 
-(defmethod %node-state ((node canvas:checkbox) get secret)
+(defmethod %node-state ((node canvas:checkbox) get)
   ;; slice UN: :mixed stays :mixed; a SWITCH is a checkbox here
-  (declare (ignore secret))
   (let ((checked (funcall get :checked)))
     (%present :checked (if (eq checked :mixed) :mixed (and checked t))
               :error (funcall get :error))))
 
-(defmethod %node-state ((node menu-item) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node menu-item) get)
   (%present :checked (and (funcall get :checked) t)))
 
-(defmethod %node-state ((node canvas:details) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:details) get)
   (%present :open (and (funcall get :open) t)))
 
-(defmethod %node-state ((node canvas:tabs) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:tabs) get)
   (%present :active (funcall get :active) :options (funcall get :tabs)))
 
-(defmethod %node-state ((node alert) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node alert) get)
   (let ((text (funcall get :text)))
     (%present :options (mapcar #'car (funcall get :buttons))
               :text (and (not (equal text (node-name node))) text))))
 
-(defmethod %node-state ((node canvas:code-block) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:code-block) get)
   (%present :text (funcall get :text)))
 
-(defmethod %node-state ((node canvas:kv-list) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:kv-list) get)
   (%present :pairs (funcall get :pairs)))
 
-(defmethod %node-state ((node canvas:table) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:table) get)
   (%present :columns (funcall get :columns) :rows (funcall get :rows)
             :sort (funcall get :sort) :page (funcall get :page)
             :page-count (funcall get :page-count)
@@ -473,79 +463,67 @@ of MNODE's window whose key it is, or NIL."
             :selection-mode (funcall get :selection-mode)
             :selected (funcall get :selected)))
 
-(defmethod %node-state ((node file-chooser) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node file-chooser) get)
   (list* :mode (funcall get :mode)
          (%present :multiple (and (funcall get :multiple) t))))
 
-(defmethod %node-state ((node collection) get secret)
+(defmethod %node-state ((node collection) get)
   ;; slice UL: the total (when known), then the offset or the indices
-  (declare (ignore secret))
   (%present :total (funcall get :total)
             :offset (funcall get :offset)
             :indices (funcall get :indices)))
 
 ;;; Slice UN.
 
-(defmethod %node-state ((node canvas:switch) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:switch) get)
   (%present :checked (and (funcall get :checked) t)
             :error (funcall get :error)))
 
-(defmethod %node-state ((node canvas:heading) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:heading) get)
   (%present :level (funcall get :level)))
 
-(defmethod %node-state ((node canvas:progress) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:progress) get)
   (%present :value (funcall get :value) :max (funcall get :max)))
 
-(defmethod %node-state ((node canvas:link) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:link) get)
   (%present :href (funcall get :href)))
 
-(defmethod %node-state ((node canvas:split) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node canvas:split) get)
   (%present :position (funcall get :position)))
 
-(defmethod %node-state ((node canvas:slider) get secret)
-  (append (%value-state get secret)
+(defmethod %node-state ((node canvas:slider) get)
+  (append (%value-state get)
           (%present :min (funcall get :min) :max (funcall get :max)
                     :step (funcall get :step))
           (%validity-state get)))
 
-(defmethod %node-state ((node canvas:radio-group) get secret)
-  (append (%value-state get secret)
+(defmethod %node-state ((node canvas:radio-group) get)
+  (append (%value-state get)
           (%present :options (funcall get :options))
           (%validity-state get)))
 
-(defmethod %node-state ((node popover) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node popover) get)
   (%present :anchor (funcall get :anchor)))
 
 (defun %selection-state (get)
   (%present :selection-mode (funcall get :selection-mode)
             :selected (funcall get :selected)))
 
-(defmethod %node-state ((node listbox) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node listbox) get)
   (append (call-next-method) (%selection-state get)))
 
-(defmethod %node-state ((node tree) get secret)
-  (declare (ignore secret))
+(defmethod %node-state ((node tree) get)
   (append (call-next-method) (%selection-state get)))
 
-(defmethod %node-state ((node tree-item) get secret)
+(defmethod %node-state ((node tree-item) get)
   ;; a leaf (a total of 0) is no window on anything and has no :expanded
-  (declare (ignore secret))
   (unless (eql 0 (funcall get :total))
     (append (call-next-method)
             (list :expanded (and (funcall get :expanded) t)))))
 
-(defmethod %node-state ((node combobox) get secret)
-  (append (%value-state get secret)
-          (let ((text (funcall get :text)))
-            (%present :text (if (and secret text) :redacted text)))
+(defmethod %node-state ((node combobox) get)
+  (append (%value-state get)
+          (%present :text (funcall get :text))
           (call-next-method)
           (%validity-state get)))
 
@@ -578,10 +556,12 @@ prop the current one."
 
 (defun %row-state (mirror mnode)
   "The state a row has by where it is: :LEVEL of a tree-item (from 1), and
-:SELECTED T for a row whose selection key its listbox or tree has selected."
+:SELECTED T for a row whose selection key its listbox or tree has selected. A
+secret one does not tell which rows those are."
   (let ((node (mnode-node mnode)))
     (flet ((selected-p (owner key)
-             (and (member key (%shown-prop mirror owner :selected *%record*) :test #'equal)
+             (and (not (%secrecy mirror owner))
+                  (member key (%shown-prop mirror owner :selected *%record*) :test #'equal)
                   (list :selected t))))
       (typecase node
         (tree-item
@@ -599,12 +579,14 @@ children to show. OFF: an ancestor is disabled or invisible. Slice UL: :RUN-KEY
 (the name) right after :PATH for a node with a run key, then :INDEX for a row
 of a collection. Slice UN, after the state of the class: :LEVEL and :SELECTED
 of a row, :READ-ONLY :DESCRIPTION :BUSY, then :OWNED (the view-owned props,
-whose state keys show the display's values)."
+whose state keys show the display's values). What a secret node tells of these:
+src/secrets.lisp."
   (let* ((node (mnode-node mnode))
          (a11y (%mnode-a11y mnode))
          (enabled (%mnode-flag mirror mnode :enabled))
          (visible (%mnode-flag mirror mnode :visible))
-         (name (%agent-name mnode))
+         (secrecy (%secrecy mirror mnode))
+         (name (%agent-name mirror mnode secrecy))
          (children (and (not (getf a11y :merge)) (%agent-children mnode)))
          (get (lambda (prop) (%shown-prop mirror mnode prop *%record*)))
          (owned (node-owned-props node)))
@@ -614,11 +596,12 @@ whose state keys show the display's values)."
             (and (run-key-p (mnode-key mnode))
                  (list :run-key (run-key-name (mnode-key mnode))))
             (and (mnode-row mnode) (list :index (mnode-row mnode)))
-            (%node-state node get (getf a11y :secret))
+            (%told-state secrecy node (%node-state node get))
             (%row-state mirror mnode)
-            (%present :read-only (and (funcall get :read-only) t)
-                      :description (funcall get :description)
-                      :busy (and (funcall get :busy) t))
+            (%told-state secrecy node
+                         (%present :read-only (and (funcall get :read-only) t)
+                                   :description (funcall get :description)
+                                   :busy (and (funcall get :busy) t)))
             (and owned (list :owned owned))
             (and (not enabled) (list :enabled nil))
             (and (not visible) (list :visible nil))
@@ -685,7 +668,8 @@ with the collection when a window may hide it, else :missing. Any thread."
     (and mnode (node-role (mnode-node mnode)))))
 
 (defun %name-matches-p (criterion name)
-  (and name
+  "Does the :NAME of an agent node meet CRITERION? A hidden name meets none."
+  (and (stringp name)
        (if (stringp criterion)
            (string= criterion name)
            (search (second criterion) name :test #'char-equal))))
@@ -716,7 +700,8 @@ with the collection when a window may hide it, else :missing. Any thread."
          (window (and mirror
                       (find-if (lambda (root) (typep (mnode-node root) 'window))
                                (mirror-roots mirror)))))
-    (and window (%current-prop mirror window :title))))
+    (and window (%told (%secrecy mirror window) (mnode-node window) :title
+                       (%current-prop mirror window :title)))))
 
 (defun ui-runs ()
   "A fresh list, in start order, of one plist per live run: (:name :title
@@ -956,7 +941,7 @@ nodes given (0: their own lines only); NIL, all."
                    (write-string "  " out))
                  (format out "~(~A~)~@[ ~A~] [~{~A~^ ~}]~@[ ~A~]~@[ #~D~]~@[ = ~A~]~@[ (~{~A~^, ~})~]~%"
                          (symbol-name (getf agent-node :role))
-                         (and name (text name))
+                         (and name (if (eq name :redacted) "<redacted>" (text name)))
                          (mapcar #'%key-text (getf agent-node :path))
                          (rows agent-node)
                          (getf agent-node :index)
@@ -977,7 +962,8 @@ nodes given (0: their own lines only); NIL, all."
 (defun %form-fields (mirror mnode redact)
   "The field plist of the input descendants of MNODE (a form), in tree order:
 (intern (string-upcase name) :keyword) -> the current :VALUE (\"\" for NIL); a
-checkbox only when checked. REDACT: :REDACTED for the value of a :SECRET input."
+checkbox only when checked. REDACT: :REDACTED for the value of a secret input,
+and for its name when that is not told either."
   (let ((fields '()))
     (labels ((walk (parent)
                (dolist (child (mnode-children parent))
@@ -985,12 +971,17 @@ checkbox only when checked. REDACT: :REDACTED for the value of a :SECRET input."
                    (when (and (typep node 'canvas:input-component)
                               (or (not (typep node 'canvas:checkbox))
                                   (%current-prop mirror child :checked)))
-                     (push (intern (string-upcase (%current-prop mirror child :name)) :keyword)
-                           fields)
-                     (push (if (and redact (getf (%mnode-a11y child) :secret))
-                               :redacted
-                               (or (%current-prop mirror child :value) ""))
-                           fields)))
+                     (let* ((secrecy (and redact (%secrecy mirror child)))
+                            (name (%told secrecy node :name
+                                         (%current-prop mirror child :name))))
+                       (push (if (keywordp name)
+                                 name
+                                 (intern (string-upcase name) :keyword))
+                             fields)
+                       (push (if secrecy
+                                 :redacted
+                                 (or (%current-prop mirror child :value) ""))
+                             fields))))
                  (walk child))))
       (walk mnode))
     (nreverse fields)))
@@ -1010,22 +1001,26 @@ position &optional key), names as its source, when it has a :DRAG; else NIL."
 
 (defun %payload (mirror mnode action value &key shown)
   "The payload list BACKEND-PERFORM gets for ACTION on MNODE. SHOWN: the form of
-it for logs and conditions: (:redacted) for a :SECRET node, :REDACTED for a
-form's :SECRET fields. :RANGE (slice UL): VALUE is (offset count), and that
-is the payload. :DROP (slice UN): VALUE is (source-path position &optional
-key), and the payload is the source's :DRAG, the position and the key."
+it for logs and conditions: (:redacted) for a secret node, :REDACTED for a
+form's secret fields and for what is dragged from a secret node. :RANGE (slice
+UL): VALUE is (offset count), and that is the payload. :DROP (slice UN): VALUE
+is (source-path position &optional key), and the payload is the source's :DRAG,
+the position and the key."
   (let* ((node (mnode-node mnode))
          (payload (cond ((eq action :range) (copy-list value))
                         ((eq action :drop)
                          (let ((source (%drag-source mirror value)))
-                           (list (and source (%current-prop mirror source :drag))
+                           (list (and source
+                                      (%told (and shown (%secrecy mirror source))
+                                             (mnode-node source) :drag
+                                             (%current-prop mirror source :drag)))
                                  (second value) (third value))))
                         ((member action +valued-actions+) (list value))
                         ((not (eq action :submit)) nil)
                         ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
                         ((typep node '(or canvas:text-input canvas:textarea))
                          (list (or (%current-prop mirror mnode :value) ""))))))
-    (if (and shown payload (getf (%mnode-a11y mnode) :secret))
+    (if (and shown payload (%secrecy mirror mnode))
         (list :redacted)
         payload)))
 
@@ -1295,11 +1290,14 @@ after REBASE or FORCE."
 the act log, oldest first and fresh, one per UI-ACT call that writes a log line:
 (:agent NAME :action ACTION :path KEY-PATH :payload LIST :outcome :performed
 :commit N), or :outcome :refused :reason REASON. The payload of a secret node is
-(:redacted). The run keeps UI-RUN-ACT-HISTORY of them."
+(:redacted), also of one that became secret after the act. The run keeps
+UI-RUN-ACT-HISTORY of them."
   (let ((run (%designated-run run)))
     (%check-read run nil)
-    (copy-tree (reverse (bt:with-lock-held ((%run-lock run))
-                          (%run-act-log run))))))
+    (let ((mirror (%run-mirror run)))
+      (copy-tree (mapcar (lambda (record) (%told-act mirror record))
+                         (reverse (bt:with-lock-held ((%run-lock run))
+                                    (%run-act-log run))))))))
 
 (defun ui-run-act-history (run)
   "Any thread. How many records of the act log RUN keeps (the run option
@@ -1334,9 +1332,8 @@ run's own mirror."
                  (t (loop for prop in (node-owned-props (mnode-node mnode))
                           collect prop
                           collect (copy-tree
-                                   (%concealed mnode prop
-                                               (%shown-prop mirror mnode prop
-                                                            record))))))))))))
+                                   (%told (%secrecy mirror mnode) (mnode-node mnode) prop
+                                          (%shown-prop mirror mnode prop record))))))))))))
 
 (defun %plain-copy (object)
   "A fresh copy of the prop value OBJECT, its lists, strings and vectors
@@ -1355,13 +1352,15 @@ itself."
     (function :function)
     (t object)))
 
-(defun %props-value (mnode prop value)
+(defun %props-value (secrecy mnode prop value)
   "What UI-NODE-PROPS says for PROP of MNODE, whose current value is VALUE."
   (cond ((and (eq prop :buttons) (typep (mnode-node mnode) 'alert))
-         (loop for (label . handler) in value
-               collect (cons (%plain-copy label) (and handler t))))
+         (if secrecy
+             (%told secrecy (mnode-node mnode) prop value)
+             (loop for (label . handler) in value
+                   collect (cons (%plain-copy label) (and handler t)))))
         ((assoc prop +handler-props+) (and value t))
-        (t (%plain-copy (%concealed mnode prop value)))))
+        (t (%plain-copy (%told secrecy (mnode-node mnode) prop value)))))
 
 (defun ui-node-props (key-path &key run)
   "Any thread, read access. The current props of the node mounted at KEY-PATH:
@@ -1372,8 +1371,9 @@ gives. Three things are not given as they are:
   agent can do with it); an alert's :BUTTONS are (label . T or NIL);
 - a function anywhere else in a value (a node class of another system may hold
   one): :FUNCTION;
-- what a node marked :A11Y (:SECRET T) holds (:VALUE, :INITIAL-VALUE, :TEXT):
-  :REDACTED, or NIL when there is none.
+- what a secret node holds, one marked :A11Y (:SECRET T) or below such a node:
+  :REDACTED for every prop that may hold a text (src/secrets.lisp), or NIL when
+  there is none.
 A view-owned prop is here as the tree gives it (:INITIAL-P); UI-NODE-STATE
 reads what a view shows. Signals UI-NOT-ACTIONABLE as UI-NODE-STATE does
 (:missing, :outside-window, :hidden, :denied). The node is read in the run's
@@ -1389,9 +1389,10 @@ own mirror."
            (cond ((null mnode) (%missing run :read key-path))
                  ((%concealed-p mnode ancestors)
                   (%not-actionable run :read key-path :hidden))
-                 (t (loop for (prop) in (mnode-props mnode)
+                 (t (loop with secrecy = (%secrecy mirror mnode)
+                          for (prop) in (mnode-props mnode)
                           collect prop
-                          collect (%props-value mnode prop
+                          collect (%props-value secrecy mnode prop
                                                 (%current-prop mirror mnode prop)))))))))))
 
 (defun ui-changes-since (commit &key run)

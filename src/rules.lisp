@@ -720,7 +720,11 @@ per key that is a logic constant; a :drop whose SOURCE (a handle) is known
         (fact :target id target))
       (when saw-p
         (fact :saw id)
-        (when (and target (not (equal saw (%current-prop mirror mnode target))))
+        ;; a secret value differs from whatever the sender names: the answer must
+        ;; not tell a right guess
+        (when (and target
+                   (or (%secrecy mirror mnode)
+                       (not (equal saw (%current-prop mirror mnode target)))))
           (fact :saw-differs id)))
       (dolist (rule (%stale-declared run mnode name mirror))
         (fact :stale-declared id rule))
@@ -777,7 +781,7 @@ mirror of RUN) as an explanation shows it: :REDACTED for a :SECRET node, as
 the agent tree does."
   (let* ((mirror (%handle-mirror run handle))
          (mnode (%mirror-node mirror handle)))
-    (if (getf (%mnode-a11y mnode) :secret)
+    (if (%secrecy mirror mnode)
         :redacted
         (%current-prop mirror mnode prop))))
 

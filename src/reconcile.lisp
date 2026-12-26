@@ -191,7 +191,8 @@ MNODE or the nearest node above it."
     (and runs (values (gethash name runs)))))
 
 (defparameter +secret-props+ '(:value :initial-value :text)
-  "The props whose value is a secret on a node marked :A11Y (:SECRET T).")
+  "The props of a secret node that no view is sent. What everyone else is told of
+one is src/secrets.lisp.")
 
 (defun %mnode-a11y (mnode)
   (cdr (assoc :a11y (mnode-props mnode))))

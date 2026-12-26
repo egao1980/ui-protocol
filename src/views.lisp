@@ -544,7 +544,7 @@ has gets none of them: it is :gone by the rules."
   "Does the event NAME of the node HANDLE of MIRROR report the value of a secret
 node?"
   (let ((mnode (and mirror (%mirror-node mirror handle))))
-    (and (%secret-mnode-p mnode)
+    (and (%secrecy mirror mnode)
          (member (%reported-prop (mnode-node mnode) name) +secret-props+))))
 
 (defun %judge-and-apply (run view event)
@@ -752,7 +752,7 @@ with no state left is dropped."
 gone) shows a secret one now?"
   (let* ((view (%find-view run view))
          (mirror (if view (%view-mirror run view) (%run-mirror run))))
-    (and mirror (%secret-mnode-p (%mirror-lookup mirror key-path)))))
+    (and mirror (%secrecy mirror (%mirror-lookup mirror key-path)))))
 
 (defun %seal-entries (run view entries)
   "ENTRIES of VIEW, the values of secret nodes sealed (fresh). An entry with no

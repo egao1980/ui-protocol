@@ -1114,7 +1114,9 @@ sees them."
          (keep (%run-commit-history run))
          (display (and echoes (%display-echo-ops echoes)))
          (entry (if display (append display ops) ops))
-         (extra (and (or parts echoes (%run-views run))
+         (extra (and (or parts echoes (%run-views run)
+                         ;; a view that comes later may ask for this commit
+                         (%secret-handles ops old new))
                      (%commit-extra run (length display) ops old new parts echoes)))
          (dropped '())
          (also-dropped '()))
@@ -1185,7 +1187,10 @@ own mirror."
         (let ((commit (or committed echoes (cl:some #'second parts))))
           (when commit
             (%note-commit run committed old new parts echoes)
-            (setf stale (%drop-node-facts run (cons committed (mapcar #'second parts))))
+            (setf stale (append (%drop-node-facts run (cons committed (mapcar #'second parts)))
+                                (%forget-secrets run (cons (cons old committed)
+                                                           (loop for (nil ops before) in parts
+                                                                 collect (cons before ops))))))
             (%follow-moves run committed old new parts))
           (when echoes
             (%apply-ops run (%display-echo-ops echoes) old))
@@ -1556,17 +1561,30 @@ NIL."
                                 (and payload (%reported-prop node event))))))))))))
 
 (defun %shown-message (mirror handle event payload)
-  "The message of %EVENT-MESSAGE as a condition or the log may show it: the
-handler and :REDACTED, when PAYLOAD holds what a :SECRET node reports (its own
-event, or the :submit of a form with one in it); else NIL."
-  (let ((mnode (%mirror-node mirror handle)))
-    (flet ((secret-p (mnode) (getf (%mnode-a11y mnode) :secret)))
-      (and mnode payload
-           (or (secret-p mnode)
-               (and (eq event :submit)
-                    (some #'secret-p (%subtree-mnodes mnode))))
-           (append (%ensure-list (node-handler (mnode-node mnode) event))
-                   (list :redacted))))))
+  "The message of %EVENT-MESSAGE as a condition or the log may show it, when it
+holds what a secret node does not tell; else NIL. Of a secret node's own event:
+the handler's first word and :REDACTED. Of the :submit of a form with a secret
+node in it, and of the :drop of something dragged from a secret node: the
+handler and :REDACTED."
+  (let* ((mnode (%mirror-node mirror handle))
+         (handler (and mnode (%ensure-list (node-handler (mnode-node mnode) event)))))
+    (flet ((secret-p (mnode) (%secrecy mirror mnode)))
+      (cond ((null mnode) nil)
+            ((secret-p mnode)
+             (and (or payload (rest handler))
+                  (append (and handler (symbolp (first handler)) (list (first handler)))
+                          (list :redacted))))
+            ((and payload
+                  (case event
+                    (:submit (cl:some #'secret-p (%subtree-mnodes mnode)))
+                    ;; the source is not in the event: any secret node that
+                    ;; drags this
+                    (:drop (loop for source being the hash-values of (mirror-index mirror)
+                                   thereis (and (first payload)
+                                                (equal (first payload)
+                                                       (%current-prop mirror source :drag))
+                                                (secret-p source))))))
+             (append handler (list :redacted)))))))
 
 (defun %sender-class (run)
   "UI thread, slice UV: the class of the mirror the event UI-DISPATCH is given

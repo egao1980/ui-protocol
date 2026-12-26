@@ -400,6 +400,58 @@ one; else the cost is the nodes that have facts."
       (%base-update run nil gone))
     (%node-fact-keys gone)))
 
+(defun %forget-secrets (run commits)
+  "UI thread, from %COMMIT-TREE: a commit is in RUN's mirrors; COMMITS is (old .
+ops) per mirror. When one of its ops may have made a node secret, forget the text
+kept from when it was public: the payloads in the act log, the current values in
+explained refusals (all of them: they do not say whose they are) and the node
+facts that hold a string -> the keys of those, for %REVALIDATE."
+  (let ((gone '()))
+    (when (loop for (old . ops) in commits
+                  thereis (loop for op in ops
+                                  thereis (case (first op)
+                                            (:set (and (eq (third op) :a11y)
+                                                       (getf (fourth op) :secret)))
+                                            (:create (getf (cdr (assoc :a11y (fourth op)))
+                                                           :secret))
+                                            (:insert (%moved-p old op)))))
+      (let ((mirror (%run-mirror run)))
+        (bt:with-lock-held ((%run-lock run))
+          (setf (%run-act-log run)
+                (loop for record in (%run-act-log run)
+                      for mnode = (%mirror-lookup mirror (getf record :path))
+                      collect (if (and (getf record :payload)
+                                       (case (getf record :action)
+                                         ;; it does not say what was dragged
+                                         (:drop t)
+                                         (:submit (and mnode
+                                                       (cl:some (lambda (m) (%secrecy mirror m))
+                                                                (%subtree-mnodes mnode))))))
+                                  (%without-payload record)
+                                  (%told-act mirror record))))))
+      (dolist (view (%run-views run))
+        (loop for entry being the hash-values of (%view-explanations view)
+              when (getf (car entry) :current)
+                do (setf (car entry) (copy-list (car entry))
+                         (getf (car entry) :current) :redacted)))
+      (loop for id being the hash-keys of (%run-node-facts run) using (hash-value subjects)
+            for view = (%find-view run id)
+            for mirror = (if view (%view-mirror run view) (%run-mirror run))
+            do (loop for handle being the hash-keys of subjects using (hash-value subject)
+                     when (%secrecy mirror (%mirror-node mirror handle))
+                       do (destructuring-bind (string &rest values) (rest subject)
+                            (setf (cddr subject)
+                                  (loop for entry in values
+                                        if (stringp (cdr entry))
+                                          do (push (list :node-fact id string (car entry)
+                                                         (cdr entry))
+                                                   gone)
+                                        else
+                                          collect entry)))))
+      (when gone
+        (%base-update run nil gone)))
+    (%node-fact-keys gone)))
+
 (defun ui-set-node-fact (run view key-path name value)
   "UI thread. VIEW (a view id of RUN, or :DISPLAY, the backend's own display)
 reports a fact about the node it shows at KEY-PATH, its width for one:
@@ -432,8 +484,10 @@ gone when that runs."
     (if (and mnode (or (null known) (%view-holds-p run known handle)))
         (let* ((subjects (gethash id table))
                (subject (and subjects (gethash handle subjects)))
-               (old (assoc name (cddr subject) :test #'equal)))
-          (unless (equal value (cdr old))
+               (old (assoc name (cddr subject) :test #'equal))
+               ;; what a view says about a secret node is no road for its text
+               (told (if (and (stringp value) (%secrecy mirror mnode)) :redacted value)))
+          (unless (equal told (cdr old))
             (unless subjects
               (setf subjects (setf (gethash id table) (make-hash-table))))
             (unless subject
@@ -442,7 +496,7 @@ gone when that runs."
             (flet ((fact (entry)
                      (list :node-fact id (second subject) (car entry) (cdr entry))))
               ;; the caller keeps its strings
-              (let ((new (and value (cons (%plain-copy name) (%plain-copy value)))))
+              (let ((new (and told (cons (%plain-copy name) (%plain-copy told)))))
                 (%base-update run
                               (and new (list (fact new)))
                               (and old (list (fact old))))
