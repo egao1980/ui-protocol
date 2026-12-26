@@ -190,6 +190,21 @@ MNODE or the nearest node above it."
   (let ((runs (and mirror (mirror-runs mirror))))
     (and runs (values (gethash name runs)))))
 
+(defparameter +secret-props+ '(:value :initial-value :text)
+  "The props whose value is a secret on a node marked :A11Y (:SECRET T).")
+
+(defun %mnode-a11y (mnode)
+  (cdr (assoc :a11y (mnode-props mnode))))
+
+(defun %secret-mnode-p (mnode)
+  "Is MNODE (or NIL) a node marked :A11Y (:SECRET T)?"
+  (and mnode (getf (%mnode-a11y mnode) :secret)))
+
+(defun %secret-prop-p (prop value)
+  "Does VALUE, of PROP of a secret node, give something away? NIL and the empty
+string do not: they clear a field."
+  (and (member prop +secret-props+) (not (null value)) (not (equal value ""))))
+
 (defun %moved-p (old op)
   "Is OP, an (:insert parent handle index), the arrival of a mover: a node
 the mirror OLD holds under another parent?"
