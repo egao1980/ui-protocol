@@ -138,8 +138,11 @@ or NIL."
   (and (eq secrecy :own) (typep node 'alert)))
 
 (defun %button-label-p (node value)
-  "Is VALUE the label of a button of NODE, an alert?"
-  (and (typep node 'alert) (assoc value (alert-buttons node) :test #'equal) t))
+  "Is VALUE the label, a string, of a button of NODE, an alert?"
+  (and (stringp value)
+       (typep node 'alert)
+       (assoc value (alert-buttons node) :test #'equal)
+       t))
 
 (defun %payload-hidden-p (secrecy node label-p)
   "Is the payload of an act on NODE, whose %SECRECY is SECRECY, hidden? LABEL-P: it
@@ -157,7 +160,9 @@ is a button label of NODE."
                                value)
                      (loop for (label . handler) in value
                            collect (cons label (and handler t)))))
-      (:options (and (equal value (mapcar #'car (alert-buttons node))) value)))))
+      (:options (and (equal value (mapcar #'car (alert-buttons node)))
+                     (cl:every #'stringp value)
+                     value)))))
 
 (defun %told (secrecy node prop value)
   "VALUE, of PROP of NODE whose %SECRECY is SECRECY, as anyone but the program and
