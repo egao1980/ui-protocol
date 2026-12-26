@@ -44,7 +44,9 @@
   "A node of CLASS with the string S wherever its constructor takes a text."
   (flet ((leaf () (text "leaf" :key "leaf")))
     (ecase class
-      (alert (alert s :title (format nil "~A title" s) :buttons (list (cons s :b))
+      (alert (alert s :title (format nil "~A title" s)
+                    ;; the labels of an alert marked itself are public (#80)
+                      :buttons (list (cons (if (getf a11y :secret) "Label" s) (list :b s)))
                       :key "n" :a11y a11y))
       (badge (badge s :key "n" :a11y a11y :tooltip s))
       (button (button s :on-click :b :key "n" :a11y a11y))

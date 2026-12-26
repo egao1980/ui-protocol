@@ -402,25 +402,11 @@ one; else the cost is the nodes that have facts."
 
 (defun %forget-acts (run)
   "UI thread: hide the payloads in the act log that hold the text of a node that is
-secret now."
+secret now (%KEPT-ACT)."
   (let ((mirror (%run-mirror run)))
-    (flet ((secret-p (mnode) (%secrecy mirror mnode)))
-      (bt:with-lock-held ((%run-lock run))
-        (setf (%run-act-log run)
-              (loop for (subjects . record) in (%run-act-log run)
-                    for mnode = (%mirror-lookup mirror (getf record :path))
-                    collect (cons subjects
-                                  (if (and (getf record :payload)
-                                           (or (loop for handle in subjects
-                                                       thereis (secret-p (%mirror-node
-                                                                          mirror handle)))
-                                               ;; a form built again
-                                               (and mnode
-                                                    (eq :submit (getf record :action))
-                                                    (cl:some #'secret-p
-                                                             (%subtree-mnodes mnode)))))
-                                      (%without-payload record)
-                                      (%told-act mirror record)))))))))
+    (bt:with-lock-held ((%run-lock run))
+      (setf (%run-act-log run)
+            (mapcar (lambda (entry) (%kept-act mirror entry)) (%run-act-log run))))))
 
 (defun %forget-kept-commits (run)
   "UI thread: note in each kept commit the nodes that are secret now, so that

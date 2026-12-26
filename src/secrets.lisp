@@ -18,6 +18,14 @@
 ;;; :NAME: the mark on a field is about what is in the field. A field below a
 ;;; secret container has no such exception.
 ;;;
+;;; An alert marked itself tells its button labels (0.15.0, ui-protocol#80), so
+;;; that an agent can choose one and not guess, and the act log says which one was
+;;; chosen. A label of a secret alert is PUBLIC: nothing looks into it, also not
+;;; for the title or the message, so never put the secret in one. The title, the
+;;; message and what a button sends stay hidden. An alert below a secret container
+;;; hides its labels too. (The owner decided the first; the limit to an alert
+;;; marked itself is a reading of 0.14.0's rule for fields, not that decision.)
+;;;
 ;;; Told on purpose: that the node is there, with its role, class, key path, run
 ;;; key and row index; its children; its actions; the states of +OPEN-PROPS+; and
 ;;; whether a hidden prop holds something or nothing (NIL stays NIL), but for
@@ -89,15 +97,17 @@ is itself; NIL, it is not (or MNODE is NIL)."
            :inside)
           ((%secret-mnode-p mnode) :own))))
 
-(defun %secret-path-p (mirror key-path)
-  "Is a node mounted on the way to KEY-PATH marked secret, so that what is or was
-at KEY-PATH is not told?"
-  (let ((nodes (and mirror (mirror-roots mirror))))
-    (dolist (key key-path nil)
-      (let ((mnode (find key nodes :key #'mnode-key :test #'equal)))
-        (cond ((null mnode) (return nil))
-              ((%secret-mnode-p mnode) (return t)))
-        (setf nodes (mnode-children mnode))))))
+(defun %path-secrecy (mirror key-path)
+  "Why what is or was at KEY-PATH is not told -> (values secrecy mnode): :INSIDE, a
+node mounted on the way to it is marked; :OWN, only MNODE, the node mounted there;
+or NIL."
+  (loop with nodes = (and mirror (mirror-roots mirror))
+        for (key . below) on key-path
+        for mnode = (find key nodes :key #'mnode-key :test #'equal)
+        do (cond ((null mnode) (return nil))
+                 ((%secret-mnode-p mnode)
+                  (return (if below :inside (values :own mnode)))))
+           (setf nodes (mnode-children mnode))))
 
 (defun %field-p (node)
   "Is NODE a field, whose caption stands beside its value?"
@@ -123,6 +133,37 @@ at KEY-PATH is not told?"
                     value
                     :redacted)))
 
+(defun %tells-labels-p (secrecy node)
+  "Is NODE, whose %SECRECY is SECRECY, an alert that tells its button labels?"
+  (and (eq secrecy :own) (typep node 'alert)))
+
+(defun %button-label-p (node value)
+  "Is VALUE the label, a string, of a button of NODE, an alert?"
+  (and (stringp value)
+       (typep node 'alert)
+       (assoc value (alert-buttons node) :test #'equal)
+       t))
+
+(defun %payload-hidden-p (secrecy node label-p)
+  "Is the payload of an act on NODE, whose %SECRECY is SECRECY, hidden? LABEL-P: it
+is a button label of NODE."
+  (and secrecy (not (and label-p (%tells-labels-p secrecy node)))))
+
+(defun %told-labels (secrecy node prop value)
+  "What VALUE, of PROP of a secret NODE, tells of the button labels, or NIL: of
+:BUTTONS (label . T or NIL), as the message of a button is the program's; of
+:OPTIONS, the state, the labels and nothing else a class may say there."
+  (when (and value (%tells-labels-p secrecy node))
+    (case prop
+      (:buttons (and (%proper-list-p value)
+                     (cl:every (lambda (button) (and (consp button) (stringp (car button))))
+                               value)
+                     (loop for (label . handler) in value
+                           collect (cons label (and handler t)))))
+      (:options (and (equal value (mapcar #'car (alert-buttons node)))
+                     (cl:every #'stringp value)
+                     value)))))
+
 (defun %told (secrecy node prop value)
   "VALUE, of PROP of NODE whose %SECRECY is SECRECY, as anyone but the program and
 a display is told it."
@@ -133,6 +174,7 @@ a display is told it."
         ((%open-p prop value) value)
         ((and (eq secrecy :own) (member prop '(:label :legend :name)) (%field-p node))
          value)
+        ((%told-labels secrecy node prop value))
         (t :redacted)))
 
 (defun %view-a11y (secrecy a11y)
@@ -161,7 +203,8 @@ its message is the program's."
                   (or (member prop '(:label :legend :name))
                       (member prop +field-words+))))
          (values value t))
-        (t (values nil nil))))
+        (t (let ((told (%told-labels secrecy node prop value)))
+             (values told (and told t))))))
 
 (defun %told-state (secrecy node state)
   "STATE, a plist of NODE's state, as %TOLD tells each value."
@@ -183,12 +226,37 @@ with no public name is :REDACTED also when it has no text."
       (or (%public-name secrecy node) :redacted)
       (node-name node)))
 
-(defun %told-act (mirror record)
+(defun %told-act (mirror label-p record)
   "RECORD of the act log as it may be read now: the payload is hidden when the node
-has become secret since."
-  (if (and (getf record :payload) (%secret-path-p mirror (getf record :path)))
-      (%without-payload record)
-      record))
+has become secret since. LABEL-P: it was a button label of the node."
+  (multiple-value-bind (secrecy mnode) (%path-secrecy mirror (getf record :path))
+    (if (and (getf record :payload)
+             (%payload-hidden-p secrecy (and mnode (mnode-node mnode)) label-p))
+        (%without-payload record)
+        record)))
+
+(defun %kept-act (mirror entry)
+  "ENTRY of the act log, ((label-p . handles) . record), as it may be kept now that
+MIRROR is mounted: the payload is hidden when it holds the text of a node that is
+secret. Any thread: a mirror is never modified."
+  (destructuring-bind (subjects . record) entry
+    (destructuring-bind (&optional label-p &rest handles) subjects
+      (flet ((hidden-p (mnode label-p)
+               (and mnode
+                    (%payload-hidden-p (%secrecy mirror mnode) (mnode-node mnode) label-p))))
+        (cons subjects
+              (if (and mirror
+                       (getf record :payload)
+                       (or (loop for handle in handles
+                                   thereis (hidden-p (%mirror-node mirror handle) label-p))
+                           ;; a form built again
+                           (and (eq :submit (getf record :action))
+                                (let ((form (%mirror-lookup mirror (getf record :path))))
+                                  (and form
+                                       (loop for mnode in (%subtree-mnodes form)
+                                               thereis (hidden-p mnode nil)))))))
+                  (%without-payload record)
+                  (%told-act mirror label-p record)))))))
 
 (defun %all-mirrors (run)
   "UI thread: every mirror of RUN."

@@ -228,7 +228,8 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
 (defstruct (%hush (:constructor %make-hush (node secrecy was turned)))
   "What the ops about a node must not tell a view. SECRECY: %SECRECY after the
 commit, or a stricter one since. WAS: it was secret before the commit. TURNED:
-the props whose value %TURN-OPS tells in place of the reconciler's :SETs."
+the props whose :SETs of the reconciler are left out: %TURN-OPS tells them, or
+they say nothing new (%SAME-TOLD)."
   node secrecy was turned)
 
 (defun %secrecy-asker (mirror)
@@ -297,6 +298,17 @@ public again is told, but for what is %WITHHELD-P."
                                 (%withheld-p hush prop told))
                        collect (list :set handle prop told))))
 
+(defun %same-told (secrecy before mnode)
+  "The handlers and :BUTTONS of the secret node MNODE of which a view is told what it
+was told of BEFORE, the node as it was: only a hidden message changed, and an op
+per change would count what is typed into it."
+  (loop for (prop . value) in (mnode-props mnode)
+        when (and (or (eq prop :buttons) (eql 0 (search "ON-" (symbol-name prop))))
+                  (equal (%view-told secrecy (mnode-node mnode) prop value)
+                         (%view-told secrecy (mnode-node before) prop
+                                     (cdr (assoc prop (mnode-props before))))))
+          collect prop))
+
 (defun %hushes (ops old new was is &optional turned)
   "((handle . %hush) ...) of the nodes OPS creates or sets that are secret in NEW, or
 were in OLD (NIL: the ops are a mount). TURNED: the handles %TURN-OPS tells of."
@@ -311,13 +323,17 @@ were in OLD (NIL: the ops are a mount). TURNED: the handles %TURN-OPS tells of."
           for before = (and new-p (funcall was handle))
           for after = (and new-p (funcall is handle))
           when (or before after)
-            collect (let ((mnode (or (%mirror-node new handle) (%mirror-node old handle))))
+            collect (let* ((then (and old (%mirror-node old handle)))
+                           (now (%mirror-node new handle))
+                           (mnode (or now then)))
                       (cons handle
                             (%make-hush (mnode-node mnode)
-                                        (if (%mirror-node new handle) after before)
+                                        (if now after before)
                                         before
-                                        (and (gethash handle turned-p)
-                                             (mapcar #'car (mnode-props mnode)))))))))
+                                        (cond ((gethash handle turned-p)
+                                               (mapcar #'car (mnode-props mnode)))
+                                              ((and then now (eq before after))
+                                               (%same-told after then now)))))))))
 
 (defun %for-view (ops hushes &optional turns)
   "OPS as a view may have them (0.12.0, #65; the whole rule since 0.14.0, #77):
