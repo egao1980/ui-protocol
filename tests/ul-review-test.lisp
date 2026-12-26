@@ -45,15 +45,18 @@ behind the linear one.")
 
 (defun followed-mount-seconds (n)
   "One commit that mounts N keyed children under a window, with a connected
-headless view that takes the commit as a frame."
+headless view that takes the commit as a frame. Timed once per run: a second
+call with the same keys would change nothing (ui-protocol#63)."
   (let ((keys (row-keys n)))
     (loop repeat 5
           minimize (let ((ui (make-headless-ui (review-rows-program))))
                      (unwind-protect
                           (progn (make-headless-view ui :id "v")
-                                 (least-seconds 1 (lambda ()
-                                                    (ui-send keys ui)
-                                                    (ui-step ui))))
+                            (let ((start (get-internal-real-time)))
+                              (ui-send keys ui)
+                              (ui-step ui)
+                              (/ (- (get-internal-real-time) start)
+                                 (float internal-time-units-per-second 1d0))))
                        (ui-stop ui))))))
 
 (defun mount-ratio (time-of)
