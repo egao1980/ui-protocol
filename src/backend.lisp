@@ -190,6 +190,9 @@ real time. The headless backend moves its virtual clock instead.")
     (ui-run-wait run seconds)))
 
 (defgeneric backend-capture (backend handle)
-  (:documentation "UI thread: an image of the node mounted at HANDLE (an
-image-protocol image), for a backend whose BACKEND-CAPABILITIES has :CAPTURE
-true. UI-CAPTURE returns it as it is. No default method."))
+  (:documentation "UI thread: a capture of the node mounted at HANDLE, for a
+backend whose BACKEND-CAPABILITIES has :CAPTURE. What the method returns is
+what that capability names: T or :IMAGE, an image-protocol image; :TEXT, a list
+of strings, one per row. With :CAPTURE NIL it is not called: UI-CAPTURE signals
+UI-NOT-ACTIONABLE with the reason :unsupported. UI-CAPTURE returns the capture
+as it is. No default method."))

@@ -70,6 +70,24 @@
 ;;; wrote (:commit, :mounted) keeps its choice through a revalidation for
 ;;; another fact; the next batch's commit decides every choose.
 
+;;; ---- 0.10.0: facts about nodes (ui-protocol#47) ----
+;;;   (:node-fact VIEW PATH NAME VALUE)  a fact a view reported about a node it
+;;;                                 shows (UI-SET-NODE-FACT); one value per
+;;;                                 view, node and name. PATH is the key path
+;;;                                 as UI-PATH-STRING prints it, as in
+;;;                                 (:chosen C I)
+;;; They are to a node what the :view-facts are to a view: the same constants,
+;;; the same revalidation, and :DEPENDS names one as (:node-fact NAME). A fact
+;;; stands while the node it was reported for is mounted at that key path. A
+;;; commit that takes the node away, builds it again or moves it retracts the
+;;; fact (%DROP-NODE-FACTS), then the chooses that read it are decided again: a
+;;; commit of its own, the program's, when a choice differs. A view that is
+;;; given up takes its node facts along; a quit takes them all.
+;;; The run's NODE-FACTS slot is view id -> node handle -> (key-path path-string
+;;; . ((name . value) ...)): which mounted node a fact of the base is about, and
+;;; the value to compare a report with, so an unchanged one reads and writes
+;;; nothing of the base.
+
 ;;; ---- Rules ----
 
 (defparameter +choose-rules+
@@ -81,7 +99,7 @@
   "A fresh list of the default choose rules, as logic-protocol rule forms."
   (copy-tree +choose-rules+))
 
-(defparameter +named-facts+ '((:fact . 0) (:view-fact . 1))
+(defparameter +named-facts+ '((:fact . 0) (:view-fact . 1) (:node-fact . 2))
   "Relation -> the place of the fact's name among its arguments: a literal of
 such a relation with a constant there depends on that one fact.")
 
@@ -294,8 +312,8 @@ the commit too; the commit decides the chooses of the class mirrors again."
 
 (defun %view-link-facts (run view link)
   "UI thread, from %LINK-CHANGED: VIEW has LINK now. Keep (:view ID CLASS) and
-(:link ID LINK); a view that is given up leaves no fact, its :view-facts
-included -> the keys of what changed, for %REVALIDATE."
+(:link ID LINK); a view that is given up leaves no fact, its :view-facts and
+:node-facts included -> the keys of what changed, for %REVALIDATE."
   (let* ((id (%view-id view))
          (gone (eq link :detached))
          (mine (lambda (relation place)
@@ -304,15 +322,19 @@ included -> the keys of what changed, for %REVALIDATE."
          (links (funcall mine :link 1))
          (views (funcall mine :view 1))
          (reported (and gone (funcall mine :view-fact 1)))
+         (nodes (and gone (funcall mine :node-fact 1)))
          (view-fact (list :view id (%view-class view))))
     (%base-update run
                   (unless gone
                     (list (list :link id link) view-fact))
-                  (append links reported (and gone views)))
+                  (append links reported nodes (and gone views)))
+    (when gone
+      (remhash id (%run-node-facts run)))
     (append (list (list :link))
             (when (or gone (not (member view-fact views :test #'equal)))
               (list (list :view)))
-            (loop for fact in reported collect (list :view-fact (third fact))))))
+            (loop for fact in reported collect (list :view-fact (third fact)))
+            (%node-fact-keys nodes))))
 
 (defun ui-set-view-fact (run view name value)
   (%check-ui-thread run 'ui-set-view-fact)
@@ -346,6 +368,107 @@ included -> the keys of what changed, for %REVALIDATE."
     (if view
         (remove view facts :key #'second :test-not #'equal)
         facts)))
+
+(defun %node-fact-keys (facts)
+  "The keys of FACTS, (:node-fact VIEW PATH NAME VALUE) each, as %CONCERNED-P
+reads them."
+  (remove-duplicates (loop for fact in facts collect (list :node-fact (fourth fact)))
+                     :test #'equal))
+
+(defun %drop-node-facts (run op-lists)
+  "UI thread, from %COMMIT-TREE: a commit of OP-LISTS, the ops of each mirror,
+is in RUN's mirrors. Retract the node facts whose node is not mounted at their
+key path any more -> their keys, for %REVALIDATE. A node leaves its key path by
+a :remove of it or of a node above it only, so nothing is looked at without
+one; else the cost is the nodes that have facts."
+  (let ((table (%run-node-facts run))
+        (gone '()))
+    (when (and (plusp (hash-table-count table))
+               (cl:some (lambda (ops) (find :remove ops :key #'first)) op-lists))
+      (maphash
+       (lambda (id subjects)
+         (let* ((view (%find-view run id))
+                (mirror (if view (%view-mirror run view) (%run-mirror run))))
+           (maphash (lambda (handle subject)
+                      (destructuring-bind (path string &rest values) subject
+                        (unless (equal path (%mirror-path mirror handle))
+                          (loop for (name . value) in values
+                                do (push (list :node-fact id string name value) gone))
+                          (remhash handle subjects))))
+                    subjects)))
+       table)
+      (%base-update run nil gone))
+    (%node-fact-keys gone)))
+
+(defun ui-set-node-fact (run view key-path name value)
+  "UI thread. VIEW (a view id of RUN, or :DISPLAY, the backend's own display)
+reports a fact about the node it shows at KEY-PATH, its width for one:
+(:node-fact VIEW PATH NAME VALUE) is in the fact base, PATH being the key path
+as UI-PATH-STRING prints it. One value per view, node and name; a VALUE of NIL
+retracts it. NAME and VALUE are constants of logic-protocol, as for
+UI-SET-VIEW-FACT (a list or a float is a TYPE-ERROR). -> VALUE.
+
+It is a fact, not a message: the chooses that read NAME are decided again, and
+there is a commit when a choice differs. The value the fact has already does
+nothing at all. The fact goes when the node leaves KEY-PATH (removed, built
+again, or moved to another parent: report it again there) and when VIEW is
+given up.
+
+Signals UI-UNKNOWN-VIEW, and UI-NOT-ACTIONABLE with the action :node-fact and
+the reason :missing when VIEW shows no node at KEY-PATH (NIL is then nothing to
+retract). A backend does not call it inside an op or BACKEND-COMMIT, where no
+choose is decided again: it queues the report with UI-CALL, and the node may be
+gone when that runs."
+  (%check-ui-thread run 'ui-set-node-fact)
+  (check-type key-path list)
+  (%check-constant name)
+  (when value (%check-constant value))
+  (let* ((known (%designated-view run view))
+         (id (if known (%view-id known) view))
+         (mirror (if known (%view-mirror run known) (%run-mirror run)))
+         (mnode (%mirror-lookup mirror key-path))
+         (handle (and mnode (mnode-handle mnode)))
+         (table (%run-node-facts run)))
+    (if (and mnode (or (null known) (%view-holds-p run known handle)))
+        (let* ((subjects (gethash id table))
+               (subject (and subjects (gethash handle subjects)))
+               (old (assoc name (cddr subject) :test #'equal)))
+          (unless (equal value (cdr old))
+            (unless subjects
+              (setf subjects (setf (gethash id table) (make-hash-table))))
+            (unless subject
+              (setf subject (list (%mirror-path mirror handle) (ui-path-string key-path))
+                    (gethash handle subjects) subject))
+            (flet ((fact (entry)
+                     (list :node-fact id (second subject) (car entry) (cdr entry))))
+              ;; the caller keeps its strings
+              (let ((new (and value (cons (%plain-copy name) (%plain-copy value)))))
+                (%base-update run
+                              (and new (list (fact new)))
+                              (and old (list (fact old))))
+                (setf (cddr subject) (if new
+                                         (cons new (remove old (cddr subject)))
+                                         (remove old (cddr subject))))))
+            (%revalidate run (list (list :node-fact name))
+                         (if known (%view-principal known) +display-principal+)
+                         (and known id))))
+        (when value
+          (%not-actionable run :node-fact key-path :missing)))
+    value))
+
+(defun ui-node-facts (run &optional view key-path)
+  "UI thread. The facts views reported about their nodes, (:node-fact VIEW PATH
+NAME VALUE) each, PATH being the key path as UI-PATH-STRING prints it: all of
+them, or those of VIEW (a view id, or :DISPLAY) and of the node at KEY-PATH. A
+fresh list."
+  (%check-ui-thread run 'ui-node-facts)
+  (check-type key-path list)
+  (let ((path (and key-path (ui-path-string key-path))))
+    (%plain-copy
+     (remove-if-not (lambda (fact)
+                      (and (or (null view) (equal view (second fact)))
+                           (or (null path) (equal path (third fact)))))
+                    (%base-relation run :node-fact)))))
 
 (defun %set-fact (run name value)
   "UI thread, the command (:fact NAME VALUE): the program's fact NAME is VALUE

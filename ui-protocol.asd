@@ -1,5 +1,5 @@
 (defsystem "ui-protocol"
-  :version "0.9.3"
+  :version "0.10.0"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports, access per view; the wider vocabulary: headings, images, links, toolbars, scroll and split, sliders, switches and radio groups, popovers and context menus, listbox, tree and combobox on one selection model, view-owned node state, field states, drag and drop; a debugger and inspector of a running UI: the debugger seam, proofs of facts, event results and the act log as data, and tool windows in ui-protocol/debugger (U0, UA, UD, UR, UL, UV, UN, UT)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -162,7 +162,9 @@
                ;; ui-protocol#39 (uses the bench of inspection-test)
                (:file "display-id-test")
                ;; the review of slice UT (.team-solve/ut-review.md)
-               (:file "ut-review-test"))
+               (:file "ut-review-test")
+               (:file "node-props-test")
+               (:file "node-facts-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

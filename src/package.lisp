@@ -195,6 +195,9 @@
    #:ui-view-results
    #:ui-act-log
    #:ui-run-act-history
-   #:ui-check-access))
+   #:ui-check-access
+   #:ui-node-props
+   #:ui-set-node-fact
+   #:ui-node-facts))
 
 (in-package #:ui-protocol)

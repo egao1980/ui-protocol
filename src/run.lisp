@@ -323,6 +323,7 @@ a list of view ids and :DISPLAY."
    (choose-rules :initarg :choose-rules :initform nil :reader ui-run-choose-rules)
    (choices :initform nil :accessor %run-choices)
    (depends :initform nil :accessor %run-depends)
+   (node-facts :initform (make-hash-table :test 'equal) :reader %run-node-facts)
    ;; several views (slice UV; src/frames.lisp, src/audience.lisp,
    ;; src/transport.lisp)
    (view-class :initarg :view-class :initform :full :reader ui-run-view-class)
@@ -1151,6 +1152,7 @@ own mirror."
          (new old)
          (committed '())
          (reconciled nil)
+         (stale '())
          ;; who is owed the values reported since the last commit: asked on
          ;; the mirrors as they stand, and only when somebody reported
          (echoes (and (%run-owed run) (%owed-echoes run))))
@@ -1172,6 +1174,7 @@ own mirror."
         (let ((commit (or committed echoes (cl:some #'second parts))))
           (when commit
             (%note-commit run committed old new parts echoes)
+            (setf stale (%drop-node-facts run (cons committed (mapcar #'second parts))))
             (%follow-moves run committed old new parts))
           (when echoes
             (%apply-ops run (%display-echo-ops echoes) old))
@@ -1187,6 +1190,8 @@ own mirror."
         (%report-commit run (%commit-plist committed old (%run-mirror run)))
         ;; nobody reads a report: the waiters of other threads are only woken
         (%wake-commit-waiters run))
+    ;; facts about nodes that went: a commit of its own when a choice differs
+    (%revalidate run stale +program-principal+ nil)
     committed))
 
 (defun %view-tree (run class)
