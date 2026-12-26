@@ -516,9 +516,15 @@ proof of (:chosen C I) on a copy of the base that has each alternative's
           :depends (%choice-reads run choice)
           :because (%choice-because run choice))))
 
+(defun ui-run-choices (run)
+  "UI thread. What UI-CHOICES says of RUN, a run object, for its backend: no
+agent access is asked, so a run with :AGENT-ACCESS :NONE answers too. A backend
+reads in :DEPENDS which facts about nodes a choose wants (UI-SET-NODE-FACT)."
+  (%check-ui-thread run 'ui-run-choices)
+  (loop for choice in (%run-choices run)
+        collect (%choice-plist run choice)))
+
 (defun ui-choices (&key run)
   (let ((run (%designated-run run)))
     (%check-read run nil)
-    (%on-ui-thread run (lambda ()
-                         (loop for choice in (%run-choices run)
-                               collect (%choice-plist run choice))))))
+    (%on-ui-thread run (lambda () (ui-run-choices run)))))

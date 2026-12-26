@@ -95,6 +95,19 @@
       (ui-set-node-fact ui :display +side+ "unit" "em")
       (ok (equal '((:node-fact :display "w/side" "unit" "em")) (ui-node-facts ui))))))
 
+;;; ui-protocol#68: the backend asks which chooses read a node's facts, whatever agents may do.
+(deftest a-backend-reads-the-choices-of-a-run-closed-to-agents
+  (with-side (ui)
+    (ok (ui-choices :run ui) "there is a choose")
+    (ok (equal (ui-choices :run ui) (ui-run-choices ui)) "what an agent reads")
+    (ok (off-thread-wrong-p (lambda () (ui-run-choices ui)))))
+  (let ((ui (make-headless-ui (side-program) :agent-access :none)))
+    (unwind-protect
+         (progn
+           (ok (signals (ui-choices :run ui) 'ui-not-actionable) "an agent may not")
+           (ok (equal '((:node-fact :width)) (getf (first (ui-run-choices ui)) :depends))))
+      (ui-stop ui))))
+
 (deftest node-facts-go-with-the-node
   (dolist (case '((:removed (:side nil))
                   (:rekeyed (:side "other"))
