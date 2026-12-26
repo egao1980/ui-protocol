@@ -78,15 +78,15 @@
     (let ((p (ui-node-props '("w" "p") :run ui))
           (i (ui-node-props '("w" "i") :run ui))
           (c (ui-node-props '("w" "c") :run ui)))
-      (ok (eq :hidden (getf p :value)))
+      (ok (eq :redacted (getf p :value)))
       (ok (equal "P" (getf p :label)) "the rest is shown")
-      (ok (eq :hidden (getf i :initial-value)))
-      (ok (eq :hidden (getf c :value)))
-      (ok (eq :hidden (getf c :text)))
+      (ok (eq :redacted (getf i :initial-value)))
+      (ok (eq :redacted (getf c :value)))
+      (ok (eq :redacted (getf c :text)))
       (ok (null (search "hunter2" (prin1-to-string (list p i c)))))
       (ok (null (getf (ui-node-props '("w" "e") :run ui) :value)) "no value: NIL"))
     (ui-fire ui '("w" "p") :change "typed-secret")
-    (ok (eq :hidden (getf (ui-node-props '("w" "p") :run ui) :value)) "a reported value too")))
+    (ok (eq :redacted (getf (ui-node-props '("w" "p") :run ui) :value)) "a reported value too")))
 
 (deftest node-props-refusals
   (with-agent-run (ui (props-view

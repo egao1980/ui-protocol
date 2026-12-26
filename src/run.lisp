@@ -203,6 +203,10 @@ what it returns, model and command, is dropped.")
 (defvar *%refuse* nil
   "Inside a call of UI-UPDATE: the function UI-REFUSE calls with its reason.")
 
+(defvar *%shown-message* nil
+  "Around a call of UI-UPDATE: the message as a condition or the log may show it
+when it holds what a :SECRET node reported (%SHOWN-MESSAGE), else NIL.")
+
 (defparameter +program-principal+ '(:program "program")
   "The principal of the run's own messages and of the first mount.")
 
@@ -650,13 +654,16 @@ NIL)); ABORT-RUN is the step's."
 (defun %call-update (run message &optional (model (%run-model run)))
   "UI-UPDATE of RUN's program on MODEL and MESSAGE -> (values model command),
 or (values '%REFUSED reason) when the update called UI-REFUSE."
-  (let ((program (ui-run-program run)))
+  (let ((program (ui-run-program run))
+        (shown *%shown-message*))
     (block refused
       (let ((*%refuse* (lambda (reason)
                          (return-from refused (values '%refused reason)))))
         (handler-bind ((error (lambda (c)
                                 (unless (typep c 'ui-update-error)
-                                  (error 'ui-update-error :program program :ui-message message
+                                  (error 'ui-update-error :program program
+                                                          :ui-message (or shown message)
+                                                          :secret (and shown t)
                                                           :cause c)))))
           (ui-update program model message))))))
 
@@ -696,33 +703,36 @@ meets it again, with RETRY-MESSAGE and SKIP-MESSAGE."
                        :run (ui-run-name run) :condition (princ-to-string condition))
       (values :error nil))))
 
-(defun %trial (run message &key agent view principal)
+(defun %trial (run message &key agent view principal shown)
   "UI thread: try MESSAGE (of the agent AGENT, or of the view VIEW; sent by
-PRINCIPAL) against the model it will meet: RUN's model with the messages
-already queued applied, in order, by UI-UPDATE -> the reason the update
-refuses it with, or NIL. *UI-SPECULATING* is true during these calls and what
-they return is dropped: no model is stored, no command executed, nothing is
-queued. A queued message the update refuses, or fails on, leaves the trial's
-model as it was, as the batch will."
+PRINCIPAL; SHOWN: its %SHOWN-MESSAGE) against the model it will meet: RUN's
+model with the messages already queued applied, in order, by UI-UPDATE -> the
+reason the update refuses it with, or NIL. *UI-SPECULATING* is true during
+these calls and what they return is dropped: no model is stored, no command
+executed, nothing is queued. A queued message the update refuses, or fails on,
+leaves the trial's model as it was, as the batch will."
   (let ((model (%run-model run))
         (*ui* run)
         (*ui-backend* (ui-run-backend run))
         (*ui-speculating* t))
-    (flet ((try (message agent view principal)
+    (flet ((try (message agent view principal shown)
              (let ((*ui-event-origin* (if agent :agent :user))
                    (*ui-agent* (or agent *ui-agent*))
                    (*ui-event-view* view)
-                   (*ui-event-principal* principal))
+                   (*ui-event-principal* principal)
+                   (*%shown-message* shown))
                (%trial-update run model message))))
       (dolist (item (bt:with-lock-held ((%run-lock run))
                       (copy-list (%run-queue run))))
         (when (eq (first item) :message)
-          (destructuring-bind (queued ticket queued-view queued-principal) (rest item)
+          (destructuring-bind (queued ticket queued-view queued-principal &optional queued-shown)
+              (rest item)
             (multiple-value-bind (kind value)
-                (try queued (and ticket (%ticket-agent ticket)) queued-view queued-principal)
+                (try queued (and ticket (%ticket-agent ticket)) queued-view queued-principal
+                     queued-shown)
               (when (eq kind :model)
                 (setf model value))))))
-      (multiple-value-bind (kind value) (try message agent view principal)
+      (multiple-value-bind (kind value) (try message agent view principal shown)
         (and (eq kind :refused) value)))))
 
 (defun %call-view (run &optional (class (ui-run-view-class run)))
@@ -1343,14 +1353,16 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
             (:message
              (incf count)
              (setf (%run-dirty run) t)
-             ;; (:message m ticket view principal): TICKET, an agent action's
-             ;; message; VIEW, an event of a view (UI-DELIVER)
-             (destructuring-bind (message &optional ticket view principal) (rest item)
+             ;; (:message m ticket view principal shown): TICKET, an agent
+             ;; action's message; VIEW, an event of a view (UI-DELIVER); SHOWN,
+             ;; M's %SHOWN-MESSAGE
+             (destructuring-bind (message &optional ticket view principal shown) (rest item)
                (let* ((principal (or principal +program-principal+))
                       (*ui-event-origin* (if ticket :agent :user))
                       (*ui-agent* (if ticket (%ticket-agent ticket) *ui-agent*))
                       (*ui-event-view* view)
-                      (*ui-event-principal* principal))
+                      (*ui-event-principal* principal)
+                      (*%shown-message* shown))
                  (when ticket
                    (push ticket (%run-tickets run)))
                  (%batch-note run principal view)
@@ -1422,7 +1434,8 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
                  (on-main))))
             (t (here))))))
 
-(defun ui-send (message &optional (run *ui*))
+(defun %send (run message &optional shown)
+  "UI-SEND. SHOWN: MESSAGE's %SHOWN-MESSAGE, or NIL."
   (%check-run run 'ui-send)
   (let ((ticket *%ticket*)
         (view *%view*))
@@ -1434,8 +1447,12 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
     (%enqueue run (list :message message ticket view
                         (or *%sender*
                             (and ticket (list :agent (%ticket-agent ticket)))
-                            +program-principal+))))
+                            +program-principal+)
+                        shown)))
   nil)
+
+(defun ui-send (message &optional (run *ui*))
+  (%send run message))
 
 (defun ui-call (function &key (run *ui*) wait)
   (%check-run run 'ui-call)
@@ -1537,6 +1554,19 @@ NIL."
                                 (if payload (append (%ensure-list handler) payload) handler)
                                 (and payload (%reported-prop node event))))))))))))
 
+(defun %shown-message (mirror handle event payload)
+  "The message of %EVENT-MESSAGE as a condition or the log may show it: the
+handler and :REDACTED, when PAYLOAD holds what a :SECRET node reports (its own
+event, or the :submit of a form with one in it); else NIL."
+  (let ((mnode (%mirror-node mirror handle)))
+    (flet ((secret-p (mnode) (getf (%mnode-a11y mnode) :secret)))
+      (and mnode payload
+           (or (secret-p mnode)
+               (and (eq event :submit)
+                    (some #'secret-p (%subtree-mnodes mnode))))
+           (append (%ensure-list (node-handler (mnode-node mnode) event))
+                   (list :redacted))))))
+
 (defun %sender-class (run)
   "UI thread, slice UV: the class of the mirror the event UI-DISPATCH is given
 names a node of: that of the sending view when it is shown a class mirror,
@@ -1592,7 +1622,8 @@ were judged before UI-DISPATCH), one the rules judge for the display too
       (t
        ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
        ;; of the sending view's class (UI-DELIVER), else the run's own
-       (let ((class (%sender-class run)))
+       (let* ((class (%sender-class run))
+              (shown (%shown-message (%mirror-of run class) handle event payload)))
          (multiple-value-bind (kind message prop)
              (%event-message (%mirror-of run class) handle event payload)
            (case kind
@@ -1606,7 +1637,7 @@ were judged before UI-DISPATCH), one the rules judge for the display too
                             (%mirror-path (%mirror-of run class) handle)
                             prop (first payload))
               (when message
-                (ui-send message run))
+                (%send run message shown))
               (values message :state))
              (:message
               (when prop
@@ -1618,5 +1649,5 @@ were judged before UI-DISPATCH), one the rules judge for the display too
                 ;; only when a rule can owe it to someone
                 (when (%run-echo-ruled run)
                   (%owe run handle prop (first payload) (or *%view* :display) class)))
-              (ui-send message run)
+              (%send run message shown)
               message))))))))
