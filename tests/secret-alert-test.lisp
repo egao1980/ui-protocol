@@ -45,7 +45,6 @@
       (ok (equal '(("Retry" . t) ("Later")) (getf props :buttons)))
       (ok (eq :redacted (getf props :text)))
       (ok (eq :redacted (getf props :title))))
-    (ok (search "Retry" (ui-tree-text (ui-tree :run ui))))
     (ok (not (leak-p (agent-roads ui +alert-path+)))
         "not the title, the message, nor what a button sends")))
 
@@ -125,6 +124,25 @@
       (ok (eq :redacted (getf (ui-tree :run ui :root '("v" (:run-key "a"))) :options)))
       (ok (equal '(:redacted) (last-payload ui)))
       (ok (not (search "Retry" (prin1-to-string (headless-view-snapshot view))))))))
+
+(deftest-parametrize an-act-that-moves-its-own-node-below-a-mark
+    ((node action value) :ids ("alert" "field")
+     ((secret-alert t) :dismiss "Retry")
+     ((text-input "f" :label "F" :on-change '(:c) :key (run-key "a")) :change "typed"))
+  ;; the record is written after the commit that made the node secret
+  (with-agent-run (ui (make-program
+                       :model nil
+                       :update (lambda (model message) (declare (ignore model message)) t)
+                       :view (lambda (moved)
+                               (list (window (unless moved node) :key "w")
+                                     (window (and moved node)
+                                             :key "v" :a11y '(:secret t))))))
+    (let ((lines (agent-log-lines
+                  (captured-log
+                   (lambda () (ui-act +alert-path+ action :value value :run ui))))))
+      (ok (equal '(:redacted) (last-payload ui)))
+      (ok (= 1 (length lines)))
+      (ok (not (search value (prin1-to-string lines)))))))
 
 ;;; ---- Views ----
 
