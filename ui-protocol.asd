@@ -173,7 +173,9 @@
                ;; ui-protocol#71
                (:file "secret-names-test")
                ;; ui-protocol#77
-               (:file "secret-container-test"))
+               (:file "secret-container-test")
+               ;; ui-protocol#80
+               (:file "secret-alert-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
