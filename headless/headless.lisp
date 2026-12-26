@@ -165,13 +165,15 @@ where the last insert or remove ended (NIL: no such note)."
 
 (defun %native-props (class props)
   "A fresh copy of PROPS as a view first shows a node of CLASS (slice UN): a
-view-owned prop starts with the value of its :INITIAL-P."
+view-owned prop starts with the value of its :INITIAL-P. A table gives no
+:SELECTED at its default: it is added then (#58)."
   (let ((props (copy-alist props)))
     (loop for (nil prop initial-key) in (stack-ui:ui-reported-props class)
           for initial = (and initial-key (assoc initial-key props))
           for cell = (and initial (assoc prop props))
-          when cell
-            do (setf (cdr cell) (cdr initial)))
+          do (cond (cell (setf (cdr cell) (cdr initial)))
+                   ((and initial (eq prop :selected))
+                    (setf props (append props (list (cons prop (cdr initial))))))))
     props))
 
 (defun %insert-child (entry handle index)
@@ -423,13 +425,18 @@ removals in sibling order), any other by one walk that stops at it."
 into the prop the protocol says EVENT reports for the entry's class
 (STACK-UI:UI-REPORTED-PROPS: :change -> :value, a checkbox's and a switch's
 :checked, a split's :position; :toggle -> :open, a tree-item's :expanded;
-:select -> :active, a listbox's and a tree's :selected; a combobox's :search
--> :text), when the entry has that prop. Also for a view-owned prop."
+:select -> :active, a listbox's, a tree's and a table's :selected; a combobox's
+:search -> :text), when the entry has that prop. A table has no :SELECTED until
+it is given one: its selection is taken all the same (#58). Also for a
+view-owned prop."
   (let ((entry (gethash handle table)))
     (when (and entry payload)
       (let* ((prop (second (assoc event (stack-ui:ui-reported-props (first entry)))))
              (cell (and prop (assoc prop (second entry)))))
-        (when cell (setf (cdr cell) (first payload)))))))
+        (cond (cell (setf (cdr cell) (first payload)))
+              ((eq prop :selected)
+               (setf (second entry)
+                     (append (second entry) (list (cons prop (first payload)))))))))))
 
 (defun %take-value (b handle event payload)
   "The native state of B takes the value EVENT reports."

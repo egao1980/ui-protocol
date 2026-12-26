@@ -280,6 +280,38 @@
     (ui-act '("w" "t1") :select :value '(1) :run ui)
     (ok (equal (ui-model ui) '((:rows (0 1)) (:row (1)))))))
 
+;;; ui-protocol#58: a table's :selected is absent at its default, and is kept all the same.
+(deftest un-table-keeps-a-first-selection
+  (with-agent-run (ui (un-fixed (lambda ()
+                                  (list (un-table :selection-mode :multiple :on-select :rows
+                                                  :key "t")
+                                        (un-table :selection-mode :multiple
+                                                  :initial-selected '(1) :key "own")))))
+    (let ((view (make-headless-view ui :id "v")))
+      (flet ((native (key)
+               (snap-prop ui (list "w" key) :selected))
+             (shown (key)
+               (cdr (assoc :selected
+                           (snap-props (find-snapshot (headless-view-snapshot view)
+                                                      (list "w" key)))))))
+        (testing "the first selection comes from the tree"
+          (ok (equal '(1) (native "own")))
+          (ok (equal '(1) (shown "own")))
+          (ok (null (native "t"))))
+        (testing "what the user selects is there for the next toggle"
+          (ui-fire ui '("w" "t") :select '(1))
+          (ok (equal '(1) (native "t")))
+          (ui-fire ui '("w" "own") :select '(0 1))
+          (ok (equal '(0 1) (native "own"))))
+        (testing "in a view's tree"
+          (headless-view-fire view '("w" "t") :select '(0))
+          (ok (equal '(0) (shown "t"))))
+        (testing "after the batch: the program gives none again, the view keeps its own"
+          (ui-step ui)
+          (ok (null (native "t")))
+          (ok (null (shown "t")))
+          (ok (equal '(0 1) (native "own"))))))))
+
 (deftest un-tree-selection
   (with-agent-run (ui (un-fixed
                        (lambda ()
