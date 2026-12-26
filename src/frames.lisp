@@ -225,12 +225,11 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
       (when (%view-root view)
         (pushnew (cons (%view-mclass view) (%view-root view)) roots :test #'equal)))))
 
-(defstruct (%hush (:constructor %make-hush (node secrecy was turned)))
+(defstruct (%hush (:constructor %make-hush (node secrecy turned)))
   "What the ops about a node must not tell a view. SECRECY: %SECRECY after the
-commit, or a stricter one since. WAS: it was secret before the commit. TURNED:
-the props whose :SETs of the reconciler are left out: %TURN-OPS tells them, or
-they say nothing new (%SAME-TOLD)."
-  node secrecy was turned)
+commit, or a stricter one since. TURNED: the props whose :SETs of the reconciler
+are left out: %TURN-OPS tells them, or they say nothing new (%SAME-TOLD)."
+  node secrecy turned)
 
 (defun %secrecy-asker (mirror)
   "A function of a handle that answers %SECRECY of its node in MIRROR (NIL: nothing
@@ -274,28 +273,29 @@ by a mark or a move at or above them. WAS and IS are the askers of the mirrors."
               (when (and mnode (not (eq (funcall was handle) (funcall is handle))))
                 (visit mnode)))))))))
 
-(defun %withheld-p (hush prop value)
-  "Is VALUE of PROP what was in a field while it was secret? That is not told
-because the mark goes, only what comes after it."
-  (and (%hush-was hush)
-       (%field-p (%hush-node hush))
-       (%secret-prop-p prop value)))
-
 (defun %turn-ops (handles old new was is)
   "The :SETs that take a view of the nodes HANDLES from what it was told of them in
 OLD to what it may be told in NEW: what became secret is cleared, and what is
-public again is told, but for what is %WITHHELD-P."
+public again is told. What a user types into or chooses in a node is told then in
+any case (ui-protocol#78): a view may show what its user did, and no op said that
+the program did not keep that. But what the view owns stays its own."
   (loop for handle in handles
         for before = (%mirror-node old handle)
         for mnode = (%mirror-node new handle)
-        for hush = (%make-hush (mnode-node mnode) (funcall is handle) (funcall was handle) nil)
+        for node = (mnode-node mnode)
+        for secrecy = (funcall is handle)
+        for reported = (and (null secrecy)
+                            (set-difference
+                             (intersection +secret-props+
+                                           (mapcar #'second
+                                                   (ui-reported-props (%node-class node))))
+                             (node-owned-props node)))
         append (loop for (prop) in (mnode-props mnode)
-                     for value = (%current-prop new mnode prop)
-                     for told = (%view-told (%hush-secrecy hush) (mnode-node mnode) prop value)
-                     unless (or (equal told
-                                       (%view-told (%hush-was hush) (mnode-node before) prop
-                                                   (%current-prop old before prop)))
-                                (%withheld-p hush prop told))
+                     for told = (%view-told secrecy node prop (%current-prop new mnode prop))
+                     unless (and (not (member prop reported))
+                                 (equal told
+                                        (%view-told (funcall was handle) (mnode-node before) prop
+                                                    (%current-prop old before prop))))
                        collect (list :set handle prop told))))
 
 (defun %same-told (secrecy before mnode)
@@ -329,7 +329,6 @@ were in OLD (NIL: the ops are a mount). TURNED: the handles %TURN-OPS tells of."
                       (cons handle
                             (%make-hush (mnode-node mnode)
                                         (if now after before)
-                                        before
                                         (cond ((gethash handle turned-p)
                                                (mapcar #'car (mnode-props mnode)))
                                               ((and then now (eq before after))
@@ -349,11 +348,7 @@ own display is not a view."
         for (kind handle what value) = op
         for hush = (and (member kind '(:create :set)) (gethash handle table))
         append (flet ((told (prop value)
-                        (multiple-value-bind (told shown)
-                            (%view-told (%hush-secrecy hush) (%hush-node hush) prop value)
-                          (if (and shown (not (%withheld-p hush prop told)))
-                              (values told t)
-                              (values nil nil)))))
+                        (%view-told (%hush-secrecy hush) (%hush-node hush) prop value)))
                  (cond ((null hush) (list op))
                        ((eq kind :create)
                         (list (list :create handle what

@@ -143,7 +143,7 @@ there with the mark gone (:UNMARKED)."
           (send-step ui :unmarked)
           (ok (equal +secret+ (shown "t" :string)) "told again when the mark goes")
           (ok (equal +secret+ (shown "p" :label)))
-          (ok (null (shown "p" :value)) "but what was in a field is not")
+          (ok (equal +secret+ (shown "p" :value)) "what is in a field too (#78)")
           (headless-view-frames view :clear t)
           (send-step ui :hidden)
           (ok (not (leak-p (headless-view-frames view))) "the mark comes back")
