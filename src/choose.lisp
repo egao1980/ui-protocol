@@ -425,21 +425,32 @@ secret now."
 (defun %forget-kept-commits (run)
   "UI thread: note in each kept commit the nodes that are secret now, so that
 %VIEW-FRAME-OPS leaves out what they held then."
-  (let ((mirrors (%all-mirrors run)))
+  (let ((askers (loop for mirror in (%all-mirrors run)
+                      collect (cons mirror (%secrecy-asker mirror)))))
     (loop for (n . ops) in (%run-commit-log run)
-          for kept = (assoc n (%run-extras run))
-          for extra = (cdr kept)
-          for handles = (append
-                         (apply #'%secret-handles ops mirrors)
-                         (and extra
-                              (loop for (nil . more) in (append (%extra-mirrors extra)
-                                                                (%extra-subtrees extra))
-                                    append (apply #'%secret-handles more mirrors))))
-          when handles
-            do (if extra
-                   (setf (%extra-secrets extra)
-                         (union handles (%extra-secrets extra)))
-                   (push (cons n (%make-extra 0 nil nil nil handles)) (%run-extras run))))))
+          for extra = (cdr (assoc n (%run-extras run)))
+          for all = (append ops
+                            (and extra
+                                 (append
+                                  (loop for (handle prop value) in (%extra-echoes extra)
+                                        collect (list :set handle prop value))
+                                  (loop for (nil . more) in (append (%extra-mirrors extra)
+                                                                    (%extra-subtrees extra)
+                                                                    (%extra-turns extra))
+                                        append more))))
+          for hushes = (loop for (mirror . is) in askers
+                             append (%hushes all nil mirror (constantly nil) is))
+          when hushes
+            do (unless extra
+                 (setf extra (%make-extra 0 nil nil nil nil nil))
+                 (push (cons n extra) (%run-extras run)))
+               (loop for (handle . hush) in hushes
+                     for known = (cdr (assoc handle (%extra-secrets extra)))
+                     do (cond ((null known)
+                               (push (cons handle hush) (%extra-secrets extra)))
+                              ;; the stricter one stays
+                              ((not (eq (%hush-secrecy known) :inside))
+                               (setf (%hush-secrecy known) (%hush-secrecy hush))))))))
 
 (defun %forget-node-facts (run)
   "UI thread: retract the node facts that hold a string about a node that is secret

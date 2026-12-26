@@ -225,34 +225,128 @@ The cost is the ops, each with a walk up its parents (memoised per handle)."
       (when (%view-root view)
         (pushnew (cons (%view-mclass view) (%view-root view)) roots :test #'equal)))))
 
-(defun %secret-handles (ops &rest mirrors)
-  "The handles of the nodes that are secret in one of MIRRORS (the one before a
-commit and the one after it; NIL: nothing mounted) and whose value one of OPS, a
-:SET or a :CREATE, gives away."
-  (loop for (kind handle what value) in ops
-        when (and (case kind
-                    (:set (%secret-prop-p what value))
-                    (:create (loop for (prop . held) in value
-                                     thereis (%secret-prop-p prop held))))
-                  (cl:some (lambda (mirror)
-                             (%secrecy mirror (%mirror-node mirror handle)))
-                           mirrors))
-          collect handle))
+(defstruct (%hush (:constructor %make-hush (node secrecy was turned)))
+  "What the ops about a node must not tell a view. SECRECY: %SECRECY after the
+commit, or a stricter one since. WAS: it was secret before the commit. TURNED:
+the props whose value %TURN-OPS tells in place of the reconciler's :SETs."
+  node secrecy was turned)
 
-(defun %without-secrets (ops handles)
-  "OPS as a view may have them (0.12.0, #65): no value of a secret node, whoever
-typed it. HANDLES (%SECRET-HANDLES) names the nodes. In a :CREATE of one it is
-NIL; a :SET of it is left out, unless it clears the field. The backend's own
-display is not a view."
-  (loop for op in ops
+(defun %secrecy-asker (mirror)
+  "A function of a handle that answers %SECRECY of its node in MIRROR (NIL: nothing
+is mounted). It remembers what it asked, so the cost for many nodes is linear."
+  (let ((seen (make-hash-table)))
+    (labels ((marked-p (handle)
+               ;; is the node, or one above it, marked?
+               (multiple-value-bind (answer found) (gethash handle seen)
+                 (if found
+                     answer
+                     (setf (gethash handle seen)
+                           (let ((mnode (%mirror-node mirror handle)))
+                             (and mnode
+                                  (or (marked-p (mnode-parent mnode))
+                                      (and (%secret-mnode-p mnode) t)))))))))
+      (lambda (handle)
+        (let ((mnode (%mirror-node mirror handle)))
+          (cond ((null mnode) nil)
+                ((marked-p (mnode-parent mnode)) :inside)
+                ((marked-p handle) :own)))))))
+
+(defun %turned (ops old new was is)
+  "The handles of the nodes, mounted in OLD and in NEW, whose secrecy OPS changed,
+by a mark or a move at or above them. WAS and IS are the askers of the mirrors."
+  (let ((found '())
+        (done (make-hash-table)))
+    (labels ((visit (mnode)
+               (let ((handle (mnode-handle mnode)))
+                 (unless (gethash handle done)
+                   (setf (gethash handle done) t)
+                   (when (and (%mirror-node old handle)
+                              (not (eq (funcall was handle) (funcall is handle))))
+                     (push handle found))
+                   (mapc #'visit (mnode-children mnode))))))
+      (dolist (op ops (nreverse found))
+        (let ((handle (case (first op)
+                        (:set (and (eq (third op) :a11y) (second op)))
+                        (:insert (and (%moved-p old op) (third op))))))
+          (when handle
+            (let ((mnode (%mirror-node new handle)))
+              (when (and mnode (not (eq (funcall was handle) (funcall is handle))))
+                (visit mnode)))))))))
+
+(defun %withheld-p (hush prop value)
+  "Is VALUE of PROP what was in a field while it was secret? That is not told
+because the mark goes, only what comes after it."
+  (and (%hush-was hush)
+       (%field-p (%hush-node hush))
+       (%secret-prop-p prop value)))
+
+(defun %turn-ops (handles old new was is)
+  "The :SETs that take a view of the nodes HANDLES from what it was told of them in
+OLD to what it may be told in NEW: what became secret is cleared, and what is
+public again is told, but for what is %WITHHELD-P."
+  (loop for handle in handles
+        for before = (%mirror-node old handle)
+        for mnode = (%mirror-node new handle)
+        for hush = (%make-hush (mnode-node mnode) (funcall is handle) (funcall was handle) nil)
+        append (loop for (prop) in (mnode-props mnode)
+                     for value = (%current-prop new mnode prop)
+                     for told = (%view-told (%hush-secrecy hush) (mnode-node mnode) prop value)
+                     unless (or (equal told
+                                       (%view-told (%hush-was hush) (mnode-node before) prop
+                                                   (%current-prop old before prop)))
+                                (%withheld-p hush prop told))
+                       collect (list :set handle prop told))))
+
+(defun %hushes (ops old new was is &optional turned)
+  "((handle . %hush) ...) of the nodes OPS creates or sets that are secret in NEW, or
+were in OLD (NIL: the ops are a mount). TURNED: the handles %TURN-OPS tells of."
+  (let ((seen (make-hash-table))
+        (turned-p (make-hash-table)))
+    (dolist (handle turned)
+      (setf (gethash handle turned-p) t))
+    (loop for (kind handle) in ops
+          for new-p = (and (member kind '(:create :set))
+                           (not (gethash handle seen))
+                           (setf (gethash handle seen) t))
+          for before = (and new-p (funcall was handle))
+          for after = (and new-p (funcall is handle))
+          when (or before after)
+            collect (let ((mnode (or (%mirror-node new handle) (%mirror-node old handle))))
+                      (cons handle
+                            (%make-hush (mnode-node mnode)
+                                        (if (%mirror-node new handle) after before)
+                                        before
+                                        (and (gethash handle turned-p)
+                                             (mapcar #'car (mnode-props mnode)))))))))
+
+(defun %for-view (ops hushes &optional turns)
+  "OPS as a view may have them (0.12.0, #65; the whole rule since 0.14.0, #77):
+nothing of a secret node but what %VIEW-TOLD tells, whoever typed it. HUSHES
+(%HUSHES) names the nodes. A hidden prop is NIL in a :CREATE, and its :SET is left
+out; in TURNS (%TURN-OPS), which clear what a view has, it is NIL. The backend's
+own display is not a view."
+  (loop with table = (let ((table (make-hash-table)))
+                       (loop for (handle . hush) in hushes
+                             do (setf (gethash handle table) hush))
+                       table)
+        for op in ops
         for (kind handle what value) = op
-        for secret = (member handle handles)
-        unless (and (eq kind :set) secret (%secret-prop-p what value))
-          collect (if (and (eq kind :create) secret)
-                      (list :create handle what
-                            (loop for (prop . held) in value
-                                  collect (cons prop (if (%secret-prop-p prop held) nil held))))
-                      op)))
+        for hush = (and (member kind '(:create :set)) (gethash handle table))
+        append (flet ((told (prop value)
+                        (multiple-value-bind (told shown)
+                            (%view-told (%hush-secrecy hush) (%hush-node hush) prop value)
+                          (if (and shown (not (%withheld-p hush prop told)))
+                              (values told t)
+                              (values nil nil)))))
+                 (cond ((null hush) (list op))
+                       ((eq kind :create)
+                        (list (list :create handle what
+                                    (loop for (prop . held) in value
+                                          collect (cons prop (values (told prop held)))))))
+                       ((and (not turns) (member what (%hush-turned hush))) '())
+                       (t (multiple-value-bind (told shown) (told what value)
+                            (and (or shown turns)
+                                 (list (list :set handle what told)))))))))
 
 (defun %commit-extra (run skip ops old new parts echoes)
   "UI thread, from %NOTE-COMMIT: what the commit being made has beside the
@@ -266,47 +360,77 @@ per class mirror; ECHOES: the reported values owed."
                                       (cond ((null class) (%project ops old new root))
                                             (part (%project (second part) (third part)
                                                             (fourth part) root))))))
-        (mirrors (list* old new (loop for (nil nil class-old class-new) in parts
-                                      collect class-old
-                                      collect class-new))))
+        (reported (loop for (handle prop value) in echoes
+                        collect (list :set handle prop value)))
+        (secrets '())
+        (turns '()))
+    (loop for (class class-ops before after) in (cons (list nil ops old new) parts)
+          for was = (%secrecy-asker before)
+          for is = (%secrecy-asker after)
+          for turned = (%turned class-ops before after was is)
+          for shown = (loop for (use . more) in subtrees
+                            when (eq (car use) class)
+                              collect (cons use more))
+          do (setf secrets
+                   (append (%hushes (append class-ops
+                                            ;; the creates of nodes that come into a
+                                            ;; view's root
+                                            (loop for (nil . more) in shown append more)
+                                            reported)
+                                    before after was is turned)
+                           secrets))
+             (when turned
+               (push (cons (list class) (%turn-ops turned before after was is)) turns)
+               (loop for (use) in shown
+                     for root = (%mirror-lookup after (cdr use))
+                     when root
+                       do (push (cons use
+                                      (%turn-ops (remove-if-not
+                                                  (lambda (handle)
+                                                    (and (%under-p before handle
+                                                                   (mnode-handle root))
+                                                         (%under-p after handle
+                                                                   (mnode-handle root))))
+                                                  turned)
+                                                 before after was is))
+                                turns))))
     (%make-extra skip
                  (loop for (class class-ops) in parts
                        when class-ops
                          collect (cons class class-ops))
                  subtrees
                  echoes
-                 (append (%secret-handles ops old new)
-                         (loop for (nil class-ops class-old class-new) in parts
-                               append (%secret-handles class-ops class-old class-new))
-                         ;; the creates of nodes that come into a view's root
-                         (loop for (nil . shown) in subtrees
-                               append (apply #'%secret-handles shown mirrors))
-                         (apply #'%secret-handles
-                                (loop for (handle prop value) in echoes
-                                      collect (list :set handle prop value))
-                                mirrors)))))
+                 secrets
+                 turns)))
 
 (defun %view-frame-ops (run view ops extra)
   "UI thread: the ops VIEW is owed for one commit of RUN (fresh): OPS is the
 commit's log entry, EXTRA its %EXTRA or NIL. The reported values it is owed
-first, then the ops of its mirror, inside its root, without the secrets."
+first, then the ops of its mirror, inside its root, without the secrets, then
+what became secret or public."
   (declare (ignore run))
-  (let ((id (%view-id view)))
+  (let ((id (%view-id view))
+        (secrets (and extra (%extra-secrets extra))))
     (copy-tree
-     (%without-secrets
-      (append (and extra
-                   (loop for (handle prop value audience) in (%extra-echoes extra)
-                         when (member id audience :test #'equal)
-                           collect (list :set handle prop value)))
-              (cond ((%view-root view)
-                     (and extra
-                          (cdr (assoc (cons (%view-mclass view) (%view-root view))
-                                      (%extra-subtrees extra) :test #'equal))))
-                    ((%view-mclass view)
-                     (and extra (cdr (assoc (%view-mclass view) (%extra-mirrors extra)))))
-                    (extra (nthcdr (%extra-skip extra) ops))
-                    (t ops)))
-      (and extra (%extra-secrets extra))))))
+     (append
+      (%for-view
+       (append (and extra
+                    (loop for (handle prop value audience) in (%extra-echoes extra)
+                          when (member id audience :test #'equal)
+                            collect (list :set handle prop value)))
+               (cond ((%view-root view)
+                      (and extra
+                           (cdr (assoc (cons (%view-mclass view) (%view-root view))
+                                       (%extra-subtrees extra) :test #'equal))))
+                     ((%view-mclass view)
+                      (and extra (cdr (assoc (%view-mclass view) (%extra-mirrors extra)))))
+                     (extra (nthcdr (%extra-skip extra) ops))
+                     (t ops)))
+       secrets)
+      (and extra
+           (%for-view (cdr (assoc (cons (%view-mclass view) (%view-root view))
+                                  (%extra-turns extra) :test #'equal))
+                      secrets t))))))
 
 (defun %view-mount-ops (run view)
   "UI thread: the mount ops of what VIEW is shown now (fresh): its mirror, or
@@ -317,7 +441,8 @@ secrets."
                   (let ((root (%view-root-mnode run view)))
                     (and root (%mount-ops mirror root)))
                   (%mount-ops mirror))))
-    (copy-tree (%without-secrets ops (%secret-handles ops mirror)))))
+    (copy-tree (%for-view ops (%hushes ops nil mirror (constantly nil)
+                                       (%secrecy-asker mirror))))))
 
 (defun %view-resync (run view commit)
   "UI thread: what VIEW, which has COMMIT (or NIL: nothing), is owed to be at

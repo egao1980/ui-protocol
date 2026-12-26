@@ -156,3 +156,26 @@
   (check-ui-thread run 'ui-handle-key)
   ;; slice UV: a handle of any mirror of the run
   (%mirror-handle-key (%handle-mirror run handle) handle))
+
+(defun ui-node-secrecy (run handle)
+  "UI thread. Is the node mounted at HANDLE in RUN secret, for a backend that has to
+mask it? :OWN, it is marked :A11Y (:SECRET T) itself; :INSIDE, a node above it is;
+NIL, neither, or HANDLE is 0. A handle that is not mounted answers :INSIDE."
+  (check-ui-thread run 'ui-node-secrecy)
+  (if (eql handle 0)
+      nil
+      (let* ((mirror (%handle-mirror run handle))
+             (mnode (%mirror-node mirror handle)))
+        (if mnode (%secrecy mirror mnode) :inside))))
+
+(defun ui-told-prop (run handle prop value)
+  "UI thread. VALUE, of PROP of the node mounted at HANDLE in RUN, as an agent is told
+it in UI-TREE and UI-NODE-PROPS: VALUE, or :REDACTED. For BACKEND-CAPTURE, whose
+picture an agent reads."
+  (let ((secrecy (ui-node-secrecy run handle)))
+    (if secrecy
+        (%told secrecy
+               (let ((mnode (%mirror-node (%handle-mirror run handle) handle)))
+                 (and mnode (mnode-node mnode)))
+               prop value)
+        value)))

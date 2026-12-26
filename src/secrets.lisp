@@ -1,13 +1,14 @@
 (in-package #:ui-protocol)
 
-;;; What a secret node may tell (0.13.0, ui-protocol#71)
+;;; What a secret node may tell (0.13.0, ui-protocol#71; views since 0.14.0, #77)
 ;;;
 ;;; A node marked :A11Y (:SECRET T) is secret, and so is every node below it.
 ;;; Its text is for the program and for a display, for nobody else. This file is
 ;;; the one place that says what the others get: the agent's tree and its names,
 ;;; UI-NODE-PROPS and UI-NODE-STATE, UI-RUNS, the act log, conditions and
 ;;; explanations, and the facts views report about nodes. All of them ask %TOLD,
-;;; %TOLD-STATE or %TOLD-NAME.
+;;; %TOLD-STATE or %TOLD-NAME. An attached view, which may be on another machine,
+;;; is sent what %VIEW-TOLD tells (src/frames.lisp).
 ;;;
 ;;; The rule hides what it does not know. A prop is told as it is only when it is
 ;;; one of +OPEN-PROPS+ and its value holds no text; any other prop that has a
@@ -19,14 +20,13 @@
 ;;;
 ;;; Told on purpose: that the node is there, with its role, class, key path, run
 ;;; key and row index; its children; its actions; the states of +OPEN-PROPS+; and
-;;; whether a hidden prop holds something or nothing (NIL stays NIL). Keys are
-;;; public: never make one from a secret. No length and no count of a hidden
-;;; value is told.
+;;; whether a hidden prop holds something or nothing (NIL stays NIL), but for
+;;; +SWITCH-PROPS+, where nothing is an answer too. Keys are public: never make one
+;;; from a secret. No length and no count of a hidden value is told.
 
 (defparameter +open-props+
   '((:enabled . boolean) (:visible . boolean) (:busy . boolean)
     (:required . boolean) (:read-only . boolean)
-    (:checked . (member nil t :mixed)) (:initial-checked . (member nil t :mixed))
     (:open . boolean) (:initial-open . boolean)
     (:expanded . boolean) (:initial-expanded . boolean)
     (:modal . boolean) (:multiple . boolean) (:resizable . boolean)
@@ -40,6 +40,26 @@
   "The props a secret node tells, which say how it is built and used, each with
 the type of what it may say. A value of another type is hidden like any text.")
 
+(defparameter +switch-props+ '(:checked :initial-checked)
+  "The props that are a choice between two values: NIL says as much as T, so a
+secret node hides both (0.14.0).")
+
+(defparameter +secret-props+
+  '(:value :initial-value :text :checked :initial-checked
+    :selected :initial-selected :active :initial-active)
+  "What is typed into or chosen in a node: of a secret one a view's restoration
+record does not hold it, and what a view says it saw of it is not compared.")
+
+(defparameter +layout-props+
+  '((:gap . (member :none :s :m :l)) (:columns . (integer 1 24))
+    (:free . boolean) (:ordered . boolean)
+    (:dismiss . (member :any :request :none)) (:kind . (member :normal :check :radio)))
+  "The props a view needs to lay a secret node out, beside +OPEN-PROPS+.")
+
+(defparameter +field-words+ '(:options :placeholder :description :error :min :max :step)
+  "What a view is sent of a field marked itself, beside its caption: the program's
+own words, without which nobody could fill the field in.")
+
 (defun %non-empty (value)
   (and (stringp value) (plusp (length value)) value))
 
@@ -50,6 +70,13 @@ the type of what it may say. A value of another type is hidden like any text.")
   "Does a secret node tell VALUE of PROP?"
   (let ((entry (assoc prop +open-props+)))
     (and entry (typep value (cdr entry)))))
+
+(defun %secret-prop-p (prop value)
+  "Does VALUE, of PROP of a secret node, give away what was typed or chosen? NIL and
+the empty string do not, but for a switch: they clear a field."
+  (and (member prop +secret-props+)
+       (or (member prop +switch-props+)
+           (not (or (null value) (equal value ""))))))
 
 (defun %secrecy (mirror mnode)
   "Why MNODE of MIRROR is secret: :INSIDE, a node above it is marked; :OWN, only it
@@ -99,12 +126,42 @@ at KEY-PATH is not told?"
 (defun %told (secrecy node prop value)
   "VALUE, of PROP of NODE whose %SECRECY is SECRECY, as anyone but the program and
 a display is told it."
-  (cond ((or (null secrecy) (null value)) value)
+  (cond ((null secrecy) value)
+        ((member prop +switch-props+) :redacted)
+        ((null value) value)
         ((eq prop :a11y) (%told-a11y value))
         ((%open-p prop value) value)
         ((and (eq secrecy :own) (member prop '(:label :legend :name)) (%field-p node))
          value)
         (t :redacted)))
+
+(defun %view-a11y (secrecy a11y)
+  "The :A11Y plist of a secret node as a view is sent it. One below a mark carries
+the mark itself: the view may be of a subtree that does not show where it is."
+  (append (and (eq secrecy :inside) (list :secret t))
+          (loop for (key value) on (%told-a11y a11y) by #'cddr
+                unless (or (eq value :redacted)
+                           (and (eq secrecy :inside) (eq key :secret)))
+                  collect key and collect value)))
+
+(defun %view-told (secrecy node prop value)
+  "VALUE, of PROP of NODE whose %SECRECY is SECRECY, as an attached view is sent it
+-> (values it shown-p); not shown: NIL. The rule of %TOLD, with NIL for :REDACTED,
+and what a view needs to show the node and to send its events. A handler is T:
+its message is the program's."
+  (cond ((null secrecy) (values value t))
+        ((eq prop :a11y) (values (%view-a11y secrecy value) t))
+        ((member prop +switch-props+) (values nil nil))
+        ((or (null value) (equal value "")) (values value t))
+        ((eql 0 (search "ON-" (symbol-name prop))) (values t t))
+        ((or (%open-p prop value)
+             (let ((entry (assoc prop +layout-props+)))
+               (and entry (typep value (cdr entry))))
+             (and (eq secrecy :own) (%field-p node)
+                  (or (member prop '(:label :legend :name))
+                      (member prop +field-words+))))
+         (values value t))
+        (t (values nil nil))))
 
 (defun %told-state (secrecy node state)
   "STATE, a plist of NODE's state, as %TOLD tells each value."

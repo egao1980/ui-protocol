@@ -48,6 +48,16 @@
 ;;;   A backend that carries views calls UI-DELIVER for their events and
 ;;;   UI-RESYNC for what they need (src/views.lisp), on the UI thread; the
 ;;;   run's commit number is already the new one in BACKEND-COMMIT.
+;;; - Secrets (0.14.0): the ops give the backend's own display every value, so
+;;;   the backend masks them. (UI-NODE-SECRECY run handle), on the UI thread,
+;;;   inside an op too, answers :OWN, :INSIDE or NIL. A node below a mark is
+;;;   as secret as the marked one and has no mark of its own, so do not read
+;;;   :A11Y. No op tells the nodes below: a :SET of :A11Y on a container, and
+;;;   the :INSERT of a node that was mounted elsewhere, concern every node
+;;;   below. Ask again for those at BACKEND-COMMIT, or whenever you draw.
+;;;   On a person's own screen marks stand for the text; what BACKEND-CAPTURE
+;;;   returns is read by agents, so it hides what UI-TREE hides: names,
+;;;   options and the length too (UI-TOLD-PROP run handle prop value).
 
 (defclass ui-backend () ()
   (:documentation "Where a ui-protocol run shows its tree: a toolkit, a webview, a recorder."))
