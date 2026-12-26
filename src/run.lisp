@@ -743,7 +743,8 @@ class, or the class of another mirror) -> the tree."
         (model (%run-model run)))
     (handler-bind ((error (lambda (c)
                             (unless (typep c 'ui-view-error)
-                              (error 'ui-view-error :program program :model model :cause c)))))
+                              (error 'ui-view-error :program program :model model :cause c
+                                                    :secret (%secret-mounted-p run))))))
       (ui-view-as program model class))))
 
 ;;; ---- Unsupported nodes ----

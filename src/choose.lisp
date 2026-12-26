@@ -400,57 +400,94 @@ one; else the cost is the nodes that have facts."
       (%base-update run nil gone))
     (%node-fact-keys gone)))
 
+(defun %forget-acts (run)
+  "UI thread: hide the payloads in the act log that hold the text of a node that is
+secret now."
+  (let ((mirror (%run-mirror run)))
+    (flet ((secret-p (mnode) (%secrecy mirror mnode)))
+      (bt:with-lock-held ((%run-lock run))
+        (setf (%run-act-log run)
+              (loop for (subjects . record) in (%run-act-log run)
+                    for mnode = (%mirror-lookup mirror (getf record :path))
+                    collect (cons subjects
+                                  (if (and (getf record :payload)
+                                           (or (loop for handle in subjects
+                                                       thereis (secret-p (%mirror-node
+                                                                          mirror handle)))
+                                               ;; a form built again
+                                               (and mnode
+                                                    (eq :submit (getf record :action))
+                                                    (cl:some #'secret-p
+                                                             (%subtree-mnodes mnode)))))
+                                      (%without-payload record)
+                                      (%told-act mirror record)))))))))
+
+(defun %forget-kept-commits (run)
+  "UI thread: note in each kept commit the nodes that are secret now, so that
+%VIEW-FRAME-OPS leaves out what they held then."
+  (let ((mirrors (%all-mirrors run)))
+    (loop for (n . ops) in (%run-commit-log run)
+          for kept = (assoc n (%run-extras run))
+          for extra = (cdr kept)
+          for handles = (append
+                         (apply #'%secret-handles ops mirrors)
+                         (and extra
+                              (loop for (nil . more) in (append (%extra-mirrors extra)
+                                                                (%extra-subtrees extra))
+                                    append (apply #'%secret-handles more mirrors))))
+          when handles
+            do (if extra
+                   (setf (%extra-secrets extra)
+                         (union handles (%extra-secrets extra)))
+                   (push (cons n (%make-extra 0 nil nil nil handles)) (%run-extras run))))))
+
+(defun %forget-node-facts (run)
+  "UI thread: retract the node facts that hold a string about a node that is secret
+now -> their keys."
+  (let ((gone '()))
+    (loop for id being the hash-keys of (%run-node-facts run) using (hash-value subjects)
+          for view = (%find-view run id)
+          for mirror = (if view (%view-mirror run view) (%run-mirror run))
+          do (loop for handle being the hash-keys of subjects using (hash-value subject)
+                   when (%secrecy mirror (%mirror-node mirror handle))
+                     do (destructuring-bind (string &rest values) (rest subject)
+                          (setf (cddr subject)
+                                (loop for entry in values
+                                      if (stringp (cdr entry))
+                                        do (push (list :node-fact id string (car entry)
+                                                       (cdr entry))
+                                                 gone)
+                                      else
+                                        collect entry)))))
+    (when gone
+      (%base-update run nil gone))
+    (%node-fact-keys gone)))
+
 (defun %forget-secrets (run commits)
   "UI thread, from %COMMIT-TREE: a commit is in RUN's mirrors; COMMITS is (old .
-ops) per mirror. When one of its ops may have made a node secret, forget the text
-kept from when it was public: the payloads in the act log, the current values in
-explained refusals (all of them: they do not say whose they are) and the node
-facts that hold a string -> the keys of those, for %REVALIDATE."
-  (let ((gone '()))
-    (when (loop for (old . ops) in commits
-                  thereis (loop for op in ops
-                                  thereis (case (first op)
-                                            (:set (and (eq (third op) :a11y)
-                                                       (getf (fourth op) :secret)))
-                                            (:create (getf (cdr (assoc :a11y (fourth op)))
-                                                           :secret))
-                                            (:insert (%moved-p old op)))))
-      (let ((mirror (%run-mirror run)))
-        (bt:with-lock-held ((%run-lock run))
-          (setf (%run-act-log run)
-                (loop for record in (%run-act-log run)
-                      for mnode = (%mirror-lookup mirror (getf record :path))
-                      collect (if (and (getf record :payload)
-                                       (case (getf record :action)
-                                         ;; it does not say what was dragged
-                                         (:drop t)
-                                         (:submit (and mnode
-                                                       (cl:some (lambda (m) (%secrecy mirror m))
-                                                                (%subtree-mnodes mnode))))))
-                                  (%without-payload record)
-                                  (%told-act mirror record))))))
-      (dolist (view (%run-views run))
-        (loop for entry being the hash-values of (%view-explanations view)
-              when (getf (car entry) :current)
-                do (setf (car entry) (copy-list (car entry))
-                         (getf (car entry) :current) :redacted)))
-      (loop for id being the hash-keys of (%run-node-facts run) using (hash-value subjects)
-            for view = (%find-view run id)
-            for mirror = (if view (%view-mirror run view) (%run-mirror run))
-            do (loop for handle being the hash-keys of subjects using (hash-value subject)
-                     when (%secrecy mirror (%mirror-node mirror handle))
-                       do (destructuring-bind (string &rest values) (rest subject)
-                            (setf (cddr subject)
-                                  (loop for entry in values
-                                        if (stringp (cdr entry))
-                                          do (push (list :node-fact id string (car entry)
-                                                         (cdr entry))
-                                                   gone)
-                                        else
-                                          collect entry)))))
-      (when gone
-        (%base-update run nil gone)))
-    (%node-fact-keys gone)))
+ops) per mirror. When one of its ops may have made a node secret, forget what was
+kept from when it was public: payloads in the act log, values in the commits a
+view may still ask for, the current values in explained refusals (all of them:
+they do not say whose they are), and the node facts that hold a string -> the
+keys of those, for %REVALIDATE."
+  (when (loop for (old . ops) in commits
+                thereis (loop for op in ops
+                                thereis (case (first op)
+                                          (:set (and (eq (third op) :a11y)
+                                                     (getf (fourth op) :secret)))
+                                          (:create (loop for mirror in (%all-mirrors run)
+                                                           thereis (%secret-mnode-p
+                                                                    (%mirror-node
+                                                                     mirror (second op)))))
+                                          (:insert (%moved-p old op)))))
+    (%forget-acts run)
+    (%forget-kept-commits run)
+    (dolist (view (%run-views run))
+      (loop for entry being the hash-values of (%view-explanations view)
+            when (getf (car entry) :current)
+              do (setf (car entry) (copy-list (car entry))
+                       (getf (car entry) :current) :redacted)))
+    (%forget-node-facts run)))
 
 (defun ui-set-node-fact (run view key-path name value)
   "UI thread. VIEW (a view id of RUN, or :DISPLAY, the backend's own display)

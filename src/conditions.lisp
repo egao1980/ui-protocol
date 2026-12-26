@@ -76,10 +76,16 @@
 (define-condition ui-view-error (ui-error)
   ((program :initarg :program :initform nil :reader ui-error-program)
    (model :initarg :model :initform nil :reader ui-error-model)
-   (cause :initarg :cause :initform nil :reader ui-error-cause))
+   (cause :initarg :cause :initform nil :reader ui-error-cause)
+   ;; true: the run shows a secret node, and the report names CAUSE by its type
+   (secret :initarg :secret :initform nil :reader %view-error-secret-p))
   (:report (lambda (c s)
-             (format s "ui-protocol: UI-VIEW of ~S failed: ~A"
-                     (ui-error-program c) (ui-error-cause c)))))
+             (format s "ui-protocol: UI-VIEW of ~S failed: ~:[~A~;~S (its text is left out: the run shows a secret)~]"
+                     (ui-error-program c)
+                     (%view-error-secret-p c)
+                     (if (%view-error-secret-p c)
+                         (type-of (ui-error-cause c))
+                         (ui-error-cause c))))))
 
 (define-condition ui-backend-error (ui-error)
   ((backend :initarg :backend :initform nil :reader ui-error-backend)
