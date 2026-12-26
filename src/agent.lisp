@@ -541,7 +541,11 @@ prop the current one."
                                  :test #'equal))))
           (multiple-value-bind (key value tail) (get-properties state (list prop))
             (declare (ignore key))
-            (if tail (%unsealed value) (cdr initial))))
+            ;; a sealed value was typed in a secret node; the one at this
+            ;; key path now may be another, so it stays a secret
+            (cond ((null tail) (cdr initial))
+                  ((%sealed-p value) :redacted)
+                  (t value))))
         (%current-prop mirror mnode prop))))
 
 (defun %tree-line (mirror mnode)
@@ -1036,9 +1040,18 @@ the position and the key."
           ((not (member action (%actions-now mirror mnode nil)))
            :no-handler))))
 
+(defun %act-subjects (mirror mnode action value)
+  "The handles of the nodes whose text the payload of ACTION on MNODE holds."
+  (let ((source (and (eq action :drop) (%drag-source mirror value))))
+    (append (and source (list (mnode-handle source)))
+            (if (eq action :submit)
+                (mapcar #'mnode-handle (%subtree-mnodes mnode))
+                (list (mnode-handle mnode))))))
+
 (defun %act-facts (run key-path action value)
-  "UI thread, step 1 -> (reason role shown-payload collection). COLLECTION: for
-the reason :outside-window, the key path of the collection to ask a range of."
+  "UI thread, step 1 -> (reason role shown-payload collection subjects).
+COLLECTION: for the reason :outside-window, the key path of the collection to ask
+a range of. SUBJECTS: %ACT-SUBJECTS."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (if mnode
@@ -1046,13 +1059,15 @@ the reason :outside-window, the key path of the collection to ask a range of."
                     (%act-source-reason mirror action value))
                 (node-role (mnode-node mnode))
                 (%payload mirror mnode action value :shown t)
-                nil)
+                nil
+                (%act-subjects mirror mnode action value))
           (let ((collection (%window-over mirror key-path)))
             (list (if collection :outside-window :missing)
                   nil
                   (cond ((eq action :range) (copy-list value))
                         ((member action +valued-actions+) (list value)))
-                  collection))))))
+                  collection
+                  nil))))))
 
 (defun %act-judge (run mnode action payload base agent &optional source)
   "UI thread: the event rules on an agent action that names what it read. BASE:
@@ -1134,10 +1149,11 @@ node's key path, when it has an :ON-OPEN."
                                (push box (%run-waiters run)))))))
                   nil)))))))
 
-(defun %note-act (run agent action key-path shown became commit)
+(defun %note-act (run agent action key-path shown subjects became commit)
   "Slice UT, any thread: the record of one log line of UI-ACT, for UI-ACT-LOG.
 BECAME: :PERFORMED (COMMIT: the commit the call returns, or NIL), or the reason
-of the refusal. SHOWN: the payload as the log shows it."
+of the refusal. SHOWN: the payload as the log shows it. The log keeps (SUBJECTS .
+record): when one of those nodes becomes secret, the payload is forgotten."
   (let ((history (%run-act-history run)))
     (when (plusp history)
       (let ((record (list* :agent agent :action action :path (copy-list key-path)
@@ -1146,7 +1162,7 @@ of the refusal. SHOWN: the payload as the log shows it."
                                (list* :outcome :performed (and commit (list :commit commit)))
                                (list :outcome :refused :reason became)))))
         (bt:with-lock-held ((%run-lock run))
-          (let ((log (cons record (%run-act-log run))))
+          (let ((log (acons subjects record (%run-act-log run))))
             (setf (%run-act-log run)
                   (if (> (length log) history) (subseq log 0 history) log))))))))
 
@@ -1167,7 +1183,7 @@ rules refused it (their reason), when UI-STALE-CHANGE was not answered or was
 answered with USE-CURRENT (:stale), and the reason the action ended with
 after REBASE or FORCE."
   (check-type key-path list)
-  (destructuring-bind (reason role shown collection)
+  (destructuring-bind (reason role shown collection subjects)
       (%on-ui-thread run (lambda () (%act-facts run key-path action value)))
     (when reason
       (%not-actionable run action key-path reason :payload shown :collection collection))
@@ -1178,7 +1194,7 @@ after REBASE or FORCE."
           ;; (the node stopped being actionable: one of the call's own checks)
           (became :performed))
       (unless (%granted-p run action key-path shown decision)
-        (%note-act run agent action key-path shown :denied nil)
+        (%note-act run agent action key-path shown subjects :denied nil)
         (stack-log:log-record :warn "UI-PROTOCOL" "ui-act refused"
                               (append fields (list :reason :denied)))
         (%not-actionable run action key-path :denied :payload shown :decision decision))
@@ -1246,7 +1262,7 @@ after REBASE or FORCE."
                                                    :payload shown :decision decision)))
                               (setf forced :last-wins))))))))
           (when became
-            (%note-act run agent action key-path shown became commit))
+            (%note-act run agent action key-path shown subjects became commit))
           (cond ((eq became :performed)
                  (stack-log:log-record :info "UI-PROTOCOL" "ui-act" fields))
                 (became
@@ -1295,7 +1311,7 @@ UI-RUN-ACT-HISTORY of them."
   (let ((run (%designated-run run)))
     (%check-read run nil)
     (let ((mirror (%run-mirror run)))
-      (copy-tree (mapcar (lambda (record) (%told-act mirror record))
+      (copy-tree (mapcar (lambda (entry) (%told-act mirror (cdr entry)))
                          (reverse (bt:with-lock-held ((%run-lock run))
                                     (%run-act-log run))))))))
 

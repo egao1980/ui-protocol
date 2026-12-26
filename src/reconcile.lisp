@@ -198,8 +198,12 @@ one is src/secrets.lisp.")
   (cdr (assoc :a11y (mnode-props mnode))))
 
 (defun %secret-mnode-p (mnode)
-  "Is MNODE (or NIL) a node marked :A11Y (:SECRET T)?"
-  (and mnode (getf (%mnode-a11y mnode) :secret)))
+  "Is MNODE (or NIL) a node marked :A11Y (:SECRET T)? A class of another system
+may leave :A11Y out of its NODE-PROPS: then the node itself says it."
+  (and mnode
+       (or (getf (%mnode-a11y mnode) :secret)
+           (let ((node (mnode-node mnode)))
+             (and (typep node 'ui-node) (getf (node-a11y node) :secret))))))
 
 (defun %secret-prop-p (prop value)
   "Does VALUE, of PROP of a secret node, give something away? NIL and the empty

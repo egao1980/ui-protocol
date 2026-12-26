@@ -454,3 +454,117 @@ acting on it."
       (ui-act '("w" "f" "p") :change :value (format nil "~A more" +secret+) :run ui)
       (ok (not (leak-p (local-transport-take early))))
       (ok (not (leak-p (multiple-value-list (ui-resync ui nil :view "early"))))))))
+
+;;; ---- 0.13.1: what a review of 0.13.0 found ----
+
+(defun stepped-program (view &optional (update (lambda (model message)
+                                                 (if (consp message) model message))))
+  "The model is the last message sent; VIEW makes the children of the window."
+  (make-program :model nil :update update
+                :view (lambda (model) (window (funcall view model) :key "w"))))
+
+(deftest a-view-that-comes-back-to-a-secret
+  (flet ((resync (view &rest steps)
+           (with-agent-run (ui (stepped-program view))
+             (let ((id (headless-view-id (make-headless-view ui)))
+                   (commit (ui-run-commit ui)))
+               (dolist (step steps)
+                 (send-step ui step))
+               (multiple-value-list (ui-resync ui commit :view id)))))
+         (field (value mark)
+           (text-input "f" :label "F" :value value :key (run-key "f") :a11y mark)))
+    (let ((marked (lambda (step)
+                    (and (not (eq step :gone))
+                         (field (and step +secret+) (and (eq step :marked) '(:secret t)))))))
+      (ok (leak-p (resync marked :set)) "public")
+      (ok (not (leak-p (resync marked :set :marked))) "marked since")
+      (ok (not (leak-p (resync marked :set :marked :gone))) "marked, and gone"))
+    (ok (not (leak-p (resync (lambda (step)
+                               (let ((field (field (and step +secret+) nil)))
+                                 (list (stack (and (not (eq step :moved)) field) :key "open")
+                                       (stack (and (eq step :moved) field) :key "vault"
+                                                                           :a11y '(:secret t)))))
+                             :set :moved)))
+        "moved into a secret container")))
+
+(deftest a-view-owned-secret-stays-one
+  ;; the display's record is kept by key path; the node there may be another
+  (with-agent-run (ui (stepped-program
+                       (lambda (step)
+                         (case step
+                           (:note (textarea "note" :label "Note" :initial-value "" :key "f"))
+                           (t (text-input "pin" :label "PIN" :initial-value "" :key "f"
+                                                :a11y '(:secret t)))))))
+    (ui-fire ui '("w" "f") :change +secret+)
+    (ui-step ui)
+    (send-step ui :note)
+    (ok (not (leak-p (ui-tree :run ui))))
+    (ok (equal '(:value :redacted) (ui-node-state '("w" "f") :run ui)))
+    (ui-fire ui '("w" "f") :change "a note")
+    (ui-step ui)
+    (ok (equal '(:value "a note") (ui-node-state '("w" "f") :run ui)))))
+
+(deftest an-act-on-a-node-that-moved-to-a-secret-place
+  (let ((field (text-input "f" :label "F" :value +secret+ :on-change '(:f)
+                               :key (run-key "f"))))
+    (flet ((view (step)
+             (list (if (eq step :moved)
+                       (text "gone" :key "open")
+                       (form field :key "open" :on-submit '(:submit)))
+                   (stack (and (eq step :moved) field) :key "vault" :a11y '(:secret t)))))
+      (with-agent-run (ui (stepped-program #'view))
+        (ui-act (ui-run-key-path "f" :run ui) :change :value +secret+ :run ui)
+        (ui-act '("w" "open") :submit :run ui)
+        (ok (leak-p (ui-act-log :run ui)) "public still")
+        (send-step ui :moved)
+        (ok (= 2 (length (ui-act-log :run ui))))
+        (ok (not (leak-p (ui-act-log :run ui))))))))
+
+(defclass forgetful-node (vault-node)
+  ((below :initarg :below :initform nil :reader node-children)))
+(defmethod node-props ((node forgetful-node))
+  (list (cons :balance (vault-node-held node)) (cons :enabled t) (cons :visible t)))
+
+(deftest the-mark-of-a-class-that-does-not-tell-it
+  (with-agent-run (ui (secret-run-view (make-instance 'forgetful-node
+                                                      :key "n" :held +secret+
+                                                      :a11y '(:secret t)
+                                                      :below (list (text +secret+ :key "t")))))
+    (ok (not (leak-p (agent-roads ui '("w" "n")))))
+    (ok (not (leak-p (agent-roads ui '("w" "n" "t")))))))
+
+(defclass coded-node (ui-node) ())
+(defmethod node-props ((node coded-node))
+  (list (cons :mode :hunter2) (cons :level 4711) (cons :gap (list 104 117 110))
+        (cons :kind :hunter2) (cons :checked :hunter2) (cons :enabled t) (cons :visible t)
+        (cons :a11y (node-a11y node))))
+
+(deftest an-open-prop-tells-only-what-it-is-for
+  (with-agent-run (ui (secret-run-view
+                       (make-instance 'coded-node
+                                      :key "n"
+                                      :a11y '(:secret t :what :hunter2 :pin 4711))))
+    (let ((props (ui-node-props '("w" "n") :run ui)))
+      (ok (not (leak-p props)))
+      (ok (not (search "4711" (prin1-to-string props))))
+      (ok (eq :redacted (getf props :gap))))))
+
+(deftest a-view-error-beside-a-secret
+  (flet ((report (mark)
+           (with-agent-run (ui (stepped-program
+                                (lambda (step)
+                                  (when (stringp step)
+                                    (error "cannot show ~S" step))
+                                  (badge "x" :key "b" :a11y mark))))
+             (handler-case (progn (send-step ui +secret+) "")
+               (ui-view-error (condition) (princ-to-string condition))))))
+    (ok (leak-p (report nil)) "no secret on the screen: the program's text")
+    (ok (not (leak-p (report '(:secret t)))))
+    (ok (search "SIMPLE-ERROR" (report '(:secret t))) "the cause by its type")))
+
+(deftest what-an-agent-saw-of-an-open-prop
+  (with-agent-run (ui (secret-run-view
+                       (checkbox "c" :label "C" :checked t :on-change :c :key "c"
+                                     :a11y '(:secret t))))
+    (ok (ui-act '("w" "c") :change :value nil :saw t :run ui) "it read :CHECKED T")
+    (ok (signals (ui-act '("w" "c") :change :value t :saw nil :run ui) 'ui-stale-change))))

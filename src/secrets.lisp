@@ -24,20 +24,32 @@
 ;;; value is told.
 
 (defparameter +open-props+
-  '(:enabled :visible :busy :required :read-only :checked :initial-checked
-    :open :initial-open :expanded :initial-expanded :modal :multiple :resizable
-    :selection-mode :kind :mode :level :direction :orientation :gap :dismiss
-    :total :offset :indices)
-  "The props a secret node tells: they say how it is built and used. A value with
-a text in it is hidden all the same (%TEXTLESS-P).")
+  '((:enabled . boolean) (:visible . boolean) (:busy . boolean)
+    (:required . boolean) (:read-only . boolean)
+    (:checked . (member nil t :mixed)) (:initial-checked . (member nil t :mixed))
+    (:open . boolean) (:initial-open . boolean)
+    (:expanded . boolean) (:initial-expanded . boolean)
+    (:modal . boolean) (:multiple . boolean) (:resizable . boolean)
+    (:selection-mode . (member :none :single :multiple))
+    (:mode . (member :open :save :directory))
+    (:direction . (member :vertical :horizontal :both))
+    (:orientation . (member :vertical :horizontal))
+    (:level . (integer 1 6))
+    (:total . unsigned-byte) (:offset . unsigned-byte)
+    (:indices . (satisfies %indices-p)))
+  "The props a secret node tells, which say how it is built and used, each with
+the type of what it may say. A value of another type is hidden like any text.")
 
 (defun %non-empty (value)
   (and (stringp value) (plusp (length value)) value))
 
-(defun %textless-p (value)
-  "Can VALUE hold no text: NIL, T, a keyword, a real or a list of integers?"
-  (or (typep value '(or boolean keyword real))
-      (and (%proper-list-p value) (cl:every #'integerp value))))
+(defun %indices-p (value)
+  (and (%proper-list-p value) (cl:every (lambda (i) (typep i 'unsigned-byte)) value)))
+
+(defun %open-p (prop value)
+  "Does a secret node tell VALUE of PROP?"
+  (let ((entry (assoc prop +open-props+)))
+    (and entry (typep value (cdr entry)))))
 
 (defun %secrecy (mirror mnode)
   "Why MNODE of MIRROR is secret: :INSIDE, a node above it is marked; :OWN, only it
@@ -73,17 +85,23 @@ at KEY-PATH is not told?"
                 (combobox (slot-value node 'label)))))
 
 (defun %told-a11y (a11y)
-  "The :A11Y plist of a secret node: the :LABEL, and no other text."
+  "The :A11Y plist of a secret node: the :LABEL and the flags, and no other text."
   (loop for (key value) on a11y by #'cddr
         collect key
-        collect (if (or (eq key :label) (%textless-p value)) value :redacted)))
+        collect (if (or (null value)
+                        (case key
+                          (:label t)
+                          ((:secret :merge :hidden) (eq value t))
+                          (:live (member value '(:polite :assertive)))))
+                    value
+                    :redacted)))
 
 (defun %told (secrecy node prop value)
   "VALUE, of PROP of NODE whose %SECRECY is SECRECY, as anyone but the program and
 a display is told it."
   (cond ((or (null secrecy) (null value)) value)
         ((eq prop :a11y) (%told-a11y value))
-        ((and (member prop +open-props+) (%textless-p value)) value)
+        ((%open-p prop value) value)
         ((and (eq secrecy :own) (member prop '(:label :legend :name)) (%field-p node))
          value)
         (t :redacted)))
@@ -114,6 +132,19 @@ has become secret since."
   (if (and (getf record :payload) (%secret-path-p mirror (getf record :path)))
       (%without-payload record)
       record))
+
+(defun %all-mirrors (run)
+  "UI thread: every mirror of RUN."
+  (cons (%run-mirror run)
+        (loop for (class) in (%run-class-mirrors run)
+              collect (%mirror-of run class))))
+
+(defun %secret-mounted-p (run)
+  "UI thread: is a secret node mounted in RUN?"
+  (loop for mirror in (%all-mirrors run)
+          thereis (and mirror
+                       (loop for mnode being the hash-values of (mirror-index mirror)
+                               thereis (%secret-mnode-p mnode)))))
 
 (defun %without-payload (record)
   (let ((record (copy-list record)))
