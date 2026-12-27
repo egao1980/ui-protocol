@@ -233,6 +233,11 @@ rows of a LISTBOX, COMBOBOX, TREE or TREE-ITEM are of their row class (reason
 :row), which the constructors check for every row but a resolved CHOOSE."
   (unless (%node-p node)
     (error 'ui-tree-error :node node :reason :node))
+  ;; ui-protocol#86: only MAKE-INSTANCE gets there; the condition prints the class alone
+  (when (and (typep node 'alert)
+             (not (let ((buttons (alert-buttons node)))
+                    (and (%proper-list-p buttons) (cl:every #'consp buttons)))))
+    (error 'ui-tree-error :node node :reason :buttons))
   (flet ((bad () (error 'ui-tree-error :node node :reason :placement)))
     (cond ((eq parent :app)
            (unless (typep node '(or window tray)) (bad)))

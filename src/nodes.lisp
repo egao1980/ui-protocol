@@ -1291,14 +1291,22 @@ string, or its PRINC text."
 
 (defparameter +alert-kinds+ '(:info :warning :error :question))
 
+(defun %buttons-p (object)
+  "Is OBJECT the :BUTTONS of an alert, ((label . handler) ...)?"
+  (and (%proper-list-p object)
+       (cl:every (lambda (button) (and (consp button) (stringp (car button)))) object)))
+
 (defun alert (text &key key title (kind :info) buttons on-close (enabled t) (visible t) a11y
                      tooltip context-menu busy drag on-drop)
   (unless (stringp text) (%tree-error text :label))
   (%check-label title)
   (unless (member kind +alert-kinds+) (%tree-error kind :kind))
-  (unless (and (%proper-list-p buttons)
-               (cl:every (lambda (b) (and (consp b) (stringp (car b)))) buttons))
-    (%tree-error buttons :buttons))
+  (unless (%buttons-p buttons)
+    ;; ui-protocol#86: the condition of a secret alert does not hold them
+    (%tree-error (if (getf (and (%proper-list-p a11y) (evenp (length a11y)) a11y) :secret)
+                     :redacted
+                     buttons)
+                 :buttons))
   (dolist (b buttons) (%check-handler (cdr b)))
   (%check-handlers on-close)
   (%check-a11y a11y)
