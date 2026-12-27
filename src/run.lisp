@@ -426,9 +426,27 @@ NIL for a class that has none."
       (let ((entry (cdr (assoc class (%run-class-mirrors run)))))
         (and entry (%class-mirror-mirror entry)))
       (%run-mirror run)))
+(defmethod print-object ((run ui-run) stream)
+  ;; also of an instance whose making failed
+  (print-unreadable-object (run stream :type t)
+    (when (slot-boundp run 'name)
+      (format stream "~S ~(~A~)" (ui-run-name run) (%run-state-told run)))))
+
 
 (defun (setf %mirror-of) (mirror run class)
   (if class
+(defun %thread-ended-p (run)
+  "Any thread: is RUN live with nobody to drive it, its UI thread having ended
+(ui-protocol#17)?"
+  (and (%run-live-p run)
+       (let ((thread (%run-ui-thread run)))
+         (and thread (not (bt:thread-alive-p thread))))))
+
+(defun %run-state-told (run)
+  "Any thread: RUN's state as it is told, :THREAD-ENDED for a live run whose UI thread
+has ended."
+  (if (%thread-ended-p run) :thread-ended (%run-state run)))
+
       (setf (%class-mirror-mirror (cdr (assoc class (%run-class-mirrors run)))) mirror)
       (setf (%run-mirror run) mirror)))
 
@@ -615,10 +633,25 @@ has: UI-ERROR with the restart USE-VALUE (another name, checked again)."
       (setf (%box-values box) values (%box-condition box) condition (%box-done box) t)
       (bt:condition-notify (%box-cv box)))))
 
-(defun %box-wait (box)
-  (bt:with-lock-held ((%box-lock box))
-    (loop until (%box-done box)
-          do (bt:condition-wait (%box-cv box) (%box-lock box))))
+(defparameter +thread-check-seconds+ 1/4
+  "How often a wait for the UI thread looks whether that thread still runs. An answer
+wakes the wait at once.")
+
+(defun %box-wait (box run operation)
+  "Wait for BOX, which RUN's UI thread is to finish -> its values, or its condition
+signalled here. When that thread ends first: UI-DEAD-THREAD for OPERATION. The restart
+ADOPT-RUN runs what is queued on this thread, BOX's call too; left without it, BOX is
+given up, and its call will not run later behind the caller's back."
+  (loop until (%box-wait-seconds box +thread-check-seconds+)
+        do (when (and (%thread-ended-p run) (not (%box-done box)))
+             (let ((adopted nil))
+               (unwind-protect (progn (%adopt-or-fail run operation)
+                                 (setf adopted t))
+                 (unless adopted
+                   (bt:with-lock-held ((%run-lock run))
+                     (setf (%run-waiters run) (remove box (%run-waiters run))))
+                   (%box-finish box nil nil))))
+             (%run-step run operation)))
   (if (%box-condition box)
       (error (%box-condition box))
       (values-list (%box-values box))))
@@ -1028,6 +1061,13 @@ with :COMMIT N."
       (when (%watch-active watch)
         (setf (%watch-active watch) nil
               (%hub-watches hub) (remove watch (%hub-watches hub)))
+(defmethod print-object ((hub %hub) stream)
+  (print-unreadable-object (hub stream :type t :identity t)))
+
+(defmethod print-object ((watch %watch) stream)
+  "The token of UI-WATCH. Its slots lead back to it (#17)."
+  (print-unreadable-object (watch stream :type t :identity t)))
+
         t))))
 
 (defun %call-watch (watch plist commit)
@@ -1540,18 +1580,18 @@ is to hear the first one. No BACKEND-QUIT: the loop has already exited."
              (error 'ui-error :message "UI-CALL :WAIT T after the run ended"))
            (backend-call (ui-run-backend run)
                          (lambda ()
-                           (bt:with-lock-held ((%run-lock run))
-                             (setf (%run-waiters run) (remove box (%run-waiters run))))
-                           ;; capture and transfer: the caller signals it again
-                           (multiple-value-bind (values condition)
-                               (handler-case (values (multiple-value-list (funcall function)) nil)
-                                 (error (c) (values nil c)))
-                             (%box-finish box values condition))))
-           (%box-wait box)))))
+                           (unless (%box-done box)
+                             (%run-boxed run box function))))
+           (%box-wait box run 'ui-call)))))
 
 (defun ui-stop (&optional (run *ui*))
   (%check-run run 'ui-stop)
-  (ui-call (lambda () (%quit run)) :run run)
+  (cond ((not (%thread-ended-p run))
+         (ui-call (lambda () (%quit run)) :run run))
+        ;; nobody would take the call (ui-protocol#17)
+        ((backend-adoptable-p (ui-run-backend run))
+         (%quit (ui-adopt-run run)))
+        (t (%run-end run :aborted)))
   nil)
 
 (defun ui-model (&optional (run *ui*))
@@ -1565,8 +1605,54 @@ is to hear the first one. No BACKEND-QUIT: the loop has already exited."
   (let ((e (%mirror-lookup (%run-mirror run) key-path)))
     (and e (mnode-handle e))))
 
+(defun ui-adopt-run (run)
+  (%check-run run 'ui-adopt-run)
+  (unless (%ui-thread-p run)
+    (let ((refused
+            (if (not (backend-adoptable-p (ui-run-backend run)))
+                "its backend cannot go on with another UI thread"
+                ;; the check and the change are one step: of two threads one gets it
+                (bt:with-lock-held ((%run-lock run))
+                  (cond ((not (%run-live-p run)) "it is not live")
+                        ((not (%thread-ended-p run)) "its UI thread still runs")
+                        (t (setf (%run-ui-thread run) (bt:current-thread))
+                           nil))))))
+      (when refused
+        (error 'ui-error :message (format nil "UI-ADOPT-RUN of the run ~S: ~A"
+                                          (ui-run-name run) refused)))))
+  run)
+
+(defun %adopt-or-fail (run operation)
+  "Any thread: RUN's UI thread has ended. Signal it for OPERATION; return when the
+restart ADOPT-RUN made this thread the UI thread."
+  (restart-case (error 'ui-dead-thread :run run :operation operation
+                                       :thread (%run-ui-thread run))
+    (adopt-run ()
+      :report "Go on with the run on this thread."
+      :test (lambda (condition)
+              (declare (ignore condition))
+              (backend-adoptable-p (ui-run-backend run)))
+      (ui-adopt-run run))))
+
+(defun %run-boxed (run box function)
+  "UI thread: FUNCTION for the caller that waits on BOX, who gets its values, or its
+error to signal again. Left by a throw or a restart (ABORT-RUN, the ABORT of a REPL),
+the caller hears of that instead of waiting."
+  (bt:with-lock-held ((%run-lock run))
+    (setf (%run-waiters run) (remove box (%run-waiters run))))
+  (let ((values nil)
+        (condition (make-condition 'ui-error
+                                   :message "the UI thread left the UI-CALL before it was done")))
+    (unwind-protect
+         (multiple-value-setq (values condition)
+                              (handler-case (values (multiple-value-list (funcall function)) nil)
+                                (error (c) (values nil c))))
+      (%box-finish box values condition))))
+
 (defun %only-window-root-p (mirror mnode)
   (let ((windows (remove-if-not (lambda (r) (typep (mnode-node r) 'window))
+  (when (and wait (%thread-ended-p run))
+    (%adopt-or-fail run 'ui-call))
                                 (mirror-roots mirror))))
     (and (= 1 (length windows)) (eq (first windows) mnode))))
 

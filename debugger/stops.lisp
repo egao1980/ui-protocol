@@ -27,8 +27,11 @@
         sum (stack-ui:ui-run-step window)))
 
 (defun %remote-window-p (inspection)
-  (find (bt:current-thread) (ui-inspection-windows inspection)
-        :key #'stack-ui:ui-run-ui-thread :test-not #'eq))
+  "Is there a window on another thread, one that still runs?"
+  (find-if (lambda (run)
+             (and (not (eq (stack-ui:ui-run-ui-thread run) (bt:current-thread)))
+                  (not (eq (stack-ui:ui-run-state run) :thread-ended))))
+           (ui-inspection-windows inspection)))
 
 (defun %had-p (inspection condition)
   "The lock is held. Was CONDITION INSPECTION's last stop?"

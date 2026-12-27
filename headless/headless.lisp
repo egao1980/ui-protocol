@@ -125,6 +125,12 @@
 ;;;   in order, once each (a resend adds none).
 ;;; (headless-view-close view): closed on purpose (UI-DETACH-VIEW).
 
+;;; 0.21.0 (ui-protocol#17): (start-headless-ui program &rest options) -> the run, on a thread
+;;; of its own that waits for work until the run ends. Its clock is the real one: timers and
+;;; UI-WAIT-FOR's deadline pass by themselves. A run of MAKE-HEADLESS-UI belongs to the thread
+;;; that made it, its clock moves only when told to, and another thread may adopt it when
+;;; that thread has ended.
+
 (defclass headless-backend (stack-ui:ui-backend)
   ((refuse :initarg :refuse :initform nil)
    (fail-ops :initarg :fail-ops :initform nil)
@@ -143,7 +149,8 @@
    (seq :initform 0 :accessor %seq)
    (views :initform nil :accessor %views)
    (restorations :initform (make-hash-table :test 'equal) :reader %restorations)
-   (selections :initform (make-hash-table) :reader %selections))
+   (selections :initform (make-hash-table) :reader %selections)
+   (on-loop :initform nil :accessor %on-loop))
   (:documentation "A backend that records ops on a Lisp tree, with a virtual clock.
 NATIVE: handle -> (class props children-handles NIL kids), 0 the app (%ENTRY).
 TIMERS: (due seq token thunk) entries. VIEWS: the scripted views
@@ -306,9 +313,12 @@ removals in sibling order), any other by one walk that stops at it."
 (defmethod stack-ui:backend-run-loop ((b headless-backend) run)
   ;; Batches until the run ends; between them, wait on the run's queue for
   ;; UI-CALL / UI-SEND from other threads (no spinning).
-  (loop while (stack-ui:ui-run-live-p run)
-        do (stack-ui:ui-run-step run 'stack-ui:backend-run-loop)
-           (stack-ui:ui-run-wait run)))
+  (cond ((%on-loop b)
+         (funcall (%on-loop b) run)
+         (%real-time-loop b run))
+        (t (loop while (stack-ui:ui-run-live-p run)
+                 do (stack-ui:ui-run-step run 'stack-ui:backend-run-loop)
+                    (stack-ui:ui-run-wait run)))))
 
 (defmethod stack-ui:backend-quit ((b headless-backend))
   nil)
@@ -323,6 +333,9 @@ removals in sibling order), any other by one walk that stops at it."
 (defmethod stack-ui:backend-ui-thread-p ((b headless-backend))
   (let ((run (%backend-run b)))
     (and run (eq (bt:current-thread) (stack-ui:ui-run-ui-thread run)))))
+
+(defmethod stack-ui:backend-adoptable-p ((b headless-backend))
+  t)
 
 (defmethod stack-ui:backend-requires-main-thread-p ((b headless-backend))
   nil)
@@ -553,6 +566,66 @@ is: what UI-DISPATCH returns; NIL for a selection, which is no event."
              (stack-ui:ui-run-step run 'ui-advance))
     (setf (%clock b) target)
     nil))
+
+;;; ---- a run on a thread of its own (0.21.0, ui-protocol#17) ----
+;;; (start-headless-ui program &rest options) any thread -> a live UI-RUN on a new thread,
+;;;   for a REPL, a demo or an agent's tool, where the calling thread does not stay. OPTIONS
+;;;   are MAKE-HEADLESS-UI's. The thread runs RUN-UI: it handles each message and UI-CALL
+;;;   as it comes and moves the virtual clock with real time, asleep in between until the
+;;;   next timer. The first mount is done when the function returns; an error before that
+;;;   is signalled here, a later one that nobody handles (:DEBUGGER) is the thread's, as
+;;;   with any RUN-UI. The run ends with its program or with UI-STOP, and the thread with
+;;;   it. The UI-thread operations of this file (UI-FIRE, UI-SNAPSHOT, ...) go through
+;;;   UI-CALL with :WAIT T; UI-ADVANCE is not needed.
+
+(defun %real-time-loop (b run)
+  "UI thread: batches and timers until RUN ends, B's clock moving with real time."
+  (let ((last (get-internal-real-time)))
+    (loop while (stack-ui:ui-run-live-p run)
+          do ;; the clock first: what a batch schedules counts from now
+             (let ((now (get-internal-real-time)))
+               (ui-advance run (float (/ (- now last) internal-time-units-per-second) 1d0))
+               (setf last now))
+             (stack-ui:ui-run-step run 'stack-ui:backend-run-loop)
+             (when (stack-ui:ui-run-live-p run)
+               (let ((due (loop for timer in (%timers b) minimize (first timer))))
+                 (stack-ui:ui-run-wait run (and (%timers b) (max 0 (- due (%clock b))))))))))
+
+(defun start-headless-ui (program &rest options &key backend &allow-other-keys)
+  "Any thread. A live run of PROGRAM on a thread of its own (see above) -> the run."
+  (check-type backend (or null headless-backend))
+  (let* ((b (or backend (make-instance 'headless-backend)))
+         (options (loop for (key value) on options by #'cddr
+                        unless (eq key :backend) append (list key value)))
+         (lock (bt:make-lock "start-headless-ui"))
+         (waiter (bt:make-condition-variable :name "start-headless-ui"))
+         (told nil) (run nil) (failure nil))
+    (flet ((tell (its-run condition)
+             (bt:with-lock-held (lock)
+               (unless told
+                 (setf told t run its-run failure condition)
+                 (bt:condition-notify waiter)))))
+      (setf (%on-loop b) (lambda (run) (tell run nil)))
+      (let ((thread
+              (bt:make-thread
+               (lambda ()
+                 (block host
+                   (unwind-protect
+                        (handler-bind ((error (lambda (c)
+                                                (unless told
+                                                  (tell nil c)
+                                                  (return-from host nil)))))
+                          (apply #'stack-ui:run-ui program :backend b options))
+                     ;; it ended before its loop: the program quit at once
+                     (tell (%backend-run b) nil))))
+               :name "ui-protocol headless run")))
+        (bt:with-lock-held (lock)
+          (loop until (or told (not (bt:thread-alive-p thread)))
+                do (bt:condition-wait waiter lock :timeout 1/4)))
+        (cond (failure (error failure))
+              (run run)
+              (t (error 'stack-ui:ui-error
+                        :message "the thread of the headless run ended before the run started")))))))
 
 ;;; ---- agent access (ui-protocol src/agent.lisp) ----
 

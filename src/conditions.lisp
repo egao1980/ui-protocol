@@ -134,6 +134,23 @@ was lost in the backend's fixed words. CAUSE: the condition, or NIL.")
              (format s "ui-protocol: ~S needs the main thread ~S, not ~S"
                      (ui-error-operation c) (ui-error-expected c) (ui-error-thread c)))))
 
+(define-condition ui-dead-thread (ui-error)
+  ((run :initarg :run :initform nil :reader ui-error-run)
+   (operation :initarg :operation :initform nil :reader ui-error-operation)
+   (thread :initarg :thread :initform nil :reader ui-error-thread))
+  (:documentation "0.21.0 (ui-protocol#17): a call that waits for the UI thread of RUN, and
+THREAD, that thread, has ended, before the call or while it waited. The call did not
+run. Restart: ADOPT-RUN, where the backend can go on with another UI thread
+(BACKEND-ADOPTABLE-P).")
+  (:report (lambda (c s)
+             (format s "ui-protocol: ~S on ~S: the UI thread of the run has ended, so ~
+                        nobody answers. ~:[UI-STOP ends the run.~;The restart ADOPT-RUN (or ~
+                        UI-ADOPT-RUN) goes on with the run on the calling thread; UI-STOP ~
+                        ends it.~]"
+                     (ui-error-operation c) (ui-error-run c)
+                     (and (ui-error-run c)
+                          (backend-adoptable-p (ui-run-backend (ui-error-run c))))))))
+
 (define-condition ui-no-backend (ui-error)
   ()
   (:report (lambda (c s)

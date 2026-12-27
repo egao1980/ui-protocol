@@ -763,7 +763,7 @@ with the collection when a window may hide it, else :missing. Any thread."
         collect (list :name (ui-run-name run)
                       :title (%run-title run)
                       :backend (class-name (class-of (ui-run-backend run)))
-                      :state :running
+                      :state (%run-state-told run)
                       :access (if (keywordp access) access :policy))))
 
 (defun %designated-run (run)
@@ -1304,7 +1304,7 @@ after REBASE or FORCE."
                         (return
                          (multiple-value-bind (plist number)
                              (cond ;; the ticket holds the commit number of its report
-                               (box (let ((plist (%box-wait box)))
+                               (box (let ((plist (%box-wait box run 'ui-act)))
                                       (values plist (%ticket-commit ticket))))
                                ((eq (%ticket-state ticket) :done)
                                 (values (%ticket-result ticket) (%ticket-commit ticket)))
@@ -1576,24 +1576,33 @@ something happened (a message queued, a timer due now)."
           (%wait-timeout spec timeout))))))
 
 (defun %wait-off-ui-thread (run spec timeout matches)
-  "Check after each of RUN's commits until MATCHES returns paths; real time."
+  "Check after each of RUN's commits until MATCHES returns paths; real time. When RUN's
+UI thread ends meanwhile MATCHES signals it, and with ADOPT-RUN the rest of the wait is
+%WAIT-ON-UI-THREAD's, on this thread."
   (let ((deadline (+ (get-internal-real-time)
                      (round (* timeout internal-time-units-per-second)))))
-    (loop
-      (let ((box (%make-box)))
-        ;; registered before the check: a commit after it wakes the box
-        (bt:with-lock-held ((%run-lock run))
-          (push box (%run-commit-waiters run)))
-        (unwind-protect
-             (let ((paths (funcall matches)))
-               (when paths
-                 (return paths))
-               (let ((left (/ (- deadline (get-internal-real-time))
-                              internal-time-units-per-second)))
-                 (unless (and (plusp left) (%box-wait-seconds box left))
-                   (%wait-timeout spec timeout))))
+    (flet ((left ()
+             (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+      (loop
+        (let ((box (%make-box)))
+          ;; registered before the check: a commit after it wakes the box
           (bt:with-lock-held ((%run-lock run))
-            (setf (%run-commit-waiters run) (remove box (%run-commit-waiters run)))))))))
+            (push box (%run-commit-waiters run)))
+          (unwind-protect
+               (let ((paths (funcall matches)))
+                 (when paths
+                   (return paths))
+                 (when (%ui-thread-p run)
+                   (return (%wait-on-ui-thread run spec (max 0 (left)) matches)))
+                 (loop
+                   (unless (plusp (left))
+                     (%wait-timeout spec timeout))
+                   (when (or (%box-wait-seconds box (min (left) +thread-check-seconds+))
+                             (%thread-ended-p run))
+                     (return))))
+            (bt:with-lock-held ((%run-lock run))
+              (setf (%run-commit-waiters run)
+                    (remove box (%run-commit-waiters run))))))))))
 
 (defun ui-wait-for (spec &key run (timeout 10))
   (check-type timeout (real 0))

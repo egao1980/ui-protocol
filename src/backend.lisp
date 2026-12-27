@@ -105,6 +105,13 @@
 (defmethod backend-requires-main-thread-p ((backend ui-backend))
   nil)
 
+(defgeneric backend-adoptable-p (backend)
+  (:documentation "0.21.0 (ui-protocol#17). Any thread: can another thread go on as the UI
+thread of BACKEND's run when the first one has ended (UI-ADOPT-RUN)? True only of a
+backend that holds nothing of its thread and whose BACKEND-CALL is
+UI-RUN-ENQUEUE-CALL. Default: NIL, as a toolkit's windows belong to their thread.")
+  (:method ((backend ui-backend)) nil))
+
 (defun %event-specials (operation)
   (unless (and event-protocol:*event-backend* event-protocol:*event-loop*)
     (error 'ui-error

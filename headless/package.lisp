@@ -17,6 +17,7 @@
    ;; restoration records (slice UL; brief: "UL contract")
    #:headless-view-note
    #:headless-view-restoration
-   #:headless-view-root))
+   #:headless-view-root
+   #:start-headless-ui))
 
 (in-package #:stack-ui-headless)
