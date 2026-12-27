@@ -519,6 +519,43 @@ node's tail. The last form of every constructor. Returns NODE."
         (setf (slot-value node 'ext) (nreverse ext))))
     node))
 
+;;; ---- MAKE-INSTANCE of a program's class (0.26.0, ui-protocol#113) ----
+;;; A constructor makes instances of ui-protocol's own classes; a program that
+;;; has a subclass makes it with MAKE-INSTANCE. The initargs that are extension
+;;; props of the class go to %EXTEND then, as from the constructor. A
+;;; constructor that ends in %EXTEND writes the same tail again.
+
+(declaim (inline %made-extension-p))
+
+(defun %made-extension-p (node key)
+  "Is the initarg KEY an extension prop of NODE? On other nodes some are a prop
+of their own (a tray's tooltip, an alert's kind). A CASE and no table: every
+constructor passes here."
+  (case key
+    ((:context-menu :busy :drag :initial :dismiss :on-open) t)
+    (:tooltip (not (typep node 'tray)))
+    (:on-drop (not (typep node 'window)))
+    ((:read-only :description) (typep node '(or canvas:input-component combobox)))
+    (:kind (typep node 'menu-item))
+    ((:selection-mode :selected :on-select) (typep node 'table))))
+
+(defmethod initialize-instance :after ((node ui-node) &rest initargs)
+  (declare (dynamic-extent initargs))
+  (let ((extension '())
+        (secret nil))
+    (loop for (key value) on initargs by #'cddr
+          do (when value
+               (case key
+                 (:secret (setf secret t))
+                 (t (when (and (%made-extension-p node key) (null (getf extension key)))
+                      ;; of an initarg given twice the first counts
+                      (setf (getf extension key) (getf initargs key)))))))
+    (when extension
+      (apply #'%extend node extension))
+    ;; canvas's :SECRET of a text input: a secret to a view is said by :A11Y
+    (when (and secret (typep node 'canvas:text-input))
+      (setf (slot-value node 'a11y) (list* :secret t (node-a11y node))))))
+
 ;;; ---- Children ----
 
 (defun %flatten (children)

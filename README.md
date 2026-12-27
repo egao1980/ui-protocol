@@ -433,6 +433,17 @@ Slice UN (0.8.0) adds twenty nodes and what a desktop program needs around them.
 - **Agent access and lint.** Roles, names, state (`:mixed`, `:expanded`, `:read-only`, `:error`, `:busy`, `:description`, `:owned`) and the actions `:search`, `:drop` and `:menu`; `a11y-violations` asks a slider, a switch, a radio group and a combobox for a name, an image for an `:alt`, and a `:context-menu` for its menu.
 - **Gallery.** `(gallery-program :vocabulary)` and `(gallery-program :selection)` with their scripts and checks. They are reached by name; `(gallery-names)` and `(gallery-names :all t)` keep their lists.
 
+### Node classes of a program's own
+
+A program may subclass a node class, for example so that a view can tell a tile from any other stack. Make such a node with `make-instance`:
+
+```lisp
+(defclass tile (stack-ui:stack) ())
+(make-instance 'tile :key "t" :on-drop '(:put) :children '())
+```
+
+Since 0.26.0 ([#113](https://github.com/egao1980/ui-protocol/issues/113)) `:on-drop`, `:drag`, `:tooltip`, `:context-menu`, `:busy`, `:read-only`, `:description`, `:dismiss`, a menu item's `:kind`, a menu's `:on-open` and a table's selection arrive as they do from the constructor, and a value that does not fit is a `ui-tree-error`. Before, they were lost without a word. Canvas's `:secret t` of a text input makes the node secret. What only a constructor takes (`:initial-value` and its like, `:row-key`, `:draw-list`, a window's `:on-drop-text`) `make-instance` refuses. Call the constructor and then `(change-class node 'tile)` for those.
+
 ## Debugging a running UI
 
 Slice UT (0.9.0) adds `ui-protocol/debugger`. An *inspection* observes one run, the target. It is not a view of it, and inspecting changes nothing in the target: no message, no commit, no op, no fact. A condition of the target's batch becomes a *stop*: the tool window shows the condition with the restarts that are active, and the restart somebody picks is invoked inside the signal. When nobody picks one the condition goes on, as without a debugger. Rules: the headers of `debugger/*.lisp`.
