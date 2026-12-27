@@ -71,7 +71,7 @@
    #:ui-run-commit #:ui-resync
    #:ui-attach-view #:ui-view-away #:ui-view-back #:ui-detach-view
    #:ui-view-link #:ui-views #:backend-view-link
-   #:ui-deliver #:*ui-event-view*
+   #:ui-deliver #:*ui-event-view* #:*ui-display-commit*
    #:ui-event-rules #:ui-run-event-rules
    #:ui-offline-rule #:ui-run-offline-rules
    #:ui-run-away-timeout

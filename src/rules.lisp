@@ -58,6 +58,8 @@
 ;;;      (:author ID NAME)           the principal the event is from
 ;;;      (:queued ID)                the event waited in an outbox (:queued t)
 ;;;      (:target ID PROP)           the prop whose value the event reports
+;;;      (:edits ID)                 it reports a new value of a prop, also of one
+;;;                                  the view owns (0.18.0)
 ;;;      (:saw ID) (:saw-differs ID) the sender said what value it saw (:saw);
 ;;;                                  it is not the current one (EQUAL)
 ;;;      (:stale-declared ID RULE)   a :STALE-RULES entry of the run matches
@@ -117,6 +119,12 @@
 ;;; at the place of the mover's :insert; a move among siblings stays
 ;;; unreported. The base holds the run's :VIEW-RULES and :CHOOSE-RULES beside
 ;;; the event rules. The offline default of :range is :drop.
+
+;;; 0.18.0 (ui-protocol#92): (:read-only H) stands for a mounted node with the
+;;; mark, and rank 45 refuses :READ-ONLY what a person changes there. An event made
+;;; before the commit that set the mark is kept. The display's own event is judged
+;;; too, at *UI-DISPLAY-COMMIT*. The program's changes are no events: no rule sees
+;;; them.
 
 ;;; 0.10.0: (:node-fact VIEW PATH NAME VALUE), a fact a view reported about a
 ;;; node (src/choose.lisp).
@@ -206,6 +214,16 @@ KEY) are assumed while a :select event is judged. After :no-handler (40).")
   "Slice UN: a node is not dropped on itself. (:drop ID SOURCE-H POSITION) is
 assumed for a drop whose source is known.")
 
+(defparameter +read-only-rules+
+  '((stack-logic:rule (:before-mark ?e)
+                      :- (:event ?e ?v ?h ?n ?c) (:changed ?h :read-only ?m ?b) (< ?c ?m))
+    (stack-logic:rule (:refused ?e 45 :read-only)
+                      :- (:event ?e ?v ?h ?n ?c) (:edits ?e) (:read-only ?h) (not (:before-mark ?e))))
+  "ui-protocol#92: the program changes a read-only field, a person does not.
+(:read-only H) stands for a mounted node with the mark; (:edits ID) is assumed for an
+event that reports a new value of a prop. An event made before the commit that set the
+mark is kept: the person could not know.")
+
 (defun ui-selection-rules ()
   "Any thread. A fresh list of the default selection rules, as logic-protocol
 rule forms, part of what UI-EVENT-RULES returns: a :select is refused with the
@@ -218,9 +236,10 @@ and the display's own UI-DISPATCH alike."
 
 (defun ui-event-rules ()
   "A fresh list of the default event rules, as logic-protocol rule forms:
-UD's, UR's and UV's, then the selection rules (UI-SELECTION-RULES) and the
-drop rule of slice UN."
-  (append (copy-tree +event-rules+) (ui-selection-rules) (copy-tree +drop-rules+)))
+UD's, UR's and UV's, then the selection rules (UI-SELECTION-RULES), the
+drop rule of slice UN and the rule of a read-only field (0.18.0)."
+  (append (copy-tree +event-rules+) (ui-selection-rules) (copy-tree +drop-rules+)
+          (copy-tree +read-only-rules+)))
 
 (defparameter +handler-props+
   (append (loop for (event . slot) in +event-slots+
@@ -237,7 +256,7 @@ alert's :buttons hold its :button handlers).")
   `(:row ,(mnode-parent mnode) ,(mnode-handle mnode) ,(mnode-row mnode)))
 
 (defparameter +own-fact-props+
-  (list* :total :selection-mode :busy :drag (mapcar #'cdr +initial-keys+))
+  (list* :total :selection-mode :busy :drag :read-only (mapcar #'cdr +initial-keys+))
   "The props %OWN-FACTS reads: a :set of one replaces the node's own facts.")
 
 (defun %own-facts (mnode)
@@ -245,7 +264,7 @@ alert's :buttons hold its :button handlers).")
 itself, read from MNODE alone (so a retraction needs no read of the base):
 (:run-key H NAME) for a run key, (:total H N) for a collection with a known
 total; slice UN: (:selection-mode H MODE) for a node with the selection
-model, (:busy H), (:drag H) and (:owned H PROP) per view-owned prop."
+model, (:busy H), (:drag H) and (:owned H PROP) per view-owned prop; (:read-only H)."
   (let ((h (mnode-handle mnode))
         (key (mnode-key mnode))
         (props (mnode-props mnode)))
@@ -257,6 +276,7 @@ model, (:busy H), (:drag H) and (:owned H PROP) per view-owned prop."
               (and mode `((:selection-mode ,h ,(cdr mode)))))
             (and (cdr (assoc :busy props)) `((:busy ,h)))
             (and (cdr (assoc :drag props)) `((:drag ,h)))
+            (and (cdr (assoc :read-only props)) `((:read-only ,h)))
             (loop for (prop . initial-key) in +initial-keys+
                   when (assoc initial-key props)
                     collect `(:owned ,h ,prop)))))
@@ -686,7 +706,7 @@ event whose node is not in the sender's tree. Slice UN: an event that reports
 a view-owned prop has no target and is assumed its handler ((:handler H
 NAME): it changes the view's state with or without one); so is a :menu on a
 node whose :CONTEXT-MENU names a mounted menu (the agent's action: it opens
-that menu); a :select is assumed (:selects ID N) and (:selects-key ID KEY)
+that menu); an event that reports a prop is assumed (:edits ID); a :select is assumed (:selects ID N) and (:selects-key ID KEY)
 per key that is a logic constant; a :drop whose SOURCE (a handle) is known
 (:drop ID SOURCE POSITION)."
   (let* ((mnode (%mirror-node mirror handle))
@@ -718,6 +738,8 @@ per key that is a logic constant; a :drop whose SOURCE (a handle) is known
         (fact :queued id))
       (when target
         (fact :target id target))
+      (when (or owned target)
+        (fact :edits id))
       (when saw-p
         (fact :saw id)
         ;; a secret value differs from whatever the sender names: the answer must
@@ -905,6 +927,13 @@ the update refused the message\". No text contains a value.")
     (if (and event drop (eql (third drop) (fourth event))
              (not (%because because :rejected)))
         (format nil "drop: ~A is not dropped on itself" (%node-text run (fourth event)))
+        (call-next-method))))
+
+(defmethod ui-refusal-text ((reason (eql :read-only)) because run)
+  (let ((event (%because because :event)))
+    (if (and event (%because because :read-only) (not (%because because :rejected)))
+        (format nil "read-only: ~A is read-only: the program changes it, a person does not"
+                (%node-text run (fourth event)))
         (call-next-method))))
 
 ;;; ---- 2 to 4. The run's internal rules ----

@@ -105,7 +105,7 @@
 ;;;   :TEXT (UI-REFUSAL-TEXT's, "applied" for an applied event), and for a
 ;;;   refused one :BECAUSE (the base facts the proof rests on) and, when the
 ;;;   event reports a value, :CURRENT (the current one; :REDACTED for a
-;;;   :SECRET node). The proof is logic-protocol's, of (:refused ID RANK
+;;;   :SECRET node; for a :READ-ONLY refusal also the value this view owns). The proof is logic-protocol's, of (:refused ID RANK
 ;;;   REASON); NIL for an applied event. Made when the event was judged, kept
 ;;;   as long as the result.
 ;;; (ui-refusal-text reason because run) -> the text, a generic function a
@@ -547,6 +547,20 @@ node?"
     (and (%secrecy mirror mnode)
          (member (%reported-prop (mnode-node mnode) name) +secret-props+))))
 
+(defun %shown-owned-value (run view-id mirror handle event)
+  "UI thread: what the view VIEW-ID has in the prop it owns that EVENT reports of the
+node HANDLE of MIRROR: what it last reported, else the initial value; :REDACTED for a
+:SECRET node."
+  (let* ((mnode (%mirror-node mirror handle))
+         (prop (%owned-prop (mnode-node mnode) event))
+         (state (cdr (assoc (%mirror-path mirror handle) (gethash view-id (%run-restoration run))
+                            :test #'equal)))
+         (value (getf state prop (%ext-prop (mnode-node mnode)
+                                            (cdr (assoc prop +initial-keys+))))))
+    (if (and (%secrecy mirror mnode) (not (%open-p prop value)))
+        :redacted
+        value)))
+
 (defun %judge-and-apply (run view event)
   "UI thread: EVENT (a plist) of VIEW, which RUN has -> (values result
 explanation proof). The result is 0.4.0's; the explanation is what UI-EXPLAIN
@@ -591,8 +605,11 @@ on a view-owned prop is applied with or without a handler."
                              (append result
                                      (list :text (ui-refusal-text reason because run)
                                            :because because)
-                                     (and target
-                                          (list :current (%shown-value run handle target))))
+                                     (cond (target
+                                            (list :current (%shown-value run handle target)))
+                                           ((eq reason :read-only)
+                                            (list :current (%shown-owned-value
+                                                            run view-id mirror handle name)))))
                              proof))))
             (cond (reason
                    (multiple-value-bind (because proof)
