@@ -217,7 +217,8 @@
                (:file "command-form-test")
                (:file "command-secret-test")
                (:file "command-palette-test")
-               (:file "command-agent-test"))
+               (:file "command-agent-test")
+               (:file "command-hazard-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
