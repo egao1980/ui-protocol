@@ -29,13 +29,18 @@ behind the linear one.")
   (loop for i below n collect i))
 
 (defun mount-seconds (n)
-  "The first mount of a window of N keyed children through the headless backend."
-  (let ((keys (row-keys n)))
-    (least-seconds 5 (lambda ()
-                       (ui-stop (make-headless-ui
-                                 (fixed-view (lambda (model)
-                                               (declare (ignore model))
-                                               (keyed-rows keys)))))))))
+  "The first mount of a window of N keyed children through the headless backend. TREES-OF
+mounts are alive together, and the time is that of one (see SCALE-RATIO)."
+  (let ((keys (row-keys n))
+        (count (trees-of n +mount-small+)))
+    (/ (least-seconds 5 (lambda ()
+                          (mapc #'ui-stop
+                                (loop repeat count
+                                      collect (make-headless-ui
+                                               (fixed-view (lambda (model)
+                                                             (declare (ignore model))
+                                                             (keyed-rows keys))))))))
+       count)))
 
 (defun review-rows-program ()
   "The model is the list of row keys; a message is the next model."
@@ -46,22 +51,25 @@ behind the linear one.")
 (defun followed-mount-seconds (n)
   "One commit that mounts N keyed children under a window, with a connected
 headless view that takes the commit as a frame. Timed once per run: a second
-call with the same keys would change nothing (ui-protocol#63)."
-  (let ((keys (row-keys n)))
+call with the same keys would change nothing (ui-protocol#63). The time is that of one of
+TREES-OF runs (see SCALE-RATIO)."
+  (let ((keys (row-keys n))
+        (count (trees-of n +mount-small+)))
     (loop repeat 5
-          minimize (let ((ui (make-headless-ui (review-rows-program))))
+          minimize (let ((uis (loop repeat count collect (make-headless-ui (review-rows-program)))))
                      (unwind-protect
-                          (progn (make-headless-view ui :id "v")
+                          (progn (dolist (ui uis) (make-headless-view ui :id "v"))
                             (let ((start (get-internal-real-time)))
-                              (ui-send keys ui)
-                              (ui-step ui)
+                              (dolist (ui uis)
+                                (ui-send keys ui)
+                                (ui-step ui))
                               (/ (- (get-internal-real-time) start)
+                                 count
                                  (float internal-time-units-per-second 1d0))))
-                       (ui-stop ui))))))
+                       (mapc #'ui-stop uis))))))
 
 (defun mount-ratio (time-of)
-  (/ (funcall time-of (* +scale-factor+ +mount-small+))
-     (max (funcall time-of +mount-small+) 1d-9)))
+  (scale-ratio time-of +mount-small+))
 
 (deftest first-mount-is-linear-in-siblings
   (let ((ratio (mount-ratio #'mount-seconds)))
