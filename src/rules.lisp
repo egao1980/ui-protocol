@@ -257,12 +257,26 @@ own to its run's :EVENT-RULES, over the facts (:selection-mode H MODE),
 and the display's own UI-DISPATCH alike."
   (copy-tree +selection-rules+))
 
-(defun ui-event-rules ()
+(defun %filling-rules (away)
+  "0.28.0 (ui-protocol#129): an agent does not close, or send, what a person is filling in
+(src/filling.lisp has the facts). A view that has been away for more than AWAY seconds does
+not count. A program adds rules that conclude (:closes ID H), for a button that closes the
+node H by a message of its own, or (:excused ID), to let an agent's event through."
+  (copy-tree
+   `((stack-logic:rule (:filling-in ?e ?h)
+                       :- (:closes ?e ?h) (:typed ?e ?h ?s) (<= ?s ,away))
+     (stack-logic:rule (:refused ?e 47 :filling-in)
+                       :- (:filling-in ?e ?h) (:author ?e ?a) (:principal ?a :agent)
+                       (not (:excused ?e))))))
+
+(defun ui-event-rules (&key (filling-away 600))
   "A fresh list of the default event rules, as logic-protocol rule forms:
 UD's, UR's and UV's, then the selection rules (UI-SELECTION-RULES), the
-drop rule of slice UN and the rule of a read-only field (0.18.0)."
+drop rule of slice UN, the rule of a read-only field (0.18.0) and that of a form a
+person is filling in (0.28.0): a view that is away counts there for FILLING-AWAY seconds."
+  (check-type filling-away (real 0))
   (append (copy-tree +event-rules+) (ui-selection-rules) (copy-tree +drop-rules+)
-          (copy-tree +read-only-rules+)))
+          (copy-tree +read-only-rules+) (%filling-rules filling-away)))
 
 (defparameter +handler-props+
   (append (loop for (event . slot) in +event-slots+

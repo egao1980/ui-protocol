@@ -165,9 +165,10 @@ run. Restart: ADOPT-RUN, where the backend can go on with another UI thread
 ;;; |--------------------------|------------------------------------------------|-------------------------------------|
 ;;; | ui-not-actionable        | ui-error-run, -key-path, -action, -reason      | SKIP-ACTION, USE-VALUE (another key |
 ;;; |   (a ui-error)           |   (:missing :hidden :disabled :no-handler      |   path); UI-ACT only                |
-;;; |                          |   :denied :unsupported), -payload, -decision   |                                     |
+;;; |                          |   :denied :unsupported :filling-in), -text,    |                                     |
+;;; |                          |   -payload, -decision                          |                                     |
 ;;; | ui-action-needs-approval | ui-error-run, -key-path, -action, -payload,    | APPROVE, DENY                       |
-;;; |   (a condition)          |   -decision                                    |                                     |
+;;; |   (a condition)          |   -decision, -reason, -text                    |                                     |
 ;;; | ui-wait-timeout          | ui-error-spec, ui-error-seconds                | --                                  |
 ;;; |   (a ui-error)           |                                                |                                     |
 ;;;
@@ -175,7 +176,9 @@ run. Restart: ADOPT-RUN, where the backend can go on with another UI thread
 ;;; :A11Y has :SECRET). DECISION is the policy-protocol decision of the access
 ;;; check (NIL when the check was not reached). UI-ACTION-NEEDS-APPROVAL is
 ;;; signalled with SIGNAL in the calling thread: no handler taking APPROVE
-;;; means the action is refused.
+;;; means the action is refused. Its REASON and TEXT (0.28.0) are NIL when only the
+;;; access policy asks; :filling-in when a person is typing in what the action closes or
+;;; sends (src/filling.lisp), which TEXT says without telling what was typed.
 ;;;
 ;;; Slice UN (0.8.0) adds no condition. UI-NOT-ACTIONABLE has two more
 ;;; reasons: :selection (the selection rules refused a :select) and
@@ -196,10 +199,12 @@ run. Restart: ADOPT-RUN, where the backend can go on with another UI thread
    (reason :initarg :reason :initform nil :reader ui-error-reason)
    (payload :initarg :payload :initform nil :reader ui-error-payload)
    (decision :initarg :decision :initform nil :reader ui-error-decision)
-   (collection :initarg :collection :initform nil :reader ui-error-collection))
+   (collection :initarg :collection :initform nil :reader ui-error-collection)
+   (text :initarg :text :initform nil :reader ui-error-text))
   (:report (lambda (c s)
-             (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~(~A~)~@[ (ask the collection at ~S for a range)~]"
-                     (ui-error-action c) (ui-error-key-path c) (ui-error-reason c)
+             (format s "ui-protocol: ~S~@[ at ~S~] is not actionable: ~A~@[ (ask the collection at ~S for a range)~]"
+                     (ui-error-action c) (ui-error-key-path c)
+                     (or (ui-error-text c) (format nil "~(~A~)" (ui-error-reason c)))
                      (ui-error-collection c)))))
 
 (define-condition ui-action-needs-approval (condition)
@@ -207,10 +212,12 @@ run. Restart: ADOPT-RUN, where the backend can go on with another UI thread
    (key-path :initarg :key-path :initform nil :reader ui-error-key-path)
    (action :initarg :action :initform nil :reader ui-error-action)
    (payload :initarg :payload :initform nil :reader ui-error-payload)
-   (decision :initarg :decision :initform nil :reader ui-error-decision))
+   (decision :initarg :decision :initform nil :reader ui-error-decision)
+   (reason :initarg :reason :initform nil :reader ui-error-reason)
+   (text :initarg :text :initform nil :reader ui-error-text))
   (:report (lambda (c s)
-             (format s "ui-protocol: ~S~@[ at ~S~] needs approval"
-                     (ui-error-action c) (ui-error-key-path c)))))
+             (format s "ui-protocol: ~S~@[ at ~S~] needs approval~@[: ~A~]"
+                     (ui-error-action c) (ui-error-key-path c) (ui-error-text c)))))
 
 (define-condition ui-wait-timeout (ui-error)
   ((spec :initarg :spec :initform nil :reader ui-error-spec)

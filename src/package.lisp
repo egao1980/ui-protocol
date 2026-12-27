@@ -213,6 +213,8 @@
    #:+ui-dropped-text-limit+
    #:*ui-drop-source*
    #:ui-form-fields
-   #:ui-error-features))
+   #:ui-error-features
+   #:ui-dispatch-display
+   #:ui-error-text))
 
 (in-package #:ui-protocol)

@@ -206,7 +206,13 @@ its field shows NOW, which may be newer than what the agent read:
   there is none, and the caret behind it, as if it had been pasted. It is one step
   for the field's own undo and one (UI-DISPATCH *UI* HANDLE :CHANGE TEXT) with the
   whole new text, also when that is the text there was.
-The default method signals a UI-ERROR for them.")
+The default method signals a UI-ERROR for them.
+
+0.28.0 (ui-protocol#118): a field may show text of the person that was not reported yet.
+The method reports it first, as the person's, and does its part only when the run took it:
+  (when (or (equal known shown) (ui-dispatch-display *ui* handle :change shown))
+    (ui-dispatch *ui* handle :change new))
+After NIL it puts back what the program has, and the agent's action is refused.")
   (:method ((backend ui-backend) handle action payload)
     (case action
       (:focus (backend-focus backend handle))

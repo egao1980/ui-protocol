@@ -219,7 +219,7 @@ is pushed on TOLD."
   (with-uct (run)
     (uct-person-sends run '(uct-login :user "ann"))
     (uct-fill run "password" +uct-secret+)
-    (uct-act run +uct-form+ :submit)
+    (ok (eq :filling-in (ui-error-reason (refusal (lambda () (uct-act run +uct-form+ :submit))))) "refused: a person is filling it in")
     (ok (null (uct-ran run)) "what the person typed is the person's to send")
     (ok (eq :form (uct-shown run)))
     (ok (not (uct-secret-p (uct-readable run))))

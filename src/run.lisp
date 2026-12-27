@@ -388,7 +388,9 @@ of the nodes a view is not told all of. TURNS (0.14.0): (((class . root) . ops)
    (commit-waiters :initform nil :accessor %run-commit-waiters)
    (debugger :initarg :debugger :initform nil :accessor %run-debugger)
    (act-history :initarg :act-history :initform 32 :reader %run-act-history)
-   (act-log :initform nil :accessor %run-act-log))
+   (act-log :initform nil :accessor %run-act-log)
+   ;; what persons typed (src/filling.lisp), newest first
+   (typings :initform '() :accessor %run-typings))
   (:documentation "One run of a program on a backend. Slots other than PROGRAM,
 BACKEND, NAME and AGENT-ACCESS are the implementation's to use or replace.
 STATE: :new, :running, :done (quit) or :aborted. QUEUE: a FIFO of (:message m
@@ -1049,11 +1051,12 @@ and src/choose.lisp read the list)."
 ;;; UI-WAIT-FOR on another thread. The plist is shared by all of them: nobody
 ;;; modifies it.
 
-(defstruct (%ticket (:constructor %make-ticket (agent)))
+(defstruct (%ticket (:constructor %make-ticket (agent &optional action)))
   "One agent action. STATE: :idle, :queued (UI-SEND queued its message) or :done
 (RESULT is the commit plist, COMMIT the run's commit number then). BOX: where
-an action from another thread waits."
-  agent (state :idle) (result nil) (box nil) (commit nil))
+an action from another thread waits. ACTION: UI-ACT's. REFUSED: the reason, when what
+the display knew first was refused (UI-DISPATCH-DISPLAY), and the action with it."
+  agent action (state :idle) (result nil) (box nil) (commit nil) (refused nil))
 
 (defun %finish-ticket (run ticket plist)
   "UI thread: the commit of TICKET's message is PLIST."
@@ -1358,7 +1361,10 @@ own mirror."
             (%apply-ops run committed new)
             (%backend-op run 'backend-commit)
             (when (and commit (%run-views run))
-              (%push-frames run))))))
+              (%push-frames run)))))
+      (when (%run-typings run)
+        (%typings-after-commit run (append committed
+                                           (loop for part in parts append (second part))))))
     (setf (%run-dirty run) nil
           ;; the batch is over: its principals were the commit's, if it made one
           (%run-batch-by run) nil
@@ -1913,6 +1919,9 @@ view's was judged before UI-DISPATCH."
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
   (check-type *ui-drop-source* (or null integer (eql :outside)))
+  ;; what the display knew first was refused, and with it what this action made of it
+  (when (and *%ticket* (null *%view*) (%ticket-refused *%ticket*))
+    (return-from ui-dispatch nil))
   (let ((*%sender* (%sender run)))
     (%note-principal run *%sender*)
     (if (eql handle 0)
@@ -1939,6 +1948,7 @@ view's was judged before UI-DISPATCH."
                      ;; slice UN, a view-owned prop: no echo; the sender's view
                      ;; now shows the value, which its restoration record keeps.
                      ;; The message, when there is a handler, goes as usual
+                     (%note-report run mirror handle prop t)
                      (%owned-write run (or *%view* :display) (%mirror-path mirror handle)
                                    prop (first payload))
                      (when message
@@ -1946,6 +1956,7 @@ view's was judged before UI-DISPATCH."
                      (values message :state))
                     (:message
                      (when prop
+                       (%note-report run mirror handle prop nil)
                        ;; the echo: a change of the commit being made, by the sender
                        (setf (%mirror-of run class)
                              (%mirror-echo (%mirror-of run class) handle prop (first payload)))
@@ -1955,7 +1966,28 @@ view's was judged before UI-DISPATCH."
                        (when (%run-echo-ruled run)
                          (%owe run handle prop (first payload) (or *%view* :display) class)))
                      (%send run message shown)
+                     (when (eq event :submit)
+                       (%note-submit run handle))
                      message)
                     ((nil)
                      (when (and (eq event :drop-text) (null *%view*) (not (%dropped-text-p payload)))
                        (%warn-of-dropped-text run mirror handle))))))))))))
+
+(defun %display-refusal (run handle event payload)
+  "UI thread: why UI-DISPATCH dropped the display's EVENT on HANDLE, a keyword."
+  (if (%mirror-node (%run-mirror run) handle)
+      (or (%refusal run :display
+                    (%event-facts run :display :display handle event (%run-commit run) payload))
+          :no-handler)
+      :missing))
+
+(defun ui-dispatch-display (run handle event &rest payload)
+  (let ((ticket (and (null *%view*) *%ticket*))
+        (*%view* nil))
+    (cond ((let ((*%ticket* nil))
+             (multiple-value-bind (message kind) (apply #'ui-dispatch run handle event payload)
+               (or message (eq kind :state))))
+           t)
+          (t (when ticket
+               (setf (%ticket-refused ticket) (%display-refusal run handle event payload)))
+             nil))))
