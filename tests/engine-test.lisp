@@ -202,6 +202,11 @@
       (ok (= 1 (engine-quits backend)) "BACKEND-QUIT ran")
       (ok (= 1 (engine-stops backend)) "BACKEND-STOP ran"))))
 
+(defun run-listed-p (run)
+  "Whether UI-RUNS, a list of plists, names RUN."
+  (and (find (ui-run-name run) (ui-runs) :key (lambda (entry) (getf entry :name)) :test #'equal)
+       t))
+
 ;;; ui-protocol#20: a run whose thread leaves the loop without an end.
 (defclass dying-backend (engine-backend)
   ((leave :initarg :leave :reader dying-leave
@@ -248,7 +253,7 @@
         (bt:join-thread thread))
     (ok (eq :aborted (ui-run-state run)))
     (ok (not (ui-run-live-p run)))
-    (ok (not (member run (ui-runs))) "out of the registry")
+    (ok (not (run-listed-p run)) "out of the registry")
     (ok (= 1 (engine-stops backend)) "BACKEND-STOP ran once")
     (multiple-value-bind (result status)
         (call-with-deadline (lambda () (ui-call (lambda () 1) :run run :wait t)) :timeout 5)
@@ -260,5 +265,38 @@
                          :backend backend)
                  'ui-error))
     (ok (eq :aborted (ui-run-state (engine-run backend))))
-    (ok (not (member (engine-run backend) (ui-runs))))
+    (ok (not (run-listed-p (engine-run backend))))
     (ok (= 1 (engine-stops backend)))))
+
+;;; ui-protocol#22: BACKEND-QUIT called by itself, as a toolkit's own quit would be.
+(defclass quitting-backend (engine-backend)
+  ((quit :initform nil :accessor quitting-quit-p))
+  (:documentation "An ENGINE-BACKEND whose loop returns after BACKEND-QUIT."))
+
+(defmethod backend-quit :after ((b quitting-backend))
+  (bt:with-lock-held ((engine-lock b)) (setf (quitting-quit-p b) t)))
+
+(defmethod backend-run-loop ((b quitting-backend) run)
+  (ui-run-step run 'backend-run-loop)
+  (loop until (bt:with-lock-held ((engine-lock b)) (quitting-quit-p b)) do (sleep 0.01)))
+
+(deftest a-bare-backend-quit-ends-the-run
+  (let* ((backend (make-instance 'quitting-backend))
+         (thread (bt:make-thread
+                  (lambda () (run-ui (counter-window-program) :backend backend :name "bare quit"))
+                  :name "ui-protocol test: bare quit"))
+         (run (loop for run = (engine-run backend)
+                    until (and run (ui-run-live-p run)) do (sleep 0.01)
+                    finally (return run))))
+    (ok (run-listed-p run) "listed while it runs")
+    (backend-quit backend)
+    (multiple-value-bind (result status)
+        (call-with-deadline (lambda () (bt:join-thread thread)) :timeout 5)
+      (declare (ignore result))
+      (ok (eq :ok status) "RUN-UI returns"))
+    (ok (eq :aborted (ui-run-state run)))
+    (ok (not (run-listed-p run)) "out of the registry")
+    (ok (= 1 (engine-stops backend)) "BACKEND-STOP ran once")
+    (multiple-value-bind (result status)
+        (call-with-deadline (lambda () (ui-call (lambda () 1) :run run :wait t)) :timeout 5)
+      (ok (and (eq :error status) (typep result 'ui-error)) "a later UI-CALL is refused"))))
