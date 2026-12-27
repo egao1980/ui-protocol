@@ -177,6 +177,12 @@ UI-ACT calls. While UI-UPDATE handles an agent's message it is that caller.")
 through UI-DELIVER), and NIL for every other message: a backend's own event,
 UI-SEND, timers, link reports, cancel forms.")
 
+(defvar *ui-display-commit* nil
+  "The commit of the run that the backend's own display showed when the person made
+the event UI-DISPATCH is given, or NIL: the current one. A backend whose display is
+behind the run (a page in another process) binds it around UI-DISPATCH, so that a
+letter typed before a field was shown as read-only is kept.")
+
 (defvar *%view* nil
   "UI thread, around UI-DISPATCH in UI-DELIVER: the id of the sending view.
 UI-SEND puts it into the queue item, as it does the agent ticket.")
@@ -1652,23 +1658,27 @@ per node and prop: the last report."
   "Slice UN: do the event rules judge EVENT on NODE whoever sends it, also the
 backend's own display and an agent that names no :COMMIT? A :select that
 reports :SELECTED (a node with the selection model: TABS reports :ACTIVE and
-stays 0.1.0's) and a :drop on a node that is no WINDOW (a window's is the
-platform's file drop, 0.1.0's). The one test for %DISPLAY-REFUSED-P and
-%ACT-PERFORM, so the two ways in cannot differ. Every other event is judged
-as in 0.7.0: a view's, and an agent's that names what it read."
+stays 0.1.0's), a :drop on a node that is no WINDOW (a window's is the
+platform's file drop, 0.1.0's) and (0.18.0) a new value of a :READ-ONLY node.
+The one test for %DISPLAY-REFUSED-P and %ACT-PERFORM, so the two ways in cannot
+differ. Every other event is judged as in 0.7.0: a view's, and an agent's that
+names what it read."
   (or (and (eq event :select) (eq (%reported-prop node :select) :selected))
-      (and (eq event :drop) (not (typep node 'window)))))
+      (and (eq event :drop) (not (typep node 'window)))
+      (and (%ext-prop node :read-only) (%reported-prop node event) t)))
 
 (defun %display-refused-p (run handle event payload)
   "UI thread: is EVENT on HANDLE the display's own (no view's, no agent's: they
 were judged before UI-DISPATCH), one the rules judge for the display too
-(%RULED-EVENT-P), and refused by the run's event rules?"
+(%RULED-EVENT-P), and refused by the run's event rules? It was made at
+*UI-DISPLAY-COMMIT*."
   (and (null *%view*)
        (null *%ticket*)
        (let ((mnode (%mirror-node (%run-mirror run) handle)))
          (and mnode (%ruled-event-p (mnode-node mnode) event)))
        (%refusal run :display
-                 (%event-facts run :display :display handle event (%run-commit run)
+                 (%event-facts run :display :display handle event
+                               (or *ui-display-commit* (%run-commit run))
                                payload))
        t))
 

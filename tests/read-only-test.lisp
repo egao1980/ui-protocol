@@ -170,7 +170,7 @@ else :TAKEN, whatever it thinks of the values."
             "places in a text that is gone are stale, as before")))))
 
 ;;; A view's event is not an agent's action. A person can have typed before the mark
-;;; reached the screen, and what is typed is not thrown away by this rule.
+;;; reached the screen: that is the one change by a person that is kept (#92).
 (deftest a-letter-on-its-way-when-the-field-became-read-only
   (with-field (run)
     (let ((view (make-headless-view run :id :v))
@@ -185,3 +185,129 @@ else :TAKEN, whatever it thinks of the values."
                     :status)))
       (ui-step run)
       (ok (equal "abc" (getf (ui-model run) :value))))))
+
+;;; 0.18.0 (#92): the program changes a read-only field, a person does not.
+
+(defun change-of (class value)
+  "What a new VALUE of a node of CLASS is as its prop."
+  (list (second (assoc :change (ui-reported-props class))) value))
+
+(deftest-parametrize the-program-changes-a-read-only-field-in-every-view
+    ((class required value actions read-only-actions) :rows *read-only-table*)
+  (declare (ignore actions read-only-actions))
+  (with-agent-run (run (make-program :model '(:read-only t) :view (read-only-view class required)
+                                     :update #'field-update)
+                       :access :act)
+    (let ((ada (make-headless-view run :principal "Ada"))
+          (bo (make-headless-view run :principal "Bo"))
+          (prop (first (change-of class value)))
+          (handle (ui-handle run '("w" "x"))))
+      (ui-ops run :clear t)
+      (dolist (view (list ada bo)) (headless-view-frames view :clear t))
+      (send-step run (list :put :value value))
+      (ok (equal (list (list :set handle prop value)) (ui-ops run)) "the display gets it")
+      (dolist (view (list ada bo))
+        (ok (equal (list (list :set handle prop value))
+                   (second (first (headless-view-frames view))))
+            "each view gets it"))
+      (ok (equal (ui-snapshot run) (headless-view-snapshot ada)))
+      (ok (equal (ui-snapshot run) (headless-view-snapshot bo))))))
+
+(defun refusal-of (run view result)
+  "(reason text current) of the RESULT an event of VIEW got."
+  (let ((told (ui-explain run (headless-view-id view) (getf result :id))))
+    (list (getf result :reason) (getf told :text) (getf told :current :none))))
+
+(deftest-parametrize a-person-does-not-change-a-read-only-field
+    ((class required value actions read-only-actions) :rows *read-only-table*)
+  (declare (ignore actions read-only-actions))
+  (dolist (marked '(:from-the-start :later))
+    (with-agent-run (run (make-program :model (and (eq marked :from-the-start) '(:read-only t))
+                                       :view (read-only-view class required)
+                                       :update #'field-update)
+                         :access :act)
+      (let ((view (make-headless-view run :id :v)))
+        (when (eq marked :later)
+          (send-step run '(:put :read-only t)))
+        (let ((before (messages run))
+              (props (ui-node-props '("w" "x") :run run)))
+          (dolist (event (value-events class))
+            (let ((told (refusal-of run view (headless-view-fire view '("w" "x") event value))))
+              (ok (eq :read-only (first told)) (format nil "~(~A~) of a view" event))
+              (ok (equal "read-only: w/x is read-only: the program changes it, a person does not"
+                         (second told)))
+              (ok (equal (getf props (second (assoc event (ui-reported-props class)))) (third told))
+                  "what to put back"))
+            (ok (null (fire-step run '("w" "x") event value))
+                (format nil "~(~A~) of the display" event)))
+          (ui-step run)
+          (ok (equal before (messages run)) "the program heard nothing")
+          (ok (equal props (ui-node-props '("w" "x") :run run)) "and nothing changed"))
+        (send-step run '(:put :read-only nil))
+        (ok (eq :applied (getf (headless-view-fire view '("w" "x") :change value) :status))
+            "editable again")))))
+
+(defun typed-at (run id commit)
+  "What the view :V gets for a letter typed at COMMIT."
+  (let ((result (first (ui-deliver run :v (list (list :id id :commit commit :event :change
+                                                      :handle (ui-handle run '("w" "x"))
+                                                      :payload '("abc")))))))
+    (or (getf result :reason) (getf result :status))))
+
+(deftest the-commit-of-the-mark-decides
+  (with-field (run)
+    (make-headless-view run :id :v)
+    (let ((editable (ui-run-commit run)))
+      (send-step run '(:put :read-only t))
+      (let ((marked (ui-run-commit run)))
+        (send-step run '(:put :value "from the program"))
+        (ok (eq :read-only (typed-at run 1 marked)) "at the commit of the mark")
+        (ok (eq :read-only (typed-at run 2 (ui-run-commit run))) "after it")
+        (ok (eq :read-only (typed-at run 3 nil)) "with no commit named")
+        (ok (eq :applied (typed-at run 4 editable)) "before it")
+        (send-step run '(:put :read-only nil))
+        (let ((between (ui-run-commit run)))
+          (send-step run '(:put :read-only t))
+          (ok (eq :applied (typed-at run 5 between)) "between two marks"))))))
+
+(deftest a-display-behind-the-run
+  (with-field (run)
+    (let ((handle (ui-handle run '("w" "x")))
+          (editable (ui-run-commit run)))
+      (send-step run '(:put :read-only t))
+      (ok (null (ui-dispatch run handle :change "now")))
+      (ok (null (let ((*ui-display-commit* (ui-run-commit run)))
+                  (ui-dispatch run handle :change "now"))))
+      (ok (let ((*ui-display-commit* editable))
+            (ui-dispatch run handle :change "late")))
+      (ui-step run)
+      (ok (equal "late" (getf (ui-model run) :value))))))
+
+(deftest a-value-a-view-owns-in-a-read-only-field-is-told-back
+  (flet ((told (secret)
+           (with-agent-run (run (make-program
+                                 :model '()
+                                 :view (lambda (model)
+                                         (declare (ignore model))
+                                         (window (list (textarea "n" :key "x" :initial-value "mine"
+                                                                     :read-only t
+                                                                     :a11y (list :secret secret)))
+                                                 :key "w")))
+                                :access :act)
+             (let ((view (make-headless-view run :id :v)))
+               (destructuring-bind (reason text current)
+                   (refusal-of run view (headless-view-fire view '("w" "x") :change "zz"))
+                 (declare (ignore text))
+                 (list reason current))))))
+    (ok (equal '(:read-only "mine") (told nil)))
+    (ok (equal '(:read-only :redacted) (told t)) "a secret is not")))
+
+(deftest a-program-can-take-the-rule-out
+  (let ((run (make-headless-ui
+              (make-program :model '(:read-only t) :view #'field-view :update #'field-update)
+              :event-rules (remove-if (lambda (rule) (equal '(45 :read-only) (cddr (second rule))))
+                                      (ui-event-rules)))))
+    (unwind-protect
+         (let ((view (make-headless-view run :id :v)))
+           (ok (eq :applied (getf (headless-view-fire view '("w" "x") :change "zz") :status))))
+      (ui-stop run))))

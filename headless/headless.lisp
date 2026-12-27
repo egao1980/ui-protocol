@@ -430,9 +430,9 @@ into the prop the protocol says EVENT reports for the entry's class
 :select -> :active, a listbox's, a tree's and a table's :selected; a combobox's
 :search -> :text), when the entry has that prop. A table has no :SELECTED until
 it is given one: its selection is taken all the same (#58). Also for a
-view-owned prop."
+view-owned prop. A :READ-ONLY entry takes nothing."
   (let ((entry (gethash handle table)))
-    (when (and entry payload)
+    (when (and entry payload (not (cdr (assoc :read-only (second entry)))))
       (let* ((prop (second (assoc event (stack-ui:ui-reported-props (first entry)))))
              (cell (and prop (assoc prop (second entry)))))
         (cond (cell (setf (cdr cell) (first payload)))
