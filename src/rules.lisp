@@ -216,6 +216,24 @@ KEY) are assumed while a :select event is judged. After :no-handler (40).")
   "Slice UN: a node is not dropped on itself. (:drop ID SOURCE-H POSITION) is
 assumed for a drop whose source is known.")
 
+(defparameter +drop-source-rules+
+  '((stack-logic:rule (:refused ?e 46 :drop-source) :- (:drop-source-unknown ?e)))
+  "0.23.0: beside the rules of a program that are about drops (%DROP-RULED-P), so that a drop
+that does not say what is dropped does not pass them by.")
+
+(defun %drop-ruled-p (rules)
+  "Is one of RULES, beside the default one, about the source or position of a drop?"
+  (labels ((about-drop-p (form)
+             (and (consp form)
+                  (or (and (eq (first form) :drop) (%proper-list-p form) (= 4 (length form)))
+                      (cl:some #'about-drop-p
+                               (loop for tail = form then (rest tail)
+                                     while (consp tail)
+                                     collect (first tail)))))))
+    (cl:some (lambda (rule)
+               (and (not (member rule +drop-rules+ :test #'equal)) (about-drop-p rule)))
+             rules)))
+
 (defparameter +read-only-rules+
   '((stack-logic:rule (:before-mark ?e ?f)
                       :- (:event ?e ?v ?h ?n ?c) (:edits ?e ?f) (:changed ?f :read-only ?m ?b)
@@ -701,6 +719,14 @@ MIRROR (slice UV: the sender's mirror)."
                        (and mnode (eq mnode (%mirror-lookup mirror path)))))
            collect rule)))
 
+(defun %drop-source-known-p (mirror source payload)
+  "Did PAYLOAD, of a :DROP, come from SOURCE: :OUTSIDE, or the handle of a node of MIRROR
+that drags it?"
+  (or (eq source :outside)
+      (let* ((mnode (and source (%mirror-node mirror source)))
+             (drag (and mnode (%current-prop mirror mnode :drag))))
+        (and drag (equal drag payload)))))
+
 (defun %event-facts (run view id handle name commit payload
                      &key author queued (saw nil saw-p) forced source edited
                        (mirror (%run-mirror run))
@@ -737,8 +763,12 @@ that menu); an event that reports a prop is assumed (:edits ID HANDLE), and
         (dolist (key (first told))
           (when (stack-logic:logic-constant-p key)
             (fact :selects-key id key))))
-      (when (and source (eq name :drop) (stack-logic:logic-constant-p (second payload)))
-        (fact :drop id source (second payload)))
+      (when (and (eq name :drop) node (not (typep node 'window)))
+        (let ((constant-p (stack-logic:logic-constant-p (second payload))))
+          (when (and source constant-p)
+            (fact :drop id source (second payload)))
+          (unless (and constant-p (%drop-source-known-p mirror source (first payload)))
+            (fact :drop-source-unknown id))))
       (when author
         (fact :author id author))
       (when queued
@@ -850,6 +880,8 @@ the update refused the message\". No text contains a value.")
     (let ((event (%because because :event)))
       (cond ((or (null event) (%because because :rejected))
              (call-next-method))
+            ((%because because :source-gone)
+             (format nil "gone: view ~A has no such node as the one that was dragged" (third event)))
             ;; slice UV: mounted, but not in the sender's tree
             ((%because because :outside)
              (format nil "gone: node ~D is not in the tree of view ~A"
@@ -941,6 +973,14 @@ the update refused the message\". No text contains a value.")
         (format nil "drop: ~A is not dropped on itself" (%node-text run (fourth event)))
         (call-next-method))))
 
+(defmethod ui-refusal-text ((reason (eql :drop-source)) because run)
+  (declare (ignore because run))
+  "drop: the program has rules about drops, and the source of this one is not known")
+
+(defmethod ui-refusal-text ((reason (eql :drop-text)) because run)
+  (declare (ignore because run))
+  (format nil "drop-text: not a text of at most ~D characters" +ui-dropped-text-limit+))
+
 (defmethod ui-refusal-text ((reason (eql :read-only)) because run)
   (let ((field (second (%because because :read-only))))
     (if (and field (not (%because because :rejected)))
@@ -953,7 +993,7 @@ the update refused the message\". No text contains a value.")
 (defparameter +offline-strictness+ '((:block . 1) (:drop . 2) (:queue . 3))
   "The offline rules, strictest first: rule -> its rank.")
 
-(defparameter +offline-default-drop+ '(:resize :focus :pointer :key :range :search)
+(defparameter +offline-default-drop+ '(:resize :focus :pointer :key :range :search :drop-text)
   "The events that are :drop when no declaration matches; the rest are :queue.
 Slice UN: a combobox's :search (what was typed while away is not worth
 sending later).")
@@ -1160,7 +1200,9 @@ VIEW-ACCESS: a level or a policy, as AGENT-ACCESS-POLICY takes them."
           ;; slice UT
           :debugger debugger
           :act-history act-history
-          :base (%make-base rules)
+          :base (%make-base (if (%drop-ruled-p rules)
+                                (append rules (copy-tree +drop-source-rules+))
+                                rules))
           :rules-program (stack-logic:make-program
                           :rules +run-rules+
                           :facts (%run-facts offline-rules paths)))))

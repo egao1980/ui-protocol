@@ -61,7 +61,9 @@
 ;;;     :select the tab key; :sort the sort string ("name" / "-name");
 ;;;     :page the page number; :activate the row INDEX of the :ROWS prop;
 ;;;     :choose a list of pathnames; :cancel none; :close none;
-;;;     :resize width height; :focus focused-p; :drop a list of pathnames.
+;;;     :resize width height; :focus focused-p; :drop a list of pathnames (on a WINDOW), or
+;;;     payload position key (on another node; the source is *UI-DROP-SOURCE*);
+;;;     :drop-text the text dropped on a WINDOW, at most +UI-DROPPED-TEXT-LIMIT+ characters.
 ;;; - ALERT: (ui-dispatch run h :button label) queues the handler paired with
 ;;;   LABEL in its :BUTTONS, as it is (NIL or no such label: dropped).
 ;;; - Echo: before the message is queued, the reported value is recorded in
@@ -191,6 +193,12 @@ UI-SEND, timers, link reports, cancel forms.")
 the event UI-DISPATCH is given, or NIL: the current one. A backend whose display is
 behind the run (a page in another process) binds it around UI-DISPATCH, so that a
 letter typed before a field was shown as read-only is kept.")
+
+(defvar *ui-drop-source* nil
+  "What was dragged in the :drop that UI-DISPATCH is given: the handle of the node; :OUTSIDE,
+when it came from outside the program; or NIL, the backend does not say. A backend binds it
+around UI-DISPATCH, so that the event rules judge its drops as a view's. A drop on a node
+whose source is not known is refused when a rule of the program is about drops.")
 
 (defvar *%view* nil
   "UI thread, around UI-DISPATCH in UI-DELIVER: the id of the sending view.
@@ -1777,6 +1785,7 @@ NIL."
         (cond ((or (null (%current-prop mirror e :enabled))
                    ;; ui-protocol#61: hidden, or inside a disabled or hidden node
                    (%inactive mirror e)) nil)
+              ((and (eq event :drop-text) (not (%dropped-text-p payload))) nil)
               ((and (eq event :button) (typep node 'alert))
                (let ((handler (cdr (assoc (first payload) (alert-buttons node) :test #'equal))))
                  (and handler (values :message handler nil))))
@@ -1810,6 +1819,8 @@ handler and :REDACTED."
              (and (or payload (rest handler))
                   (append (and handler (symbolp (first handler)) (list (first handler)))
                           (list :redacted))))
+            ;; from another program: nobody knows what is in it
+            ((eq event :drop-text) (append handler (list :redacted)))
             ((and payload
                   (case event
                     (:submit (cl:some #'secret-p (%subtree-mnodes mnode)))
@@ -1856,19 +1867,34 @@ names what it read."
   "UI thread: is EVENT on HANDLE the display's own (no view's, no agent's: they
 were judged before UI-DISPATCH), one the rules judge for the display too
 (%RULED-EVENT-P), and refused by the run's event rules? It was made at
-*UI-DISPLAY-COMMIT*. TOLD: %ROWS-TOLD of PAYLOAD."
+*UI-DISPLAY-COMMIT*. TOLD: %ROWS-TOLD of PAYLOAD. A :drop whose *UI-DROP-SOURCE* is
+the handle of no mounted node is refused before a rule sees it (ui-protocol#110)."
   (and (null *%view*)
        (null *%ticket*)
-       (let ((mnode (%mirror-node (%run-mirror run) handle)))
-         (and mnode (%ruled-event-p (mnode-node mnode) event)))
-       (%refusal run :display
-                 (%event-facts run :display :display handle event
-                               (or *ui-display-commit* (%run-commit run))
-                               payload :told told))
+       (let ((mnode (%mirror-node (%run-mirror run) handle))
+             (source (and (eq event :drop) *ui-drop-source*)))
+         (or (and (integerp source) (null (%mirror-node (%run-mirror run) source)))
+             (and mnode
+                  (%ruled-event-p (mnode-node mnode) event)
+                  (%refusal run :display
+                            (%event-facts run :display :display handle event
+                                          (or *ui-display-commit* (%run-commit run))
+                                          payload :told told :source source)))))
        t))
+
+(defun %warn-of-dropped-text (run mirror handle)
+  "Tell the program that a text dropped on the window HANDLE, which takes one, was refused
+-> NIL."
+  (let ((mnode (%mirror-node mirror handle)))
+    (when (and mnode (node-handler (mnode-node mnode) :drop-text))
+      (ui-backend-warn run 'ui-dispatch
+                       :message (format nil "what was dropped on a window is not a text of at most ~D characters"
+                                        +ui-dropped-text-limit+)))
+    nil))
 
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
+  (check-type *ui-drop-source* (or null integer (eql :outside)))
   (let ((*%sender* (%sender run)))
     (%note-principal run *%sender*)
     (if (eql handle 0)
@@ -1911,4 +1937,7 @@ were judged before UI-DISPATCH), one the rules judge for the display too
                        (when (%run-echo-ruled run)
                          (%owe run handle prop (first payload) (or *%view* :display) class)))
                      (%send run message shown)
-                     message))))))))))
+                     message)
+                    ((nil)
+                     (when (and (eq event :drop-text) (null *%view*) (not (%dropped-text-p payload)))
+                       (%warn-of-dropped-text run mirror handle))))))))))))

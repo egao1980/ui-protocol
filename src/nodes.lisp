@@ -80,7 +80,8 @@
 ;;;   submit-button  (:label :name :value :on-click) C
 ;;;   chart          (:kind :title :description :legend :width :height :bins :series :x-axis :y-axis) C
 ;;;   window         (:title :width :height :min-width :min-height :resizable
-;;;                   :on-close :on-resize :on-focus :on-drop) C
+;;;                   :on-close :on-resize :on-focus :on-drop) C, then of the
+;;;                  extension tail :on-drop-text
 ;;;   menu-bar       C
 ;;;   menu           (:label) C
 ;;;   menu-item      (:label :shortcut :checked :on-click) C
@@ -258,7 +259,8 @@
    (resizable :initarg :resizable :initform t :reader window-resizable-p)
    (on-resize :initarg :on-resize :initform nil)
    (on-focus :initarg :on-focus :initform nil)
-   (on-drop :initarg :on-drop :initform nil)))
+   (on-drop :initarg :on-drop :initform nil)
+   (on-drop-text :initform nil)))
 
 (defclass menu-bar (ui-container) ())
 
@@ -411,6 +413,15 @@ that uses neither is made with the initargs of 0.7.0, at 0.7.0's cost."
   "May OBJECT be a node's key (compared with EQUAL)? Handler data, not NIL."
   (and object (%handler-data-p object)))
 
+(defconstant +ui-dropped-text-limit+ 1000000
+  "How many characters a text dropped on a window has at most (the event :DROP-TEXT). A longer
+one is refused whole. A backend need not read more than one character over it.")
+
+(defun %dropped-text-p (payload)
+  "Is PAYLOAD, of a :DROP-TEXT, one text within the limit?"
+  (and (consp payload) (null (rest payload)) (stringp (first payload))
+       (<= (length (first payload)) +ui-dropped-text-limit+)))
+
 (defun %drawing-size-p (object)
   (or (null object) (typep object '(real 0))))
 
@@ -432,6 +443,7 @@ that uses neither is made with the initargs of 0.7.0, at 0.7.0's cost."
     (:pointer-rate nil %pointer-rate-p :pointer-rate)
     (:on-pointer on-pointer %handler-data-p :handler)
     (:on-key on-key %handler-data-p :handler)
+    (:on-drop-text on-drop-text %handler-data-p :handler)
     (:on-open on-open %handler-data-p :handler)
     (:initial initial nil nil)
     (:tooltip tooltip %tooltip-p :tooltip)
@@ -539,6 +551,7 @@ node's tail. The last form of every constructor. Returns NODE."
     ;; slice UN: a combobox's :search, a context menu's :open
     (:search . on-search) (:open . on-open)
     (:pointer . on-pointer)
+    (:drop-text . on-drop-text)
     (:key . on-key))
   "Event keyword -> the handler slot it uses (protocol data, src/nodes.lisp header).")
 
@@ -1209,7 +1222,8 @@ string, or its PRINC text."
     (%tree-error value :size)))
 
 (defun window (children &key key title width height min-width min-height (resizable t)
-                          on-close on-resize on-focus on-drop (enabled t) (visible t) a11y
+                          on-close on-resize on-focus on-drop on-drop-text
+                          (enabled t) (visible t) a11y
                           tooltip context-menu busy drag)
   (%check-label title)
   (mapc #'%check-size (list width height min-width min-height))
@@ -1221,6 +1235,7 @@ string, or its PRINC text."
                           :on-close on-close :on-resize on-resize :on-focus on-focus
                           :on-drop on-drop :enabled enabled :visible visible :a11y a11y)
    ;; :ON-DROP is the window's own prop since 0.1.0, not an extension prop
+   :on-drop-text on-drop-text
    :tooltip tooltip :context-menu context-menu :busy busy :drag drag))
 
 (defun menu-bar (menus &key key (enabled t) (visible t) a11y
