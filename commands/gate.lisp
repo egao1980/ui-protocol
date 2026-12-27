@@ -53,13 +53,16 @@ UI thread. TOLD: (outcome commit), what the calling thread is told, after the co
       (setf (request-outcome request) (list status reason missing)))))
 
 (defun tell-outcome (request)
-  "The command that tells the outcome of REQUEST to its caller, after the commit."
+  "The command that tells the outcome of REQUEST to its caller, after the commit. An outcome
+that was told keeps its commit: SETTLE and the fence both tell the first one."
   (let ((run ui-protocol:*ui*))
     (ui-protocol:effect
      (lambda ()
        (bt:with-lock-held ((request-lock request))
-         (setf (request-told request)
-               (list (request-outcome request) (ui-protocol:ui-run-commit run)))
+         (let ((outcome (request-outcome request)))
+           (unless (and outcome (eq outcome (first (request-told request))))
+             (setf (request-told request)
+                   (list outcome (ui-protocol:ui-run-commit run)))))
          (bt:condition-notify (request-condvar request)))
        nil))))
 

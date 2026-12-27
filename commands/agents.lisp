@@ -105,7 +105,8 @@ names, or NIL."
               (t (multiple-value-bind (read problem)
                      (examine (lambda ()
                                 (command-protocol:validate-invocation
-                                 (cons (command-protocol:command-name command) (rest list))
+                                 (cons (command-protocol:command-name command)
+                                       (copy-arguments (rest list)))
                                  :coerce t)))
                    (values command read problem)))))))
 
@@ -172,8 +173,7 @@ wait."
       ;; one answer for a command that is not declared and one that is not listed
       (return-from run-for-agent
         (values nil :refused (if (eq problem :unreadable) :unreadable :unknown-command))))
-    (when (or (eq problem :secret-argument) (and read (supplies-secret-p read)))
-      (return-from run-for-agent (values command :refused :secret-argument)))
+    ;; access first: who may not act is not told which commands take a secret
     (let ((granted
             (handler-case
                 (eq :ask (policy-protocol:decision-effect
@@ -183,9 +183,11 @@ wait."
                            :context (list (effect-fact command)))))
               (ui-protocol:ui-not-actionable ()
                 (return-from run-for-agent (values command :refused :not-allowed))))))
-      (if problem
-          (values command :refused problem)
-          (multiple-value-call #'values command (send-request read run granted wait))))))
+      (cond ((or (eq problem :secret-argument) (and read (supplies-secret-p read)))
+             (values command :refused :secret-argument))
+            (problem (values command :refused problem))
+            (t (multiple-value-call #'values
+                                    command (send-request read run granted wait)))))))
 
 (defun ui-run-command (invocation &key run wait)
   "Any thread. Run INVOCATION, a line as the palette reads one or a list (NAME . PLIST), in

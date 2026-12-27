@@ -6,7 +6,8 @@
 ;;; - An argument is secret when its declaration has :ANNOTATIONS (:UI (:SECRET T)).
 ;;; - No condition of command-protocol or schema-protocol leaves this file: they hold
 ;;;   values. What is left of one is a reason.
-;;; - The shape of an invocation is checked before anything walks it.
+;;; - The shape of an invocation is checked before anything walks it, and what is walked is a
+;;;   copy with a limit: circular data ends there, and a yes is to what was shown.
 
 (defun argument-options (argument)
   "The slot options of ARGUMENT, a plist."
@@ -59,6 +60,36 @@
                        (type-error () nil))))
          (and length (oddp length)))))
 
+(defconstant +cons-limit+ 10000
+  "The most conses the arguments of one invocation may have.")
+
+(defconstant +depth-limit+ 500
+  "The deepest nesting an argument may have.")
+
+(defun copy-arguments (arguments)
+  "ARGUMENTS, a plist, with its conses and strings copied: nobody changes it afterwards.
+Other objects stay as they are. An error when it is over a limit, as circular data is."
+  (let ((conses 0))
+    (labels ((copy (object depth)
+               (typecase object
+                 (string (copy-seq object))
+                 (cons (copy-conses object (1+ depth)))
+                 (t object)))
+             (copy-conses (list depth)
+               (when (> depth +depth-limit+)
+                 (error "The arguments are nested too deeply."))
+               (loop with copy = (list nil)
+                     with last = copy
+                     for rest = list then (cdr rest)
+                     while (consp rest)
+                     do (when (> (incf conses) +cons-limit+)
+                          (error "The arguments are too long or circular."))
+                        (setf (cdr last) (list (copy (car rest) depth))
+                              last (cdr last))
+                     finally (setf (cdr last) (copy rest depth))
+                             (return (cdr copy)))))
+      (copy arguments 0))))
+
 (defun examine (reader)
   "What READER, a function that validates an invocation, returns -> (values invocation
 problem). An argument that does not fit or is unknown is left out, and PROBLEM is
@@ -87,15 +118,16 @@ none: PROBLEM is then :UNREADABLE, :UNKNOWN-COMMAND or :INVALID."
 
 (defun normalize (invocation)
   "INVOCATION validated with coercion, its sealed values opened -> (values invocation nil),
-or (values nil :invalid)."
+or (values nil :invalid). It shares no list and no string with INVOCATION."
   (multiple-value-bind (normal problem)
       (if (invocation-shape-p invocation)
           (examine (lambda ()
                      (command-protocol:validate-invocation
                       (cons (first invocation)
-                            (loop for (key value) on (rest invocation) by #'cddr
-                                  collect key
-                                  collect (if (sealed-p value) (sealed-value value) value)))
+                            (copy-arguments
+                             (loop for (key value) on (rest invocation) by #'cddr
+                                   collect key
+                                   collect (if (sealed-p value) (sealed-value value) value))))
                       :coerce t)))
           (values nil :invalid))
     (if problem
