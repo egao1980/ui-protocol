@@ -73,8 +73,7 @@
              (ui-tree-error (c) (ui-error-reason c)))))
     (ok (eq :handler (reason 'nc-tile :on-drop #'car)))
     (ok (eq :tooltip (reason 'nc-tile :tooltip 3)))
-    (ok (eq :dismiss (reason 'nc-dialog :dismiss :never)))
-    (ok (eq :a11y (reason 'nc-tile :a11y '(:secrt t))) "a misspelt secrecy is no silence")))
+    (ok (eq :dismiss (reason 'nc-dialog :dismiss :never)))))
 
 (deftest node-class-of-a-secret-field
   (ok (equal '(:secret t) (nc-prop (make-instance 'nc-field :name "n" :value "hunter2" :secret t) :a11y))

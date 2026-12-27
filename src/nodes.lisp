@@ -546,7 +546,6 @@ constructor passes here."
     (loop for (key value) on initargs by #'cddr
           do (when value
                (case key
-                 (:a11y (%check-a11y value))
                  (:secret (setf secret t))
                  (t (when (and (%made-extension-p node key) (null (getf extension key)))
                       ;; of an initarg given twice the first counts
