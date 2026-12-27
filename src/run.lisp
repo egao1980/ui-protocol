@@ -160,6 +160,15 @@
 ;;; - A trial sees what the real call would: the queued messages before it
 ;;;   are folded first, on a scratch model.
 
+;;; ---- 0.21.0 ----
+;;; - A run whose UI thread has ended (ui-protocol#17). No call waits for it: UI-CALL,
+;;;   UI-ACT and the reads of other threads signal UI-DEAD-THREAD, whose restart ADOPT-RUN
+;;;   is there when the backend may be driven by another thread (BACKEND-ADOPTABLE-P);
+;;;   UI-RUN-STATE and UI-RUNS say :THREAD-ENDED; UI-STOP ends the run on the calling
+;;;   thread. The rules: src/engine.lisp.
+;;; - The rows of a table with :ROW-KEY (ui-protocol#101): a backend sends :SELECT and
+;;;   :ACTIVATE with indices as before, the message has the keys. src/nodes.lisp, "Row keys".
+
 (defvar *ui* nil
   "The current run: bound on the UI thread while a run works.")
 
@@ -186,6 +195,9 @@ letter typed before a field was shown as read-only is kept.")
 (defvar *%view* nil
   "UI thread, around UI-DISPATCH in UI-DELIVER: the id of the sending view.
 UI-SEND puts it into the queue item, as it does the agent ticket.")
+
+(defvar *%view-commit* nil
+  "UI thread, around UI-DISPATCH in UI-DELIVER: the commit the view's event was made at.")
 
 (defvar *%ticket* nil
   "UI thread, around BACKEND-PERFORM: the ticket of the agent action being
@@ -316,6 +328,9 @@ of the nodes a view is not told all of. TURNS (0.14.0): (((class . root) . ops)
    (commit :initform 0 :reader ui-run-commit :accessor %run-commit)
    (commit-history :initarg :commit-history :initform 32 :reader %run-commit-history)
    (commit-log :initform nil :accessor %run-commit-log)
+   ;; 0.21.0: (n handle . keys), newest first: until commit N the keyed table
+   ;; HANDLE had the row keys KEYS (src/nodes.lisp, "Row keys")
+   (old-row-keys :initform nil :accessor %run-old-row-keys)
    (views :initform nil :accessor %run-views)
    (used-view-ids :initform (make-hash-table :test 'equal) :reader %run-used-view-ids)
    (away-timeout :initarg :away-timeout :initform nil :reader ui-run-away-timeout)
@@ -411,8 +426,26 @@ reported value, and which view is asked."
                                  :ui-thread (bt:current-thread)
          view-options))
 
+(defmethod print-object ((run ui-run) stream)
+  ;; also of an instance whose making failed
+  (print-unreadable-object (run stream :type t)
+    (when (slot-boundp run 'name)
+      (format stream "~S ~(~A~)" (ui-run-name run) (%run-state-told run)))))
+
 (defun %run-live-p (run)
   (eq (%run-state run) :running))
+
+(defun %thread-ended-p (run)
+  "Any thread: is RUN live with nobody to drive it, its UI thread having ended
+(ui-protocol#17)?"
+  (and (%run-live-p run)
+       (let ((thread (%run-ui-thread run)))
+         (and thread (not (bt:thread-alive-p thread))))))
+
+(defun %run-state-told (run)
+  "Any thread: RUN's state as it is told, :THREAD-ENDED for a live run whose UI thread
+has ended."
+  (if (%thread-ended-p run) :thread-ended (%run-state run)))
 
 (defun %run-ended-p (run)
   "Has RUN ended (a quit, a stop or an abort)? A run that was never started
@@ -615,10 +648,25 @@ has: UI-ERROR with the restart USE-VALUE (another name, checked again)."
       (setf (%box-values box) values (%box-condition box) condition (%box-done box) t)
       (bt:condition-notify (%box-cv box)))))
 
-(defun %box-wait (box)
-  (bt:with-lock-held ((%box-lock box))
-    (loop until (%box-done box)
-          do (bt:condition-wait (%box-cv box) (%box-lock box))))
+(defparameter +thread-check-seconds+ 1/4
+  "How often a wait for the UI thread looks whether that thread still runs. An answer
+wakes the wait at once.")
+
+(defun %box-wait (box run operation)
+  "Wait for BOX, which RUN's UI thread is to finish -> its values, or its condition
+signalled here. When that thread ends first: UI-DEAD-THREAD for OPERATION. The restart
+ADOPT-RUN runs what is queued on this thread, BOX's call too; left without it, BOX is
+given up, and its call will not run later behind the caller's back."
+  (loop until (%box-wait-seconds box +thread-check-seconds+)
+        do (when (and (%thread-ended-p run) (not (%box-done box)))
+             (let ((adopted nil))
+               (unwind-protect (progn (%adopt-or-fail run operation)
+                                 (setf adopted t))
+                 (unless adopted
+                   (bt:with-lock-held ((%run-lock run))
+                     (setf (%run-waiters run) (remove box (%run-waiters run))))
+                   (%box-finish box nil nil))))
+             (%run-step run operation)))
   (if (%box-condition box)
       (error (%box-condition box))
       (values-list (%box-values box))))
@@ -1013,6 +1061,13 @@ an action from another thread waits."
 (defstruct (%watch (:constructor %make-watch (hub function &optional commit)))
   hub function (active t) (commit nil))
 
+(defmethod print-object ((hub %hub) stream)
+  (print-unreadable-object (hub stream :type t :identity t)))
+
+(defmethod print-object ((watch %watch) stream)
+  "The token of UI-WATCH. Its slots lead back to it (#17)."
+  (print-unreadable-object (watch stream :type t :identity t)))
+
 (defun %hub-add (hub function &optional commit)
   "Any thread -> the new watch (UI-WATCH's token). COMMIT true: its plists end
 with :COMMIT N."
@@ -1151,6 +1206,31 @@ that the backend's own display is owed."
         when (member :display audience)
           collect (list :set handle prop value)))
 
+(defun %row-keys-kept (run)
+  "The oldest commit of RUN whose row keys are known. They are kept as long as commits
+are, and for 32 commits at least: the display may be behind when the run keeps none."
+  (- (%run-commit run) (max 32 (%run-commit-history run))))
+
+(defun %note-row-keys (run parts)
+  "UI thread, with RUN's new commit: keep the row keys of the keyed tables whose rows
+changed. PARTS: (class ops old new) per mirror."
+  (loop for (nil ops old new) in parts
+        when (and old new)
+          do (let ((seen '()))
+               (loop for (kind handle prop) in ops
+                     when (and (eq kind :set) (member prop '(:rows :row-keys))
+                               (not (member handle seen)))
+                       do (push handle seen)
+                          (let ((before (%mirror-node old handle)))
+                            (when (and before (%keyed-table-p (mnode-node before)))
+                              (push (list* (%run-commit run) handle
+                                           (%table-keys (mnode-node before)))
+                                    (%run-old-row-keys run)))))))
+  (when (%run-old-row-keys run)
+    (let ((kept (%row-keys-kept run)))
+      (setf (%run-old-row-keys run)
+            (delete-if (lambda (entry) (<= (first entry) kept)) (%run-old-row-keys run))))))
+
 (defun %note-commit (run ops old new &optional parts echoes)
   "UI thread, in %COMMIT-TREE before the ops reach the backend: RUN's next
 commit. OPS (possibly none, since slice UV) took the run's mirror from OLD to
@@ -1189,6 +1269,7 @@ sees them."
             (push (cons n extra) (%run-extras run))))))
     (setf (%run-last-commit run) (list n entry extra)
           (%run-commit run) n)
+    (%note-row-keys run (cons (list nil ops old new) parts))
     (%base-commit run n ops old new dropped parts also-dropped)))
 
 (defun %commit-tree (run tree &optional decided (class-trees :kept))
@@ -1524,8 +1605,54 @@ is to hear the first one. No BACKEND-QUIT: the loop has already exited."
 (defun ui-send (message &optional (run *ui*))
   (%send run message))
 
+(defun ui-adopt-run (run)
+  (%check-run run 'ui-adopt-run)
+  (unless (%ui-thread-p run)
+    (let ((refused
+            (if (not (backend-adoptable-p (ui-run-backend run)))
+                "its backend cannot go on with another UI thread"
+                ;; the check and the change are one step: of two threads one gets it
+                (bt:with-lock-held ((%run-lock run))
+                  (cond ((not (%run-live-p run)) "it is not live")
+                        ((not (%thread-ended-p run)) "its UI thread still runs")
+                        (t (setf (%run-ui-thread run) (bt:current-thread))
+                           nil))))))
+      (when refused
+        (error 'ui-error :message (format nil "UI-ADOPT-RUN of the run ~S: ~A"
+                                          (ui-run-name run) refused)))))
+  run)
+
+(defun %adopt-or-fail (run operation)
+  "Any thread: RUN's UI thread has ended. Signal it for OPERATION; return when the
+restart ADOPT-RUN made this thread the UI thread."
+  (restart-case (error 'ui-dead-thread :run run :operation operation
+                                       :thread (%run-ui-thread run))
+    (adopt-run ()
+      :report "Go on with the run on this thread."
+      :test (lambda (condition)
+              (declare (ignore condition))
+              (backend-adoptable-p (ui-run-backend run)))
+      (ui-adopt-run run))))
+
+(defun %run-boxed (run box function)
+  "UI thread: FUNCTION for the caller that waits on BOX, who gets its values, or its
+error to signal again. Left by a throw or a restart (ABORT-RUN, the ABORT of a REPL),
+the caller hears of that instead of waiting."
+  (bt:with-lock-held ((%run-lock run))
+    (setf (%run-waiters run) (remove box (%run-waiters run))))
+  (let ((values nil)
+        (condition (make-condition 'ui-error
+                                   :message "the UI thread left the UI-CALL before it was done")))
+    (unwind-protect
+         (multiple-value-setq (values condition)
+                              (handler-case (values (multiple-value-list (funcall function)) nil)
+                                (error (c) (values nil c))))
+      (%box-finish box values condition))))
+
 (defun ui-call (function &key (run *ui*) wait)
   (%check-run run 'ui-call)
+  (when (and wait (%thread-ended-p run))
+    (%adopt-or-fail run 'ui-call))
   (cond ((%ui-thread-p run) (funcall function))
         ((not wait)
          (when (%run-live-p run)
@@ -1540,18 +1667,18 @@ is to hear the first one. No BACKEND-QUIT: the loop has already exited."
              (error 'ui-error :message "UI-CALL :WAIT T after the run ended"))
            (backend-call (ui-run-backend run)
                          (lambda ()
-                           (bt:with-lock-held ((%run-lock run))
-                             (setf (%run-waiters run) (remove box (%run-waiters run))))
-                           ;; capture and transfer: the caller signals it again
-                           (multiple-value-bind (values condition)
-                               (handler-case (values (multiple-value-list (funcall function)) nil)
-                                 (error (c) (values nil c)))
-                             (%box-finish box values condition))))
-           (%box-wait box)))))
+                           (unless (%box-done box)
+                             (%run-boxed run box function))))
+           (%box-wait box run 'ui-call)))))
 
 (defun ui-stop (&optional (run *ui*))
   (%check-run run 'ui-stop)
-  (ui-call (lambda () (%quit run)) :run run)
+  (cond ((not (%thread-ended-p run))
+         (ui-call (lambda () (%quit run)) :run run))
+        ;; nobody would take the call (ui-protocol#17)
+        ((backend-adoptable-p (ui-run-backend run))
+         (%quit (ui-adopt-run run)))
+        (t (%run-end run :aborted)))
   nil)
 
 (defun ui-model (&optional (run *ui*))
@@ -1590,6 +1717,37 @@ the backend's own display."
     (cond (view (%view-principal view))
           (*%ticket* (list :agent (%ticket-agent *%ticket*)))
           (t +display-principal+))))
+
+(defun %keys-at (run mnode commit)
+  "UI thread: the row keys that MNODE, a keyed table, had at COMMIT (NIL: now), or NIL when
+that is not known any more."
+  (let ((keys (%table-keys (mnode-node mnode))))
+    (cond ((null commit) keys)
+          ((< commit (%row-keys-kept run)) nil)
+          (t (loop for (n handle . old) in (%run-old-row-keys run)
+                   while (> n commit)
+                   when (eql handle (mnode-handle mnode))
+                     do (setf keys old))
+             keys))))
+
+(defun %rows-told (run mirror mnode event payload &key commit outsider)
+  "UI thread: PAYLOAD of EVENT on MNODE (or NIL) of MIRROR as the program is told it ->
+(values payload gone-p). In the :select or :activate of a table with row keys the rows are
+their keys, those they had at COMMIT (NIL: now). GONE-P: one of them has no row any more,
+or OUTSIDER, a view, names a row of a secret table, whose rows it was not told. Everything
+else is PAYLOAD itself."
+  (let ((node (and mnode (mnode-node mnode))))
+    (if (not (and payload (member event '(:select :activate)) (%keyed-table-p node)))
+        (values payload nil)
+        (let* ((keys (if (and outsider (%secrecy mirror mnode))
+                         nil
+                         (%keys-at run mnode commit)))
+               (named (if (eq event :select) (first payload) (list (first payload))))
+               (told (and (%proper-list-p named)
+                          (mapcar (lambda (index) (%key-at node keys index)) named))))
+          (values (cons (if (eq event :select) told (first told)) (rest payload))
+                  (or (not (%proper-list-p named))
+                      (and (member nil told) t)))))))
 
 (defun %event-message (mirror handle event payload)
   "What UI-DISPATCH does with EVENT on the node HANDLE (not 0) of MIRROR ->
@@ -1680,11 +1838,11 @@ names what it read."
       (and (eq event :drop) (not (typep node 'window)))
       (and (%ext-prop node :read-only) (%reported-prop node event) t)))
 
-(defun %display-refused-p (run handle event payload)
+(defun %display-refused-p (run handle event payload told)
   "UI thread: is EVENT on HANDLE the display's own (no view's, no agent's: they
 were judged before UI-DISPATCH), one the rules judge for the display too
 (%RULED-EVENT-P), and refused by the run's event rules? It was made at
-*UI-DISPLAY-COMMIT*."
+*UI-DISPLAY-COMMIT*. TOLD: %ROWS-TOLD of PAYLOAD."
   (and (null *%view*)
        (null *%ticket*)
        (let ((mnode (%mirror-node (%run-mirror run) handle)))
@@ -1692,49 +1850,51 @@ were judged before UI-DISPATCH), one the rules judge for the display too
        (%refusal run :display
                  (%event-facts run :display :display handle event
                                (or *ui-display-commit* (%run-commit run))
-                               payload))
+                               payload :told told))
        t))
 
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
   (let ((*%sender* (%sender run)))
     (%note-principal run *%sender*)
-    (cond
-      ((eql handle 0)
-       (%dispatch-app run event payload))
-      ;; slice UN: the display's own selection or drop is judged by the
-      ;; event rules, as a view's and an agent's are, and dropped when refused
-      ((%display-refused-p run handle event payload)
-       nil)
-      (t
-       ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
-       ;; of the sending view's class (UI-DELIVER), else the run's own
-       (let* ((class (%sender-class run))
-              (shown (%shown-message (%mirror-of run class) handle event payload)))
-         (multiple-value-bind (kind message prop)
-             (%event-message (%mirror-of run class) handle event payload)
-           (case kind
-             (:quit (%quit run)
-              :quit)
-             (:state
-              ;; slice UN, a view-owned prop: no echo; the sender's view
-              ;; now shows the value, which its restoration record keeps.
-              ;; The message, when there is a handler, goes as usual
-              (%owned-write run (or *%view* :display)
-                            (%mirror-path (%mirror-of run class) handle)
-                            prop (first payload))
-              (when message
-                (%send run message shown))
-              (values message :state))
-             (:message
-              (when prop
-                ;; the echo: a change of the commit being made, by the sender
-                (setf (%mirror-of run class)
-                      (%mirror-echo (%mirror-of run class) handle prop (first payload)))
-                (%base-echo run handle prop *%sender* *%view* (null class))
-                ;; who else is owed the value is asked with the commit, and
-                ;; only when a rule can owe it to someone
-                (when (%run-echo-ruled run)
-                  (%owe run handle prop (first payload) (or *%view* :display) class)))
-              (%send run message shown)
-              message))))))))
+    (if (eql handle 0)
+        (%dispatch-app run event payload)
+        ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
+        ;; of the sending view's class (UI-DELIVER), else the run's own
+        (let* ((class (%sender-class run))
+               (mirror (%mirror-of run class)))
+          ;; TOLD: the payload for the program, a keyed table's rows by their keys
+          (multiple-value-bind (told gone)
+              (%rows-told run mirror (%mirror-node mirror handle) event payload
+                          :commit (if *%view* *%view-commit* *ui-display-commit*)
+                          :outsider (and *%view* t))
+            ;; slice UN: the display's own selection or drop is judged by the
+            ;; event rules, as a view's and an agent's are, and dropped when refused
+            (unless (or gone (%display-refused-p run handle event payload told))
+              (let ((shown (%shown-message mirror handle event told)))
+                (multiple-value-bind (kind message prop)
+                    (%event-message mirror handle event told)
+                  (case kind
+                    (:quit (%quit run)
+                     :quit)
+                    (:state
+                     ;; slice UN, a view-owned prop: no echo; the sender's view
+                     ;; now shows the value, which its restoration record keeps.
+                     ;; The message, when there is a handler, goes as usual
+                     (%owned-write run (or *%view* :display) (%mirror-path mirror handle)
+                                   prop (first payload))
+                     (when message
+                       (%send run message shown))
+                     (values message :state))
+                    (:message
+                     (when prop
+                       ;; the echo: a change of the commit being made, by the sender
+                       (setf (%mirror-of run class)
+                             (%mirror-echo (%mirror-of run class) handle prop (first payload)))
+                       (%base-echo run handle prop *%sender* *%view* (null class))
+                       ;; who else is owed the value is asked with the commit, and
+                       ;; only when a rule can owe it to someone
+                       (when (%run-echo-ruled run)
+                         (%owe run handle prop (first payload) (or *%view* :display) class)))
+                     (%send run message shown)
+                     message))))))))))

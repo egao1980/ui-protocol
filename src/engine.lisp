@@ -146,7 +146,7 @@
 
 (defun ui-run-state (run)
   (%check-run run 'ui-run-state)
-  (%run-state run))
+  (%run-state-told run))
 
 (defun ui-run-ui-thread (run)
   (%check-run run 'ui-run-ui-thread)
@@ -227,3 +227,15 @@ of CAUSE. Every call warns, so a backend that fails on each frame calls it once.
                                      :cause cause :message message)))
       (ui-run-enqueue-call run (lambda () (%warn-of-trouble condition))))
     t))
+
+;;; ---- a run whose UI thread has ended (0.21.0, ui-protocol#17) ----
+;;; (ui-run-state run) -> also :THREAD-ENDED: the run is live (UI-RUN-LIVE-P, UI-RUNS,
+;;;   FIND-UI-RUN) and nobody drives it. UI-RUNS says so too.
+;;; Whatever waits for the UI thread (UI-CALL with :WAIT T and all that goes through it:
+;;;   UI-TREE, UI-FIND, UI-ACT, UI-MODEL, UI-WAIT-FOR, ...) signals UI-DEAD-THREAD, at once
+;;;   or within half a second of the thread's end; restart ADOPT-RUN.
+;;; (ui-adopt-run run) any thread -> RUN, whose UI thread is now the calling thread, when
+;;;   its own has ended and BACKEND-ADOPTABLE-P; else UI-ERROR. What is queued waits for the
+;;;   next batch. A no-op on the UI thread.
+;;; (ui-stop run) ends such a run on the calling thread: as :quit does (:DONE) where the
+;;;   backend can be adopted, else as :ABORTED with no call of the backend.

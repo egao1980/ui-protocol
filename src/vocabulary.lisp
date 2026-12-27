@@ -67,6 +67,9 @@
 ;;; ---- Canvas components first (O1, O2): each the ui subclass of the canvas
 ;;; 0.9.0 class of its name ----
 
+;;; 0.21.0 (ui-protocol#101): a table's tail has :ROW-KEYS after :ON-SELECT, the keys of the
+;;; :ROWS shown, when the table was given :ROW-KEY (src/nodes.lisp, "Row keys").
+
 (defclass heading (canvas:heading ui-node) ())
 (defclass separator (canvas:separator ui-node) ())
 (defclass progress (canvas:progress ui-node) ())

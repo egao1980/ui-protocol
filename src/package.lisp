@@ -205,6 +205,10 @@
    #:backend-text-selection
    #:ui-node-name
    #:ui-backend-warning
-   #:ui-backend-warn))
+   #:ui-backend-warn
+   #:ui-adopt-run
+   #:adopt-run
+   #:ui-dead-thread
+   #:backend-adoptable-p))
 
 (in-package #:ui-protocol)
