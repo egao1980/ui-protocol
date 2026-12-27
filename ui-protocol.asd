@@ -87,10 +87,30 @@
                (:file "panels")
                (:file "tool")))
 
+;; Slice UC (brief: "UC contract, the ui half"): commands declared with
+;; command-protocol as buttons, menu items, a palette, forms and agent actions.
+;; ui-protocol itself does not load command-protocol.
+(defsystem "ui-protocol/commands"
+  :description "Declared commands (command-protocol) in a ui-protocol program: nodes that follow a command's availability, the gate every invocation goes through, the approval, the form for missing arguments, the palette, and the commands as agent actions"
+  :depends-on ("ui-protocol"
+               (:version "command-protocol" "0.1.2")
+               "schema-protocol"
+               (:version "policy-protocol" "0.6.1")
+               (:version "log-protocol" "0.3.0")
+               "bordeaux-threads")
+  :pathname "commands"
+  :serial t
+  :components ((:file "package")
+               (:file "commands")))
+
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
                ;; slice UT
                "ui-protocol/debugger"
+               ;; slice UC
+               "ui-protocol/commands"
+               (:version "command-protocol" "0.1.2")
+               "schema-protocol"
                "policy-protocol" "log-protocol"
                ;; slice UR: a proof's fact, and a backend without aggregates
                "logic-protocol"
@@ -188,7 +208,16 @@
                (:file "drawing-view-test")
                (:file "drop-source-test")
                (:file "submit-fields-test")
-               (:file "tree-data-test"))
+               (:file "tree-data-test")
+               ;; slice UC, the ui half (command-support has the helpers of the seven)
+               (:file "command-support")
+               (:file "command-node-test")
+               (:file "command-gate-test")
+               (:file "command-approval-test")
+               (:file "command-form-test")
+               (:file "command-secret-test")
+               (:file "command-palette-test")
+               (:file "command-agent-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
