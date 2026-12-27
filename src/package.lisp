@@ -209,6 +209,8 @@
    #:ui-adopt-run
    #:adopt-run
    #:ui-dead-thread
-   #:backend-adoptable-p))
+   #:backend-adoptable-p
+   #:+ui-dropped-text-limit+
+   #:*ui-drop-source*))
 
 (in-package #:ui-protocol)

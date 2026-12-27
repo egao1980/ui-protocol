@@ -614,6 +614,8 @@ on a view-owned prop is applied with or without a handler."
                      (multiple-value-bind (because proof)
                          (%explain-refusal run id reason rank facts)
                        (refused reason because proof)))
+                    ((and (eq name :drop-text) (not (%dropped-text-p payload)))
+                     (refused :drop-text (list (first facts)) nil))
                     ;; a row of a keyed table whose record is gone since COMMIT
                     (gone (refused :stale (list (first facts) (list :row-gone id)) nil))
                     ;; the view's event, also inside an agent's action (the
