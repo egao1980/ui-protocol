@@ -293,6 +293,9 @@ string. A node marked :A11Y (:SECRET T) has its public words only (0.13.0): the
   (define-focusable button canvas:submit-button canvas:text-input canvas:textarea
     canvas:number-input canvas:date-input canvas:checkbox canvas:select-input))
 
+(defmethod %focusable-p ((node drawing-view))
+  (and (node-handler node :key) t))
+
 (defun %takes-event-p (node event)
   "Does NODE take EVENT by its handler, or because the prop it reports is view-owned?"
   (or (node-handler node event) (%owned-prop node event)))

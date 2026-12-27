@@ -256,15 +256,22 @@ removals in sibling order), any other by one walk that stops at it."
 (defun %log-op (backend &rest op)
   (push (copy-tree op) (%log backend)))
 
+(defun %check-drawing (node draw-list)
+  "As a backend that draws: a DRAWING-VIEW's DRAW-LIST that is none is an error of the op."
+  (when (typep node 'stack-ui:drawing-view)
+    (stack-canvas:validate-draw-list draw-list)))
+
 (defmethod stack-ui:backend-create ((b headless-backend) handle node props)
   (%refuse-op b :create)
+  (%check-drawing node (cdr (assoc :draw-list props)))
   (let ((class (class-name (class-of node))))
     (setf (gethash handle (%native b)) (%entry class (%native-props class props)))
     (%log-op b :create handle class props)))
 
 (defmethod stack-ui:backend-set ((b headless-backend) handle prop value node)
-  (declare (ignore node))
   (%refuse-op b :set)
+  (when (eq prop :draw-list)
+    (%check-drawing node value))
   (let* ((entry (gethash handle (%native b)))
          (cell (assoc prop (second entry))))
     (if cell
