@@ -29,6 +29,11 @@
 ;;; the previous tree (no ops for this batch). ABORT-RUN ends the run:
 ;;; RUN-UI returns NIL, BACKEND-STOP still runs.
 
+;;; 0.20.0 (ui-protocol#103): UI-BACKEND-WARNING, a WARNING and no UI-ERROR, with the
+;;; slots message, backend, operation and cause under UI-ERROR's readers. The backend
+;;; went on. UI-BACKEND-WARN (src/engine.lisp) signals it; restarts: MUFFLE-WARNING and
+;;; ABORT-RUN.
+
 (define-condition ui-error (error)
   ((message :initarg :message :initform nil :reader ui-error-message))
   (:report (lambda (c s)
@@ -94,6 +99,26 @@
   (:report (lambda (c s)
              (format s "ui-protocol: backend ~S failed in ~S: ~A"
                      (ui-error-backend c) (ui-error-operation c) (ui-error-cause c)))))
+
+;;; 0.20.0 (ui-protocol#103): a part of a backend that not everybody needs is lost
+;;; (the accessibility tree, say) and the run goes on. A WARNING and no UI-ERROR, so
+;;; that a program that ends on errors does not end on this one. UI-BACKEND-WARN
+;;; (src/engine.lisp) hands it to the program; the readers are UI-BACKEND-ERROR's.
+;;; Its text is made to be logged: the class of the backend, the operation, the type
+;;; of the cause and MESSAGE. The cause's own text may hold what a person typed, so
+;;; it is read from UI-ERROR-CAUSE and is not in the report.
+(define-condition ui-backend-warning (warning)
+  ((message :initarg :message :initform nil :reader ui-error-message)
+   (backend :initarg :backend :initform nil :reader ui-error-backend)
+   (operation :initarg :operation :initform nil :reader ui-error-operation)
+   (cause :initarg :cause :initform nil :reader ui-error-cause))
+  (:documentation "A backend lost something in OPERATION and goes on. MESSAGE: NIL, or what
+was lost in the backend's fixed words. CAUSE: the condition, or NIL.")
+  (:report (lambda (c s)
+             (format s "ui-protocol: backend ~S goes on after trouble in ~S~@[: ~A~]~@[ (~S)~]"
+                     (type-of (ui-error-backend c)) (ui-error-operation c)
+                     (ui-error-message c)
+                     (and (ui-error-cause c) (type-of (ui-error-cause c)))))))
 
 (define-condition ui-wrong-thread (ui-error)
   ((operation :initarg :operation :initform nil :reader ui-error-operation)

@@ -160,6 +160,99 @@
     (ok (equal "a" (snap-prop run '("w" "t") :string)) "CONTINUE skips the failed op")
     (ok (equal "b" (ui-model run)))))
 
+;;; ---- ui-backend-warning: a backend in trouble that goes on (ui-protocol#103) ----
+
+(define-condition telling-error (error)
+  ((text :initarg :text :reader telling-error-text))
+  (:report (lambda (c s) (write-string (telling-error-text c) s))))
+
+(defun trouble-run ()
+  (mount (make-program :model 0
+                       :update (lambda (model message)
+                                 (declare (ignore message))
+                                 (1+ model))
+                       :view (lambda (model)
+                               (window (text (princ-to-string model) :key "t") :key "w")))))
+
+(defun warned (thunk)
+  "Call THUNK with every warning kept and muffled -> the warnings, oldest first."
+  (let ((warnings '()))
+    (handler-bind ((warning (lambda (c)
+                              (push c warnings)
+                              (muffle-warning c))))
+      (funcall thunk))
+    (nreverse warnings)))
+
+(deftest backend-warning-reaches-the-program
+  (let* ((run (trouble-run))
+         (cause (make-condition 'telling-error :text "typed hunter2"))
+         (told '())
+         (at-once (warned (lambda ()
+                            (setf told (ui-backend-warn run 'backend-commit :cause cause
+                                                                            :message "no accessibility tree"))))))
+    (ok told "true: it will be told")
+    (ok (null at-once) "not inside the backend's own work")
+    (ui-ops run :clear t)
+    (let* ((warnings (warned (lambda () (ok (eql 0 (ui-step run)) "no message"))))
+           (warning (first warnings)))
+      (ok (eql 1 (length warnings)))
+      (ok (typep warning 'ui-backend-warning))
+      (ok (not (typep warning 'error)) "a program that handles errors goes on")
+      (ok (eq (backend-of run) (ui-error-backend warning)))
+      (ok (eq 'backend-commit (ui-error-operation warning)))
+      (ok (eq cause (ui-error-cause warning)))
+      (ok (equal "no accessibility tree" (ui-error-message warning)))
+      (let ((text (princ-to-string warning)))
+        (ok (search "no accessibility tree" text))
+        (ok (search "BACKEND-COMMIT" text))
+        (ok (search "TELLING-ERROR" text) "the type of the cause")
+        (ok (not (search "hunter2" text)) "never its text"))
+      (ok (not (search "hunter2" (prin1-to-string warning)))))
+    (ok (null (ui-ops run)) "no commit for it")
+    (ok (ui-run-live-p run))
+    (ok (null (warned (lambda () (ui-step run)))) "told once")
+    (ui-stop run)))
+
+(deftest backend-warning-from-another-thread
+  (let ((run (trouble-run)))
+    (ok (eq :ok (nth-value 1 (call-with-deadline
+                              (lambda () (ui-backend-warn run 'backend-perform))))))
+    (let ((warnings (warned (lambda () (step-until run (constantly t))))))
+      (ok (eql 1 (length warnings)))
+      (ok (null (ui-error-cause (first warnings))))
+      (ok (search "BACKEND-PERFORM" (princ-to-string (first warnings)))))
+    (ui-stop run)))
+
+(deftest backend-warning-and-what-a-handler-does
+  (testing "a handler may end the run"
+    (let ((run (trouble-run)))
+      (ui-backend-warn run 'backend-commit)
+      (handler-bind ((ui-backend-warning (lambda (c)
+                                           (declare (ignore c))
+                                           (invoke-restart 'abort-run))))
+        (ui-step run))
+      (ok (eq :aborted (ui-run-state run)))
+      (ok (null (ui-backend-warn run 'backend-commit)) "NIL: nobody is left to tell")))
+  (testing "unhandled it is a line on the error output, also when that is closed"
+    (let ((run (trouble-run))
+          (stream (make-string-output-stream)))
+      (ui-backend-warn run 'backend-commit :message "part lost")
+      (let ((*error-output* stream))
+        (ui-step run))
+      (ok (search "part lost" (get-output-stream-string stream)))
+      (close stream)
+      (ui-backend-warn run 'backend-commit)
+      (ui-send :go run)
+      (let ((*error-output* stream))
+        (ok (eql 1 (ui-step run)) "the batch goes on"))
+      (ok (eql 1 (ui-model run)))
+      (ui-stop run)))
+  (testing "the arguments"
+    (let ((run (trouble-run)))
+      (ok (signals (ui-backend-warn run 'backend-commit :message :lost) 'type-error))
+      (ok (signals (ui-backend-warn run "typed text") 'type-error) "an operation is a symbol")
+      (ui-stop run))))
+
 ;;; ---- backend-stop on every exit path; abort-run; ui-no-backend ----
 
 (deftest backend-stop-every-exit
