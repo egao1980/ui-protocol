@@ -1430,6 +1430,18 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
 
 ;;; ---- The run API ----
 
+(defun %run-left (run)
+  "UI thread: RUN-UI is being left. A run still live (an error, a throw, a loop
+that returned) is ended as :aborted, so nobody waits for a thread that is gone
+(ui-protocol#20). An error of a backend that is told so is skipped: the caller
+is to hear the first one. No BACKEND-QUIT: the loop has already exited."
+  (when (%run-live-p run)
+    (%run-end run :aborted)
+    (let ((*ui* run)
+          (*ui-backend* (ui-run-backend run)))
+      (handler-bind ((ui-backend-error (lambda (c) (continue c))))
+        (%end-views run nil)))))
+
 (defun %run-ui (program backend name agent-access view-options)
   "The run itself, on the calling thread (the UI thread)."
   (let ((run (%make-run program backend :name name :agent-access agent-access
@@ -1440,7 +1452,8 @@ through VIEW (an id, or NIL). The commit it makes is theirs (attribution)."
            (when (%run-live-p run)
              (backend-run-loop backend run))
            (if (eq (%run-state run) :aborted) nil (%run-model run)))
-      (backend-stop backend))))
+      (unwind-protect (%run-left run)
+        (backend-stop backend)))))
 
 (defun run-ui (program &key backend on-main-thread name (agent-access :read)
                          (commit-history 32) away-timeout offline-rules
