@@ -704,6 +704,20 @@ the run out of the registry."
 
 ;;; ---- Backend calls ----
 
+(defvar *%op-mirror* nil
+  "The mirror whose ops %APPLY-OPS is giving to the backend.")
+
+(defun %told-cause (cause handle)
+  "CAUSE, the error of an op on HANDLE, as a condition may hold it: what is wrong with the
+draw list of a secret node is said without what the list says."
+  (if (and (typep cause 'canvas:invalid-draw-list)
+           *%op-mirror*
+           (%secrecy *%op-mirror* (%mirror-node *%op-mirror* handle)))
+      (make-condition 'canvas:invalid-draw-list
+                      :index (canvas:invalid-draw-list-index cause)
+                      :reason "the drawing is secret")
+      cause))
+
 (defun %backend-op (run gf &rest args)
   "Call the backend GF on RUN's backend -> (values result T). An error is
 signalled as UI-BACKEND-ERROR with the restart CONTINUE (skip it: (values NIL
@@ -713,14 +727,14 @@ NIL)); ABORT-RUN is the step's."
         (handler-bind ((error (lambda (c)
                                 (unless (typep c 'ui-error)
                                   (error 'ui-backend-error :backend backend :operation gf
-                                                           :cause c)))))
+                                                           :cause (%told-cause c (first args)))))))
           (values (apply gf backend args) t))
       (continue ()
         :report "Skip this backend operation."
         (values nil nil)))))
 
 (defun %apply-ops (run ops mirror)
-  (let ((skipped '()))
+  (let ((skipped '()) (*%op-mirror* mirror))
     (flet ((skip-p (&rest handles)
              (cl:some (lambda (h) (member h skipped)) handles))
            (node (h) (let ((e (%mirror-node mirror h))) (and e (mnode-node e)))))

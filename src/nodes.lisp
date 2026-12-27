@@ -89,7 +89,8 @@
 ;;;   alert          (:text :title :kind :buttons :on-close) C
 ;;;   file-chooser   (:mode :title :filters :multiple :directory :on-choose :on-cancel) C
 ;;;   tray           (:icon :tooltip :on-click) C
-;;;   drawing-view   C
+;;;   drawing-view   C, then of the extension tail :draw-list :width :height
+;;;                  :pointer-rate :on-pointer :on-key
 ;;; Noted values:
 ;;; - input :ERROR: the CANVAS:COERCION-ERROR-TEXT of the canvas coercion
 ;;;   error, or NIL.
@@ -146,7 +147,15 @@
 ;;;   a string, or a pathname (stored as its namestring).
 ;;; (tray &key key icon tooltip menu on-click enabled visible a11y): ICON NIL or
 ;;;   an asset name string, MENU NIL or a MENU node -> else :menu. A root only.
-;;; (drawing-view &key key enabled visible a11y): reserved for U4.
+;;; (drawing-view &key key draw-list draw-version width height pointer-rate on-pointer on-key
+;;;   enabled visible a11y): DRAW-LIST a canvas-protocol draw list, in units from the
+;;;   node's upper left corner; the backend checks it (UI-BACKEND-ERROR, cause
+;;;   CANVAS:INVALID-DRAW-LIST). DRAW-VERSION, when it is given and EQUAL to the one
+;;;   before: the list is taken as unchanged and is not compared; no prop. WIDTH, HEIGHT
+;;;   NIL (the width there is; down to the lower end of the drawing) or a real not below
+;;;   0 -> else :width, :height. POINTER-RATE a positive real, moves a second at most
+;;;   -> else :pointer-rate. Payloads: :pointer (KIND X Y BUTTON MODIFIERS), KIND one of
+;;;   :down :up :move :leave; :key (KIND CHORD), KIND one of :press :repeat.
 ;;; DIALOG, ALERT and FILE-CHOOSER are children of a WINDOW only
 ;;; (RECONCILE: :placement); each is shown while it is in the tree.
 ;;; Canvas subclasses (their canvas constructor's positional arguments):
@@ -292,8 +301,11 @@
   ((icon :initarg :icon :initform nil :reader tray-icon)
    (tooltip :initarg :tooltip :initform nil :reader tray-tooltip)))
 
-(defclass drawing-view (ui-node) ()
-  (:documentation "Reserved for U4: a GPU drawing surface, one a11y node."))
+(defclass drawing-view (ui-node)
+  ((draw-version :initarg :draw-version :initform nil)
+   (on-pointer :initform nil)
+   (on-key :initform nil))
+  (:documentation "A surface that shows a canvas-protocol draw list; one a11y node."))
 
 ;;; ---- Checks ----
 
@@ -399,6 +411,12 @@ that uses neither is made with the initargs of 0.7.0, at 0.7.0's cost."
   "May OBJECT be a node's key (compared with EQUAL)? Handler data, not NIL."
   (and object (%handler-data-p object)))
 
+(defun %drawing-size-p (object)
+  (or (null object) (typep object '(real 0))))
+
+(defun %pointer-rate-p (object)
+  (typep object '(real (0))))
+
 (defparameter +extension-props+
   '((:read-only nil nil nil)
     (:description nil nil nil)
@@ -408,6 +426,12 @@ that uses neither is made with the initargs of 0.7.0, at 0.7.0's cost."
     (:selected selected %proper-list-p :selected)
     (:on-select on-select %handler-data-p :handler)
     (:row-keys nil nil nil)
+    (:draw-list nil nil nil)
+    (:width nil %drawing-size-p :width)
+    (:height nil %drawing-size-p :height)
+    (:pointer-rate nil %pointer-rate-p :pointer-rate)
+    (:on-pointer on-pointer %handler-data-p :handler)
+    (:on-key on-key %handler-data-p :handler)
     (:on-open on-open %handler-data-p :handler)
     (:initial initial nil nil)
     (:tooltip tooltip %tooltip-p :tooltip)
@@ -429,7 +453,8 @@ props, in the order of +INITIAL-KEYS+.")
 (defparameter +extension-defaults+
   '((:dismiss (popover . :any) (t . :request))
     (:kind (t . :normal))
-    (:selection-mode (t . :none)))
+    (:selection-mode (t . :none))
+    (:pointer-rate (t . 60)))
   "Extension prop -> ((class . default) ...), the first class that matches
 (T: any); a prop that is not here has the default NIL.")
 
@@ -512,7 +537,9 @@ node's tail. The last form of every constructor. Returns NODE."
     (:choose . on-choose) (:cancel . on-cancel) (:close . on-close) (:resize . on-resize)
     (:focus . on-focus) (:drop . on-drop) (:range . on-range)
     ;; slice UN: a combobox's :search, a context menu's :open
-    (:search . on-search) (:open . on-open))
+    (:search . on-search) (:open . on-open)
+    (:pointer . on-pointer)
+    (:key . on-key))
   "Event keyword -> the handler slot it uses (protocol data, src/nodes.lisp header).")
 
 (defun %slot-or-nil (node slot)
@@ -1304,10 +1331,14 @@ string, or its PRINC text."
    :context-menu context-menu :busy busy :drag drag :on-drop on-drop))
 
 (defun drawing-view (&key key (enabled t) (visible t) a11y
+                       draw-list draw-version width height (pointer-rate 60) on-pointer on-key
                        tooltip context-menu busy drag on-drop)
   (%check-a11y a11y)
   (%extend
-   (make-instance 'drawing-view :key key :enabled enabled :visible visible :a11y a11y)
+   (make-instance 'drawing-view :key key :enabled enabled :visible visible :a11y a11y
+                                :draw-version draw-version)
+   :draw-list draw-list :width width :height height :pointer-rate pointer-rate
+   :on-pointer on-pointer :on-key on-key
    :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop))
 
 ;;; ---- Slice UL (0.6.0): run keys, the windowed collection, choose ----

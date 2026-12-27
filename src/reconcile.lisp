@@ -446,7 +446,7 @@ and RESOLVE (the choice of a CHOOSE; NIL: a tree with a CHOOSE is refused)."
                               m)))))
                (diff-node (o nn parent)
                  (let* ((h (mnode-handle o))
-                        (props (node-props (nnode-node nn)))
+                        (props (%props-after o (nnode-node nn)))
                         (olds (mnode-props o))
                         (aligned t)
                         (new-tail '()))
@@ -548,6 +548,21 @@ and RESOLVE (the choice of a CHOOSE; NIL: a tree with a CHOOSE is refused)."
           (values (nreverse ops)
                   (%mirror next roots index nil
                            (and (plusp (hash-table-count runs)) runs))))))))
+
+(defun %props-after (old node)
+  "The props of NODE, which follows the mirrored OLD. A DRAWING-VIEW whose :DRAW-VERSION is
+the one OLD had keeps OLD's draw list, so that the two are not compared."
+  (let* ((props (node-props node))
+         (was (mnode-node old))
+         (version (and (typep node 'drawing-view) (typep was 'drawing-view)
+                       (slot-value node 'draw-version)))
+         (new (and version
+                   (equal version (slot-value was 'draw-version))
+                   (assoc :draw-list props)))
+         (old-list (and new (assoc :draw-list (mnode-props old)))))
+    (if old-list
+        (substitute old-list new props :test #'eq)
+        props)))
 
 (defun reconcile (mirror tree)
   "MIRROR (NIL or a previous result) x TREE (a view) -> (values ops mirror).
