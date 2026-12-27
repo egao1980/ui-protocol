@@ -199,3 +199,31 @@ one, once for all that is below it. That the node itself is hidden is not said."
     (and mnode (%agent-name mirror mnode (%secrecy mirror mnode) mark))))
 
 ;;; ---- trouble a backend goes on after (0.20.0, ui-protocol#103) ----
+
+(defun %warn-of-trouble (condition)
+  "UI thread, in a batch: WARN of CONDITION. A STREAM-ERROR stops nothing (the text
+could not be written, say to a closed stream); any other error of a program's handler
+goes on its way."
+  (handler-case (warn condition)
+    (stream-error () nil)))
+
+(defun ui-backend-warn (run operation &key cause message)
+  "Any thread. RUN's backend had trouble in OPERATION (a symbol) and goes on without
+what it lost: the program is told with WARN of a UI-BACKEND-WARNING, on the UI thread
+in RUN's next batch, so never inside the backend's own work. There a handler around
+RUN-UI (or around the step of a driver) may do what it likes: MUFFLE-WARNING, UI-SEND,
+UI-STOP, the restart ABORT-RUN. Unhandled it is a text on *ERROR-OUTPUT*.
+CAUSE is a condition or NIL. MESSAGE is NIL or a fixed text that says what was lost:
+never one with a value, a name or a typed text of the tree in it, and never the text
+of CAUSE. Every call warns, so a backend that fails on each frame calls it once.
+-> true, or NIL when RUN is not live and nobody is told."
+  (check-type operation (and symbol (not null)))
+  (check-type cause (or null condition))
+  (check-type message (or null string))
+  (%check-run run 'ui-backend-warn)
+  (when (%run-live-p run)
+    (let ((condition (make-condition 'ui-backend-warning
+                                     :backend (ui-run-backend run) :operation operation
+                                     :cause cause :message message)))
+      (ui-run-enqueue-call run (lambda () (%warn-of-trouble condition))))
+    t))
