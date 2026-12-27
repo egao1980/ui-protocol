@@ -311,3 +311,170 @@ else :TAKEN, whatever it thinks of the values."
          (let ((view (make-headless-view run :id :v)))
            (ok (eq :applied (getf (headless-view-fire view '("w" "x") :change "zz") :status))))
       (ui-stop run))))
+
+;;; 0.19.0 (#96): what a view's :submit says of a read-only field.
+
+(defun form-view (model)
+  "A form of the fields (getf MODEL :fields), nodes the program makes from MODEL."
+  (window (list (form (funcall (getf model :fields) model) :key "f" :on-submit :save)) :key "w"))
+
+(defun owner-and-note (model)
+  (list (text-input "owner" :key "owner" :value (getf model :owner "Ada") :on-change :typed
+                            :read-only (getf model :read-only))
+        (text-input "note" :key "note" :value (getf model :note))))
+
+(defmacro with-form ((run fields &rest model) &body body)
+  "BODY with RUN showing a form of FIELDS (a function of the model) to the view :V."
+  `(with-agent-run (,run (make-program :model (list :fields ,fields ,@model)
+                                       :view #'form-view :update #'field-update)
+                    :access :act)
+     (make-headless-view ,run :id :v)
+     ,@body))
+
+(defvar *submit-count* 0)
+
+(defun submitted (run payload &key commit (path '("w" "f")))
+  "(status-or-reason text current) for a :submit of the view :V."
+  (let* ((id (incf *submit-count*))
+         (result (first (ui-deliver run :v (list (list :id id :commit commit :event :submit
+                                                       :handle (ui-handle run path)
+                                                       :payload payload)))))
+         (told (ui-explain run :v id)))
+    (list (or (getf result :reason) (getf result :status))
+          (getf told :text) (getf told :current :none))))
+
+(deftest a-form-does-not-carry-a-changed-read-only-field
+  (with-form (run #'owner-and-note :read-only t)
+    (let ((before (messages run)))
+      (dolist (payload '(((:owner "Eve" :note "x"))
+                         ((:note "x"))
+                         ((:owner "" :note "x"))
+                         ((:owner "Ada" :note "x" :owner "Eve"))
+                         ((:owner "Eve" :note "x" :owner "Ada"))
+                         (("owner" "Eve"))
+                         ((:owner "Ada") (:owner "Eve"))
+                         ("owner=Eve")
+                         ((:owner))))
+        (if (equal payload '((:note "x")))
+            (ok (eq :applied (first (submitted run payload))) "left out: nothing is changed")
+            (ok (equal '(:read-only
+                         "read-only: w/f/owner is read-only: the program changes it, a person does not"
+                         (:owner "Ada"))
+                       (submitted run payload))
+                (format nil "~S" payload))))
+      (ui-step run)
+      (ok (= 1 (- (length (messages run)) (length before))) "the program heard the one"))
+    (ok (eq :applied (first (submitted run '((:owner "Ada" :note "typed"))))))
+    (ui-step run)
+    (ok (equal '(:save (:owner "Ada" :note "typed")) (first (last (messages run)))))))
+
+(deftest the-commit-of-the-mark-decides-for-a-form-too
+  (with-form (run #'owner-and-note)
+    (let ((editable (ui-run-commit run)))
+      (send-step run '(:put :read-only t))
+      (let ((marked (ui-run-commit run)))
+        (ok (eq :applied (first (submitted run '((:owner "Bob" :note "")) :commit editable)))
+            "typed and sent before the mark")
+        (ok (eq :read-only (first (submitted run '((:owner "Bob" :note "")) :commit marked))))
+        (ok (eq :read-only (first (submitted run '((:owner "Bob" :note ""))))))))))
+
+(deftest a-value-reported-before-the-mark-stays-valid
+  (with-form (run #'owner-and-note)
+    (ok (eq :applied (getf (first (ui-deliver run :v (list (list :id :typed :event :change
+                                                                 :handle (ui-handle run '("w" "f" "owner"))
+                                                                 :payload '("Bob")))))
+                           :status)))
+    (send-step run '(:put :read-only t) '(:put :owner "Bob"))
+    (ok (eq :applied (first (submitted run '((:owner "Bob" :note ""))))))))
+
+(deftest a-value-the-program-has-just-changed
+  (with-form (run #'owner-and-note :read-only t)
+    (let ((shown (ui-run-commit run)))
+      (send-step run '(:put :owner "Grace"))
+      (ok (eq :applied (first (submitted run '((:owner "Ada" :note "")) :commit shown)))
+          "the page showed the program's older value")
+      (ok (eq :read-only (first (submitted run '((:owner "Eve" :note "")) :commit shown))))
+      (ok (equal '(:read-only (:owner "Grace"))
+                 (let ((told (submitted run '((:owner "Ada" :note "")))))
+                   (list (first told) (third told))))
+          "it shows the new one now"))))
+
+(deftest-parametrize the-kinds-of-field-in-a-form
+    ((class required value actions read-only-actions) :rows *read-only-table*)
+  (declare (ignore actions read-only-actions))
+  (let ((switched (member class '(checkbox switch))))
+    (with-form (run (lambda (model)
+                      (list (apply (symbol-function class)
+                                   (append required
+                                           (list :key "x" :read-only (getf model :read-only t)
+                                                 (if switched :checked :value) value))))))
+      (ok (eq :applied (first (submitted run (list (list :n (if switched "on" value)))))))
+      (when (numberp value)
+        (ok (eq :applied (first (submitted run (list (list :n (princ-to-string value))))))
+            "a page of strings"))
+      (ok (equal (list :read-only (list :n value))
+                 (let ((told (submitted run (list (if switched '() '(:n "other"))))))
+                   (list (first told) (third told))))))))
+
+(deftest a-switched-off-field-is-not-switched-on
+  (with-form (run (lambda (model)
+                    (declare (ignore model))
+                    (list (checkbox "day" :key "mon" :value "mon" :read-only t)
+                          (checkbox "day" :key "tue" :value "tue" :read-only t :checked t)
+                          (checkbox "day" :key "wed" :value "wed")
+                          (switch "off" :key "off" :read-only t :checked t :enabled nil))))
+    (flet ((outcome (&rest fields) (first (submitted run (list fields)))))
+      (ok (eq :applied (outcome :day "tue")))
+      (ok (eq :applied (outcome :day "tue" :day "wed")) "one name, several fields")
+      (ok (eq :applied (outcome :day "tue" :off "on")))
+      (ok (eq :read-only (outcome :day "mon" :day "tue")))
+      (ok (eq :read-only (outcome :day "wed"))))))
+
+(deftest a-read-only-field-s-own-submit
+  (with-form (run (lambda (model)
+                    (declare (ignore model))
+                    (list (text-input "owner" :key "owner" :value "Ada" :on-submit :entered
+                                              :read-only t))))
+    (let ((path '("w" "f" "owner")))
+      (ok (eq :applied (first (submitted run '("Ada") :path path))))
+      (ok (equal '(:read-only "Ada") (let ((told (submitted run '("Eve") :path path)))
+                                       (list (first told) (third told))))))))
+
+(deftest a-secret-read-only-field-in-a-form
+  (dolist (inside '(nil t))
+    (with-form (run (lambda (model)
+                      (declare (ignore model))
+                      (let ((field (text-input "pin" :key "pin" :value "4711" :read-only t
+                                                     :a11y (list :secret (not inside)))))
+                        (list (if inside
+                                  (stack (list field) :key "s" :a11y '(:secret t))
+                                  field)))))
+      (ok (eq :applied (first (submitted run '((:pin ""))))) "what a view that was not told it has")
+      (let ((right (submitted run '((:pin "4711"))))
+            (wrong (submitted run '((:pin "0000")))))
+        (ok (eq :read-only (first wrong)))
+        (ok (equal right wrong) "a right guess is not told")
+        (ok (equal (list (if inside :redacted :pin) :redacted) (third right)))
+        (ok (not (search "4711" (prin1-to-string (ui-view-results run :v)))))))))
+
+(deftest a-value-the-view-owns-in-a-form
+  (with-form (run (lambda (model)
+                    (list (text-input "owner" :key "owner" :initial-value "Ada"
+                                              :read-only (getf model :read-only)))))
+    (let ((path '("w" "f" "owner")))
+      (ui-deliver run :v (list (list :id :typed :event :change :handle (ui-handle run path)
+                                     :payload '("Bob"))))
+      (send-step run '(:put :read-only t))
+      (ok (eq :applied (first (submitted run '((:owner "Bob"))))) "typed before the mark")
+      (ui-report-restoration run :v (list (list path :value "Eve")))
+      (ok (equal '(:read-only (:owner "Bob")) (let ((told (submitted run '((:owner "Eve")))))
+                                                (list (first told) (third told))))
+          "a restoration report does not change it either"))))
+
+(deftest an-agent-and-the-display-submit-what-is-there
+  (with-form (run #'owner-and-note :read-only t)
+    (let ((commit (ui-run-commit run)))
+      (ui-act '("w" "f") :submit :run run :commit commit)
+      (fire-step run '("w" "f") :submit)
+      (ok (equal '((:save (:owner "Ada" :note "")) (:save (:owner "Ada" :note "")))
+                 (last (messages run) 2))))))

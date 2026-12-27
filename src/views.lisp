@@ -547,20 +547,6 @@ node?"
     (and (%secrecy mirror mnode)
          (member (%reported-prop (mnode-node mnode) name) +secret-props+))))
 
-(defun %shown-owned-value (run view-id mirror handle event)
-  "UI thread: what the view VIEW-ID has in the prop it owns that EVENT reports of the
-node HANDLE of MIRROR: what it last reported, else the initial value; :REDACTED for a
-:SECRET node."
-  (let* ((mnode (%mirror-node mirror handle))
-         (prop (%owned-prop (mnode-node mnode) event))
-         (state (cdr (assoc (%mirror-path mirror handle) (gethash view-id (%run-restoration run))
-                            :test #'equal)))
-         (value (getf state prop (%ext-prop (mnode-node mnode)
-                                            (cdr (assoc prop +initial-keys+))))))
-    (if (and (%secrecy mirror mnode) (not (%open-p prop value)))
-        :redacted
-        value)))
-
 (defun %judge-and-apply (run view event)
   "UI thread: EVENT (a plist) of VIEW, which RUN has -> (values result
 explanation proof). The result is 0.4.0's; the explanation is what UI-EXPLAIN
@@ -581,12 +567,16 @@ on a view-owned prop is applied with or without a handler."
     (check-type source (or null integer))
     (let* ((view-id (%view-id view))
            (principal (%view-principal view))
+           (commit (or commit (%run-commit run)))
            (holds (%view-holds-p run view handle))
-           (mirror (and holds (%view-mirror run view))))
+           (mirror (and holds (%view-mirror run view)))
+           (mnode (and mirror (%mirror-node mirror handle)))
+           (edited (and mnode payload (eq name :submit)
+                        (%submit-edits run view-id mirror mnode payload commit))))
       (multiple-value-bind (facts target)
-          (apply #'%event-facts run view-id id handle name (or commit (%run-commit run))
+          (apply #'%event-facts run view-id id handle name commit
                  payload :author (second principal) :queued queued :mirror mirror
-                 :source source
+                 :source source :edited (mapcar #'mnode-handle edited)
                  ;; no view is told a secret (0.12.0), so what it saw says
                  ;; nothing: such an event is judged by its commit
                  (and saw-p (not (%secret-event-p mirror handle name)) (list :saw saw)))
@@ -607,9 +597,15 @@ on a view-owned prop is applied with or without a handler."
                                            :because because)
                                      (cond (target
                                             (list :current (%shown-value run handle target)))
-                                           ((eq reason :read-only)
-                                            (list :current (%shown-owned-value
-                                                            run view-id mirror handle name)))))
+                                           ((not (eq reason :read-only)) nil)
+                                           (edited
+                                            (list :current (%submit-current run view-id mirror
+                                                                            mnode edited)))
+                                           (t
+                                            (list :current (%shown-field-value
+                                                            run view-id mirror mnode
+                                                            (%owned-prop (mnode-node mnode)
+                                                                         name))))))
                              proof))))
             (cond (reason
                    (multiple-value-bind (because proof)
@@ -786,6 +782,26 @@ state, which removes its key path, stays."
                                 (list entry))
                    (list entry))))
 
+(defun %without-edits (run view entries)
+  "ENTRIES that VIEW reports, without a new :VALUE or :CHECKED of a read-only field
+(ui-protocol#96): it keeps what the record has. The display is not asked."
+  (let ((shown (%find-view run view))
+        (record (gethash view (%run-restoration run))))
+    (flet ((kept (path prop value)
+             (let* ((mirror (%view-mirror run shown))
+                    (mnode (and mirror (%mirror-lookup mirror path))))
+               (if (and mnode (member prop '(:value :checked)) (%owned-field-p mnode prop)
+                        (cdr (assoc :read-only (mnode-props mnode))))
+                   (let ((had (getf (cdr (assoc path record :test #'equal)) prop record)))
+                     (if (eq had record) nil (list prop had)))
+                   (list prop value)))))
+      (if shown
+          (loop for entry in entries
+                append (if (cdr entry)
+                           (%map-states #'kept (list entry))
+                           (list entry)))
+          entries))))
+
 (defun %record-without-secrets (run view record)
   "RECORD of VIEW without the values of secret nodes (fresh)."
   (copy-tree
@@ -896,7 +912,8 @@ class mirror (slice UV)."
 (defun ui-report-restoration (run view entries &key replace)
   (%check-ui-thread run 'ui-report-restoration)
   (%designated-view run view)
-  (let* ((entries (%seal-entries run view (%restoration-entries entries)))
+  (let* ((entries (%without-edits run view
+                                  (%seal-entries run view (%restoration-entries entries))))
          (table (%run-restoration run))
          (record (%restoration-merge (if replace nil (gethash view table)) entries)))
     (if record

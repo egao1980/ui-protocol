@@ -58,8 +58,9 @@
 ;;;      (:author ID NAME)           the principal the event is from
 ;;;      (:queued ID)                the event waited in an outbox (:queued t)
 ;;;      (:target ID PROP)           the prop whose value the event reports
-;;;      (:edits ID)                 it reports a new value of a prop, also of one
-;;;                                  the view owns (0.18.0)
+;;;      (:edits ID F)               it reports a new value of a prop of the node F,
+;;;                                  also of one the view owns (0.18.0), or it is a
+;;;                                  view's :submit that carries one (0.19.0)
 ;;;      (:saw ID) (:saw-differs ID) the sender said what value it saw (:saw);
 ;;;                                  it is not the current one (EQUAL)
 ;;;      (:stale-declared ID RULE)   a :STALE-RULES entry of the run matches
@@ -124,7 +125,8 @@
 ;;; mark, and rank 45 refuses :READ-ONLY what a person changes there. An event made
 ;;; before the commit that set the mark is kept. The display's own event is judged
 ;;; too, at *UI-DISPLAY-COMMIT*. The program's changes are no events: no rule sees
-;;; them.
+;;; them. 0.19.0 (#96): a view's :submit that carries another value of a read-only
+;;; field is an edit of it (src/submits.lisp); (:edits ID F) names the field.
 
 ;;; 0.10.0: (:node-fact VIEW PATH NAME VALUE), a fact a view reported about a
 ;;; node (src/choose.lisp).
@@ -215,14 +217,17 @@ KEY) are assumed while a :select event is judged. After :no-handler (40).")
 assumed for a drop whose source is known.")
 
 (defparameter +read-only-rules+
-  '((stack-logic:rule (:before-mark ?e)
-                      :- (:event ?e ?v ?h ?n ?c) (:changed ?h :read-only ?m ?b) (< ?c ?m))
+  '((stack-logic:rule (:before-mark ?e ?f)
+                      :- (:event ?e ?v ?h ?n ?c) (:edits ?e ?f) (:changed ?f :read-only ?m ?b)
+                      (< ?c ?m))
     (stack-logic:rule (:refused ?e 45 :read-only)
-                      :- (:event ?e ?v ?h ?n ?c) (:edits ?e) (:read-only ?h) (not (:before-mark ?e))))
-  "ui-protocol#92: the program changes a read-only field, a person does not.
-(:read-only H) stands for a mounted node with the mark; (:edits ID) is assumed for an
-event that reports a new value of a prop. An event made before the commit that set the
-mark is kept: the person could not know.")
+                      :- (:event ?e ?v ?h ?n ?c) (:edits ?e ?f) (:read-only ?f)
+                      (not (:before-mark ?e ?f))))
+  "ui-protocol#92, #96: the program changes a read-only field, a person does not.
+(:read-only F) stands for a mounted node with the mark; (:edits ID F) is assumed for an
+event that reports a new value of a prop of F, and for a view's :submit that carries
+one. An event made before the commit that set the mark is kept: the person could not
+know.")
 
 (defun ui-selection-rules ()
   "Any thread. A fresh list of the default selection rules, as logic-protocol
@@ -697,7 +702,7 @@ MIRROR (slice UV: the sender's mirror)."
            collect rule)))
 
 (defun %event-facts (run view id handle name commit payload
-                     &key author queued (saw nil saw-p) forced source
+                     &key author queued (saw nil saw-p) forced source edited
                        (mirror (%run-mirror run)))
   "The facts of one event, assumed while it is judged (file header) -> (values
 facts target): TARGET is the prop whose value the event reports, or NIL.
@@ -706,9 +711,10 @@ event whose node is not in the sender's tree. Slice UN: an event that reports
 a view-owned prop has no target and is assumed its handler ((:handler H
 NAME): it changes the view's state with or without one); so is a :menu on a
 node whose :CONTEXT-MENU names a mounted menu (the agent's action: it opens
-that menu); an event that reports a prop is assumed (:edits ID); a :select is assumed (:selects ID N) and (:selects-key ID KEY)
-per key that is a logic constant; a :drop whose SOURCE (a handle) is known
-(:drop ID SOURCE POSITION)."
+that menu); an event that reports a prop is assumed (:edits ID HANDLE), and
+(:edits ID F) per handle F of EDITED (%SUBMIT-EDITS); a :select is assumed
+(:selects ID N) and (:selects-key ID KEY) per key that is a logic constant; a
+:drop whose SOURCE (a handle) is known (:drop ID SOURCE POSITION)."
   (let* ((mnode (%mirror-node mirror handle))
          (node (and mnode (mnode-node mnode)))
          (owned (and node payload (%owned-prop node name)))
@@ -739,7 +745,9 @@ per key that is a logic constant; a :drop whose SOURCE (a handle) is known
       (when target
         (fact :target id target))
       (when (or owned target)
-        (fact :edits id))
+        (fact :edits id handle))
+      (dolist (field edited)
+        (fact :edits id field))
       (when saw-p
         (fact :saw id)
         ;; a secret value differs from whatever the sender names: the answer must
@@ -930,10 +938,10 @@ the update refused the message\". No text contains a value.")
         (call-next-method))))
 
 (defmethod ui-refusal-text ((reason (eql :read-only)) because run)
-  (let ((event (%because because :event)))
-    (if (and event (%because because :read-only) (not (%because because :rejected)))
+  (let ((field (second (%because because :read-only))))
+    (if (and field (not (%because because :rejected)))
         (format nil "read-only: ~A is read-only: the program changes it, a person does not"
-                (%node-text run (fourth event)))
+                (%node-text run field))
         (call-next-method))))
 
 ;;; ---- 2 to 4. The run's internal rules ----
