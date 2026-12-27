@@ -36,36 +36,61 @@ millisecond on Linux, and one call can take less (ui-protocol#63)."
                               (setf elapsed (- (get-internal-real-time) start)))
                      (/ elapsed calls (float internal-time-units-per-second 1d0))))))
 
-(defun scale-ratio (time-of)
-  "(funcall TIME-OF n) at the large size over the small one."
-  (let ((small (funcall time-of +scale-small+))
-        (large (funcall time-of (* +scale-factor+ +scale-small+))))
-    (/ large small)))
+;;; What the ratio is (ui-protocol#130). The -SECONDS functions give the time of a call on
+;;; ONE tree of N siblings, but they work through as many trees as make up the large size:
+;;; one large tree, or eight small ones in turn. So the ratio is 8 times (one large tree /
+;;; eight small trees): 8 for linear work, up to 64 for quadratic.
+;;;
+;;; Why eight: with one small tree a linear reconciler gave 16 and more on a machine with
+;;; other work. The large tree needs more memory, so such work can slow it more than the
+;;; small one; eight small trees need as much. The two sizes are timed in turn, five times,
+;;; and the middle ratio counts: load that comes or goes between two timings spoils one
+;;; pair, not the result.
+
+(defun trees-of (n small)
+  "How many trees of N siblings have as many together as one of the large size."
+  (max 1 (floor (* +scale-factor+ small) n)))
+
+(defun scale-ratio (time-of &optional (small +scale-small+))
+  "(funcall TIME-OF n) at the large size over the small one, the median of five pairs."
+  (let ((ratios (loop repeat 5
+                      collect (let ((few (max (funcall time-of small) 1d-9))
+                                    (many (funcall time-of (* +scale-factor+ small))))
+                                (/ many few)))))
+    (nth 2 (sort ratios #'<))))
 
 (defun commit-seconds (n)
   "One commit of a headless run: a message, the view, the reconcile, the ops."
-  (let ((ui (make-headless-ui
-             (make-program :model 0
-                           :update (lambda (model message) (declare (ignore message)) (1+ model))
-                           :view (lambda (model) (many-inputs n model))))))
+  (let ((uis (loop repeat (trees-of n +scale-small+)
+                   collect (make-headless-ui
+                            (make-program :model 0
+                                          :update (lambda (model message) (declare (ignore message)) (1+ model))
+                                          :view (lambda (model) (many-inputs n model)))))))
     (unwind-protect
-         (least-seconds 5 (lambda ()
-                            (dotimes (i 5)
-                              (ui-send :tick ui)
-                              (ui-step ui))))
-      (ui-stop ui))))
+         (/ (least-seconds 5 (lambda ()
+                               (dotimes (i 5)
+                                 (dolist (ui uis)
+                                   (ui-send :tick ui)
+                                   (ui-step ui)))))
+            (length uis))
+      (mapc #'ui-stop uis))))
+
+(defun reconciles-seconds (n new)
+  "RECONCILE alone, from a tree of N siblings to what (funcall NEW) returns."
+  (let ((pairs (loop repeat (trees-of n +scale-small+)
+                     collect (cons (mirror-of (many-inputs n 0)) (funcall new)))))
+    (/ (least-seconds 5 (lambda ()
+                          (dotimes (i 5)
+                            (loop for (mirror . tree) in pairs do (reconcile mirror tree)))))
+       (length pairs))))
 
 (defun reconcile-seconds (n)
   "RECONCILE alone: one prop changes among N siblings."
-  (let ((mirror (mirror-of (many-inputs n 0)))
-        (tree (many-inputs n 1)))
-    (least-seconds 5 (lambda () (dotimes (i 5) (reconcile mirror tree))))))
+  (reconciles-seconds n (lambda () (many-inputs n 1))))
 
 (defun shift-seconds (n)
   "RECONCILE alone: eight siblings leave at the front, eight arrive at the end."
-  (let ((mirror (mirror-of (many-inputs n 0)))
-        (tree (many-inputs n 0 8)))
-    (least-seconds 5 (lambda () (dotimes (i 5) (reconcile mirror tree))))))
+  (reconciles-seconds n (lambda () (many-inputs n 0 8))))
 
 (deftest short-call-has-a-time
   (ok (plusp (least-seconds 1 (lambda () nil)))
