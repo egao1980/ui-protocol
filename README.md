@@ -499,6 +499,7 @@ A backend says which of `:horizontal-bars`, `:value-labels` and `:value-lines` i
 - **Ctrl+K opens the palette** (`:palette-chord`), or `(open-palette)` as the message of a menu item. The line is data: `parse-invocation` reads it, nothing in it is evaluated and no symbol is interned.
 - **Missing arguments are asked for in a form**, a field per type. An agent that leaves one out is refused with the names of the arguments.
 - **A destructive command, or a rule that says ask, shows an alert.** Only a person can answer it, for the very invocation it shows.
+- **Each question is an alert of its own** (0.29.0, [#131](https://github.com/egao1980/ui-protocol/issues/131)). Its key is `"command-approval-"` and a number, another one for each question, and `(command-approval-key model)` returns the key of the one that is shown, or NIL. So the next question starts at its first button, "Do not run", in every view, and an answer that comes late is refused. Before, every question had the key `"command-approval"`: write `(list "main" (command-approval-key (ui-model run)))` where a script had `'("main" "command-approval")`.
 - **A secret argument** is asked for in a secret field only. It is taken from no line and no agent, and is in no tree, log or error.
 - **A rule is asked again only when a fact it reads changes**, or when the policy or the command was replaced. `(availability-questions program)` counts.
 

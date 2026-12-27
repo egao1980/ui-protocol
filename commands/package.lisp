@@ -18,4 +18,4 @@
    ;; agents
    #:ui-commands #:ui-run-command
    #:ui-command-refused #:ui-command-refused-reason
-   #:ui-command-refused-text #:ui-command-refused-command))
+   #:ui-command-refused-text #:ui-command-refused-command #:command-approval-key))
