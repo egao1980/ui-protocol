@@ -158,6 +158,9 @@
 ;;; (date-input name &key ...) (checkbox name &key ...) (select-input name options &key ...)
 ;;; (submit-button label &key ...) (chart kind &key ...)
 
+;;; 0.20.0 (ui-protocol#102), one more check of a constructor: a TABLE's :SORT is NIL
+;;; or a string ("name", "-name") -> else :sort.
+
 ;;; ---- Classes (given) ----
 
 (defclass ui-node ()
@@ -941,6 +944,9 @@ string, or its PRINC text."
   (dolist (c columns)
     (when (typep c 'canvas:table-column)
       (%check-label (canvas:column-header c))))
+  ;; :SORT is "name" or "-name", as :ON-SORT sends it (ui-protocol#102)
+  (unless (typep sort '(or null string))
+    (%tree-error sort :sort))
   (%check-handlers on-sort on-page on-activate)
   (%check-a11y a11y)
   (%extend

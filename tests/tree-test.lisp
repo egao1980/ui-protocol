@@ -255,6 +255,22 @@
     (ok (null (cdr (assoc :page (node-props tbl)))) "no page size: no page")
     (ok (null (cdr (assoc :page-count (node-props tbl)))))))
 
+;;; ui-protocol#102: a :SORT that is no string sorted nothing without a word.
+(deftest table-sort-is-a-string
+  (flet ((sorted-by (sort)
+           (table '((:n "b") (:n "a")) (list (col "N" :n :name "n" :sortable t)) :sort sort)))
+    (dolist (sort '(:n n #\n 1 ("n") ("n" :descending) t))
+      (let ((condition (handler-case (progn (sorted-by sort) nil)
+                         (ui-tree-error (c) c))))
+        (ok condition (format nil "~S is refused" sort))
+        (ok (and condition (eq :sort (ui-error-reason condition))))
+        (ok (and condition (equal sort (ui-error-node condition))))))
+    (ok (equal '((1 "a") (0 "b")) (cdr (assoc :rows (node-props (sorted-by "n"))))))
+    (ok (equal '((0 "b") (1 "a")) (cdr (assoc :rows (node-props (sorted-by "-n"))))))
+    (dolist (sort '(nil "" "-" "nope"))
+      (ok (equal '((0 "b") (1 "a")) (cdr (assoc :rows (node-props (sorted-by sort)))))
+          (format nil "~S sorts nothing, as before" sort)))))
+
 ;;; Brief "Canvas components": canvas's checks run and signal canvas's conditions.
 (deftest canvas-checks-apply
   (ok (signals (stack nil :gap :huge) 'canvas:canvas-error))
