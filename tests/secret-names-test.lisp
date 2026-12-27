@@ -283,6 +283,35 @@ acting on it."
       (ok (search "PIN" name)))
     (ok (eq :redacted (getf (ui-tree :run ui :root '("w" "n")) :name)))))
 
+;;; ui-protocol#100: the name UI-TREE gives a node, for a backend with a tree of its own.
+(deftest the-name-for-a-backend
+  (with-agent-run (ui (secret-run-view
+                       (stack (list (text "Code" :key "t")
+                                    (badge +secret+ :key "s" :a11y '(:secret t))
+                                    (text "gone" :key "h" :a11y '(:hidden t))
+                                    (stack (list (text "deep" :key "d")) :key "q"))
+                              :key "m" :a11y '(:merge t))
+                       (stack (text "own" :key "o") :key "l" :a11y '(:merge t :label "Mine"))
+                       (stack (text "not joined" :key "p") :key "n")
+                       (stack (text +secret+ :key "x") :key "z" :a11y '(:merge t :secret t))))
+    (flet ((name (&rest path) (ui-node-name ui (ui-handle ui path)))
+           (told (&rest path) (getf (ui-tree :run ui :root path) :name)))
+      (dolist (path '(("w") ("w" "m") ("w" "l") ("w" "n") ("w" "z")))
+        (ok (equal (apply #'told path) (apply #'name path))
+            (format nil "~S as in UI-TREE" path)))
+      (ok (equal "Code" (name "w" "m" "t")) "also of a node that UI-TREE leaves to its parent")
+      (ok (eq :redacted (name "w" "m" "s")))
+      (ok (equal "Code <redacted> deep" (name "w" "m")))
+      (ok (equal "Mine" (name "w" "l")) "its own name goes first")
+      (ok (null (name "w" "n")) "no :MERGE, no name")
+      (ok (eq :redacted (name "w" "z")))
+      (ok (equal "Code *** deep" (ui-node-name ui (ui-handle ui '("w" "m")) :mark "***"))
+          "the word for a secret is the backend's")
+      (ok (null (ui-node-name ui 0)) "the app")
+      (ok (null (ui-node-name ui 4711)) "not mounted"))
+    (ok (eq :error (nth-value 1 (call-with-deadline (lambda () (ui-node-name ui 1)))))
+        "UI thread only")))
+
 (deftest node-name-of-a-secret
   (ok (null (node-name (badge +secret+ :a11y '(:secret t)))))
   (ok (null (node-name (stack nil :tooltip +secret+ :a11y '(:secret t)))))

@@ -81,6 +81,10 @@
 ;;; RUN-UI does (src/run.lisp, src/agent.lisp). No backend generic function was
 ;;; added or changed.
 
+;;; 0.20.0: UI-NODE-NAME, the name agents are told, joined by :MERGE and all, for a
+;;; backend with an accessibility tree of its own (#100); UI-BACKEND-WARN, for one that
+;;; is in trouble and goes on (#103).
+
 (defun make-ui-run (program backend &key name (agent-access :read)
                                       (commit-history 32) away-timeout offline-rules
                                       (event-rules (ui-event-rules)) stale-rules
@@ -180,3 +184,18 @@ buttons are not. For BACKEND-CAPTURE, whose picture an agent reads."
                  (and mnode (mnode-node mnode)))
                prop value)
         value)))
+
+(defun ui-node-name (run handle &key (mark "<redacted>"))
+  "UI thread. The name of the node mounted at HANDLE in RUN as UI-TREE has it, for a
+backend with an accessibility tree of its own: a string; :REDACTED for a secret node
+with no public name; or NIL (none, or HANDLE is 0 or not mounted). A node marked
+:A11Y (:MERGE T) that has no name of its own gets those of the nodes below it that
+are not :HIDDEN, joined by a space, and MARK (a string) stands there for a secret
+one, once for all that is below it. That the node itself is hidden is not said."
+  (check-type mark string)
+  (check-ui-thread run 'ui-node-name)
+  (let* ((mirror (%handle-mirror run handle))
+         (mnode (and mirror (not (eql handle 0)) (%mirror-node mirror handle))))
+    (and mnode (%agent-name mirror mnode (%secrecy mirror mnode) mark))))
+
+;;; ---- trouble a backend goes on after (0.20.0, ui-protocol#103) ----

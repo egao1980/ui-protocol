@@ -400,25 +400,26 @@ whether a place is in the text would tell how long it is."
                                   (and (%context-menu mirror mnode) t))))
            (append actions (%text-actions run mirror mnode actions))))))
 
-(defun %merged-names (mirror mnode)
+(defun %merged-names (mirror mnode mark)
   "The names of the agent nodes below MNODE, in tree order. A secret one with no
-public name is <redacted>, once for all that is below it."
+public name is MARK, once for all that is below it."
   (labels ((names (parent hidden)
              (loop for child in (%agent-children parent)
                    for secrecy = (%secrecy mirror child)
                    for merged = (getf (%mnode-a11y child) :merge)
                    for name = (%told-name secrecy (mnode-node child))
                    append (cond ((stringp name) (list name))
-                                (name (and (not hidden) (list "<redacted>")))
+                                (name (and (not hidden) (list mark)))
                                 (merged (names child hidden)))
                    unless merged
                      append (names child (or hidden (and secrecy t))))))
     (names mnode nil)))
 
-(defun %agent-name (mirror mnode secrecy)
+(defun %agent-name (mirror mnode secrecy &optional (mark "<redacted>"))
+  "The name of MNODE for an agent, or for UI-NODE-NAME (src/engine.lisp)."
   (or (%told-name secrecy (mnode-node mnode))
       (and (getf (%mnode-a11y mnode) :merge)
-           (let ((names (%merged-names mirror mnode)))
+           (let ((names (%merged-names mirror mnode mark)))
              (and names (format nil "~{~A~^ ~}" names))))))
 
 ;;; The state keys per class, from the mirror's current props. GET: prop ->
