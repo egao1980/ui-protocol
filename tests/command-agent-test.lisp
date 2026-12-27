@@ -85,7 +85,7 @@
     (ok (null (uct-ran run)))
     (ok (equal '(:status :asked) (values (uct-run-command run '(uct-tag :tag "a") :wait 30)))
         "on the UI thread nothing is waited for")
-    (uct-act run +uct-alert+ :dismiss :value "Run")
+    (uct-act run (uct-alert run) :dismiss :value "Run")
     (ok (null (uct-ran run)) "it cannot say yes itself")
     (uct-answer run "Run")
     (ok (equal '(((uct-purge) (:agent "bot") :agent "bot")) (uct-got run)))))
@@ -205,9 +205,12 @@
   (ui-call function :run run :wait t))
 
 (defun uct-person-does (run shown path event &rest payload)
-  "Wait for the surface SHOWN, then the person's event."
+  "Wait for the surface SHOWN, then the person's event. PATH may be UCT-ALERT: the question
+that is shown by then."
   (wait-until (lambda () (uct-on run (lambda () (eq shown (uct-shown run))))))
-  (uct-on run (lambda () (apply #'ui-fire run path event payload))))
+  (uct-on run (lambda ()
+                (apply #'ui-fire run (if (eq path 'uct-alert) (uct-alert run) path)
+                       event payload))))
 
 (defun uct-waiting (run invocation wait)
   "UI-RUN-COMMAND with WAIT on a thread of its own -> a function that waits for its
@@ -241,9 +244,9 @@ result: (values plist status)."
 (deftest-parametrize ui-run-command-waits-for-the-person
     ((invocation shown path event payload expected)
      :ids ("yes" "no" "close" "cancel")
-     ('(uct-purge) :alert +uct-alert+ :button '("Run") '(:status :ran))
-     ('(uct-purge) :alert +uct-alert+ :button '("Do not run") '(:status :denied))
-     ('(uct-purge) :alert +uct-alert+ :close '() '(:status :denied))
+     ('(uct-purge) :alert 'uct-alert :button '("Run") '(:status :ran))
+     ('(uct-purge) :alert 'uct-alert :button '("Do not run") '(:status :denied))
+     ('(uct-purge) :alert 'uct-alert :close '() '(:status :denied))
      ('(uct-login :user "ann") :form (uct-field "cancel") :click '() '(:status :denied)))
   (call-with-uct-thread
    (lambda (run)
@@ -257,7 +260,7 @@ result: (values plist status)."
      (let ((result (uct-waiting run '(uct-wipe) 10)))
        (uct-person-does run :form (uct-field "token") :change +uct-secret+)
        (uct-person-does run :form +uct-form+ :submit)
-       (uct-person-does run :alert +uct-alert+ :button "Run")
+       (uct-person-does run :alert 'uct-alert :button "Run")
        (ok (equal '((:status :ran) :ok) (multiple-value-list (funcall result))))))))
 
 (deftest ui-run-command-wait-that-is-over
@@ -266,7 +269,7 @@ result: (values plist status)."
      (ok (equal '((:status :asked) :ok)
                 (multiple-value-list (funcall (uct-waiting run '(uct-purge) 0.2)))))
      (ok (eq :alert (uct-on run (lambda () (uct-shown run)))) "the question stays")
-     (uct-person-does run :alert +uct-alert+ :button "Run")
+     (uct-person-does run :alert 'uct-alert :button "Run")
      (ok (wait-until (lambda ()
                        (equal '((uct-purge)) (uct-on run (lambda () (uct-ran run))))))))))
 

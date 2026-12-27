@@ -53,10 +53,16 @@ direction of a text as spaces."
                                                      (list question))))
             (settle caller :asked))))
 
+(defun question-key (question)
+  (format nil "command-approval-~D" (pending-id question)))
+
 (defun approval-alert (question)
+  "The alert of QUESTION. Its key is its own (#131): the next question is another node, so no
+view keeps a choice for it and no late answer reaches it."
   (let ((id (pending-id question)))
     (ui-protocol:alert (pending-text question)
-                       :key "command-approval" :title "Run this command?" :kind :question
+                       :key (question-key question) :title "Run this command?" :kind :question
+                       ;; the safe answer first: an alert starts there
                        :buttons (list (cons "Do not run" (list '%answer id :no))
                                       (cons "Run" (list '%answer id :run)))
                        :on-close (list '%answer id :no))))

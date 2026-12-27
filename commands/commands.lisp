@@ -21,6 +21,13 @@ the first question that waits, else the palette."
           ((state-questions state) (list (approval-alert (first (state-questions state)))))
           ((state-palette state) (list (palette-dialog (state-palette state) model))))))
 
+(defun command-approval-key (model)
+  "The key of the alert in (COMMAND-SURFACES MODEL), \"command-approval-\" and a number; NIL when
+it has none. Each question has another one."
+  (let ((state (read-state model)))
+    (when (and (state-questions state) (not (state-form state)))
+      (question-key (first (state-questions state))))))
+
 (defun check-own-message ()
   (unless (string= "program" (principal-kind ui-protocol:*ui-event-principal*))
     (ui-protocol:ui-refuse :not-allowed)))

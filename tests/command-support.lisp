@@ -224,7 +224,9 @@ window) that is stopped at the end. OPTIONS: MAKE-HEADLESS-UI's; :AGENT-ACCESS :
 (defun uct-ran (run) "The messages of UCT-GOT." (mapcar #'first (uct-got run)))
 (defun uct-state (run) (stack-ui-commands:model-command-state (ui-model run)))
 
-(defparameter +uct-alert+ '("main" "command-approval"))
+(defun uct-alert (run)
+  "The key path of the question that is shown; when none is, one that no node has."
+  (list "main" (or (stack-ui-commands:command-approval-key (ui-model run)) "no-question")))
 (defparameter +uct-dialog+ '("main" "command-form"))
 (defparameter +uct-form+ '("main" "command-form" "form"))
 (defparameter +uct-palette+ '("main" "command-palette"))
@@ -234,7 +236,7 @@ window) that is stopped at the end. OPTIONS: MAKE-HEADLESS-UI's; :AGENT-ACCESS :
 (defun uct-field (name) "The key path of the form's field NAME." (append +uct-form+ (list name)))
 (defun uct-shown (run)
   "Which surface is mounted: :alert, :form, :palette, or NIL."
-  (cond ((apply #'snap run +uct-alert+) :alert)
+  (cond ((apply #'snap run (uct-alert run)) :alert)
         ((apply #'snap run +uct-dialog+) :form)
         ((apply #'snap run +uct-palette+) :palette)))
 (defun uct-prop (run path prop) (snap-prop run path prop))
@@ -243,7 +245,7 @@ window) that is stopped at the end. OPTIONS: MAKE-HEADLESS-UI's; :AGENT-ACCESS :
   (cdr (assoc prop (node-props node))))
 (defun uct-row-keys (run) (apply #'child-keys run +uct-rows+))
 (defun uct-line-error (run) (uct-prop run +uct-line+ :error))
-(defun uct-alert-text (run) (uct-prop run +uct-alert+ :text))
+(defun uct-alert-text (run) (uct-prop run (uct-alert run) :text))
 
 (defun uct-has (needle object)
   "Is NEEDLE in OBJECT, a string or anything printed? Case ignored."
@@ -283,7 +285,7 @@ window) that is stopped at the end. OPTIONS: MAKE-HEADLESS-UI's; :AGENT-ACCESS :
   (uct-type run line)
   (uct-fire run +uct-line+ :submit))
 (defun uct-open-palette (run) (uct-fire run nil :shortcut "Ctrl+k"))
-(defun uct-answer (run label) (uct-fire run +uct-alert+ :button label))
+(defun uct-answer (run label) (uct-fire run (uct-alert run) :button label))
 (defun uct-answer-message (run label)
   "The message of the button LABEL of the alert that is shown."
   (cdr (assoc label (alert-buttons (first (stack-ui-commands:command-surfaces (ui-model run))))
