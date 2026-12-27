@@ -55,7 +55,9 @@
 ;;;
 ;;; Echo suppression (rule 6): the run records in its mirror the value an
 ;;; event reports (see UI-DISPATCH); a tree that then carries the same value
-;;; emits no :set, a different one emits a :set.
+;;; emits no :set, a different one emits a :set. The tree of the last view,
+;;; reconciled again for a fact, does not answer the event: %KEEP-REPORTED
+;;; (src/run.lisp, 0.17.2).
 
 ;;; ---- Slice UL (0.6.0): linear in the siblings, run keys, CHOOSE ----
 ;;; The op lists above do not change by one op; what changed is how they are
