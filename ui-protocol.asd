@@ -101,7 +101,17 @@
   :pathname "commands"
   :serial t
   :components ((:file "package")
-               (:file "commands")))
+               (:file "program")
+               (:file "refusals")
+               (:file "arguments")
+               (:file "answers")
+               (:file "nodes")
+               (:file "gate")
+               (:file "approval")
+               (:file "form")
+               (:file "palette")
+               (:file "commands")
+               (:file "agents")))
 
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
@@ -218,7 +228,8 @@
                (:file "command-secret-test")
                (:file "command-palette-test")
                (:file "command-agent-test")
-               (:file "command-hazard-test"))
+               (:file "command-hazard-test")
+               (:file "command-review-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.
