@@ -1867,15 +1867,19 @@ names what it read."
   "UI thread: is EVENT on HANDLE the display's own (no view's, no agent's: they
 were judged before UI-DISPATCH), one the rules judge for the display too
 (%RULED-EVENT-P), and refused by the run's event rules? It was made at
-*UI-DISPLAY-COMMIT*. TOLD: %ROWS-TOLD of PAYLOAD."
+*UI-DISPLAY-COMMIT*. TOLD: %ROWS-TOLD of PAYLOAD. A :drop whose *UI-DROP-SOURCE* is
+the handle of no mounted node is refused before a rule sees it (ui-protocol#110)."
   (and (null *%view*)
        (null *%ticket*)
-       (let ((mnode (%mirror-node (%run-mirror run) handle)))
-         (and mnode (%ruled-event-p (mnode-node mnode) event)))
-       (%refusal run :display
-                 (%event-facts run :display :display handle event
-                               (or *ui-display-commit* (%run-commit run))
-                               payload :told told :source (and (eq event :drop) *ui-drop-source*)))
+       (let ((mnode (%mirror-node (%run-mirror run) handle))
+             (source (and (eq event :drop) *ui-drop-source*)))
+         (or (and (integerp source) (null (%mirror-node (%run-mirror run) source)))
+             (and mnode
+                  (%ruled-event-p (mnode-node mnode) event)
+                  (%refusal run :display
+                            (%event-facts run :display :display handle event
+                                          (or *ui-display-commit* (%run-commit run))
+                                          payload :told told :source source)))))
        t))
 
 (defun %warn-of-dropped-text (run mirror handle)

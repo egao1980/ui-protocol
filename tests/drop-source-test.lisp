@@ -96,6 +96,60 @@
     (ui-step run)
     (ok (= 2 (length (ui-model run))))))
 
+;;; ---- a source that is no node (ui-protocol#110) ----
+
+(defun ds-shrinking-program ()
+  "The board; the message :less takes the card c1 away."
+  (make-program :model '()
+                :update (lambda (model message) (cons message model))
+                :view (lambda (model)
+                        (un-win (if (member :less model)
+                                    (rest (un-board-children))
+                                    (un-board-children))))))
+
+(deftest-parametrize ds-a-source-that-is-no-node
+    ((rules) :ids ("default-rules" "drop-rules")
+     ('())
+     ((list +no-drop-of-locked+)))
+  (un-with-run (run (ds-shrinking-program) :event-rules (append (ui-event-rules) rules))
+    (ui-attach-view run :id :phone)
+    (ui-attach-view run :id :bin :root '("w" "bin"))
+    (let ((c1 (ui-handle run '("w" "c1")))
+          (commit (ui-run-commit run))
+          (id 0))
+      (labels ((deliver (view source)
+                 (let ((result (first (ui-deliver
+                                       run view
+                                       (list (list :id (incf id) :commit commit
+                                                   :handle (ui-handle run '("w" "bin"))
+                                                   :event :drop :payload '((:card 1) :on nil)
+                                                   :source source))))))
+                   (list (getf result :status) (getf result :reason))))
+               (display (source)
+                 (let ((*ui-drop-source* source))
+                   (ui-fire run '("w" "bin") :drop '(:card 1) :on nil))))
+        (testing "no node has the handle"
+          (ok (equal '(:refused :gone) (deliver :phone 99)))
+          (ok (search "dragged" (getf (ui-explain run :phone 1) :text)))
+          (ok (null (display 99))))
+        (testing "the view was not sent the node"
+          (ok (equal '(:refused :gone) (deliver :bin c1)))
+          (ok (equal '(:applied nil) (deliver :phone c1)) "this one was"))
+        (testing "without the source, after that"
+          (ok (equal (if rules '(:refused :drop-source) '(:applied nil)) (deliver :bin nil)))
+          (ok (eq (null rules) (and (display nil) t))))
+        (testing "the node is gone since"
+          (ui-send :less run)
+          (ui-step run)
+          (let ((before (length (ui-model run))))
+            (ok (equal '(:refused :gone) (deliver :phone c1)))
+            (ok (null (display c1)))
+            (ok (eq :not-draggable
+                    (un-reason (lambda ()
+                                 (ui-act '("w" "bin") :drop :value '(("w" "c1") :on) :run run)))))
+            (ui-step run)
+            (ok (= before (length (ui-model run))) "the program heard of none")))))))
+
 (deftest ds-files-on-a-window-are-not-judged
   (un-with-run (run (fixed-view (lambda (model)
                                   (declare (ignore model))

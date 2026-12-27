@@ -573,6 +573,15 @@ on a view-owned prop is applied with or without a handler."
            (mnode (and mirror (%mirror-node mirror handle)))
            (edited (and mnode payload (eq name :submit)
                         (%submit-edits run view-id mirror mnode payload commit))))
+      ;; ui-protocol#110: a drop from a node the view does not have. Refused here, before
+      ;; a rule or the update sees it: no rule could tell where it came from
+      (when (and source (eq name :drop) (not (%view-holds-p run view source)))
+        (let ((result (list :id id :status :refused :reason :gone))
+              (because (list (list :event id view-id handle name commit) (list :source-gone id))))
+          (return-from %judge-and-apply
+            (values result
+                    (append result (list :text (ui-refusal-text :gone because run) :because because))
+                    nil))))
       (multiple-value-bind (told gone)
           ;; TOLD: the payload for the program, a keyed table's rows by their keys
           (%rows-told run mirror mnode name payload :commit commit :outsider t)

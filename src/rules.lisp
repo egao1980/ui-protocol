@@ -880,6 +880,8 @@ the update refused the message\". No text contains a value.")
     (let ((event (%because because :event)))
       (cond ((or (null event) (%because because :rejected))
              (call-next-method))
+            ((%because because :source-gone)
+             (format nil "gone: view ~A has no such node as the one that was dragged" (third event)))
             ;; slice UV: mounted, but not in the sender's tree
             ((%because because :outside)
              (format nil "gone: node ~D is not in the tree of view ~A"
