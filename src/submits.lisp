@@ -75,6 +75,118 @@ string stands for the number it shows."
     (or (equal (text a) (text b))
         (and (realp a) (realp b) (= a b)))))
 
+;;; ---- The fields of a form (0.24.0, ui-protocol#53) ----
+;;;
+;;; UI-FORM-FIELDS is the one statement of what a :submit of a form carries: the fields
+;;; below it in tree order, each a keyword and a value.
+;;; - A field is a CANVAS:INPUT-COMPONENT with a name, at any depth. A submit button is
+;;;   none, and neither is a combobox (a view may send one all the same).
+;;; - The keyword is the field's name in upper case.
+;;; - The value is what the field shows, unconverted; "" for an empty one.
+;;; - A checkbox or a switch is in it only while it is checked, with its :VALUE.
+;;; A payload is judged by it (%SUBMIT-FAULT): one that is no plist, or has a name that is
+;;; no keyword or no field of the form, is refused: the program would find no value.
+;;; The names of a payload are compared and never interned.
+
+(defun %field-keyword (name)
+  "The keyword a field called NAME, a name of the program's tree, has in a :submit."
+  (if (keywordp name) name (intern (string-upcase name) :keyword)))
+
+(defun %prop-as-written (node prop)
+  "PROP of NODE, a node as the program wrote it, as a view first shows it."
+  (let ((props (node-props node)))
+    (cdr (or (assoc (cdr (assoc prop +initial-keys+)) props)
+             (assoc prop props)))))
+
+(defun ui-form-fields (form &key (class #'type-of) (prop #'%prop-as-written)
+                              (children #'node-children))
+  "What a :submit of FORM carries: the plist (KEYWORD value ...) of the fields below it,
+in tree order. By default FORM is a node as the program wrote it. For any other
+representation of the tree give its readers: (CLASS node), a class or its name,
+(PROP node prop) with PROP one of :NAME, :CHECKED and :VALUE, and (CHILDREN node). A
+name PROP gives as a keyword is taken as it is."
+  (labels ((fields (node)
+             (loop for child in (funcall children node)
+                   append (field child)
+                   append (fields child)))
+           (field (node)
+             (let ((class (funcall class node)))
+               (when (subtypep class 'canvas:input-component)
+                 (let ((name (funcall prop node :name)))
+                   (when (and name
+                              (or (not (subtypep class '(or canvas:checkbox canvas:switch)))
+                                  (funcall prop node :checked)))
+                     (list (%field-keyword name) (or (funcall prop node :value) ""))))))))
+    (fields form)))
+
+(defun %form-fields (run mirror mnode redact)
+  "UI thread: UI-FORM-FIELDS of the form MNODE of MIRROR as the display shows it, what a
+view owns too. REDACT: :REDACTED for the value of a secret field, and for its name when
+that is not told either."
+  (ui-form-fields
+   mnode
+   :class (lambda (field) (class-of (mnode-node field)))
+   :children #'mnode-children
+   :prop (lambda (field prop)
+           (let ((value (%unsealed (%field-value run :display mirror field prop))))
+             (cond ((or (not redact) (eq prop :checked)) value)
+                   ((eq prop :name)
+                    (%told (%secrecy mirror field) (mnode-node field) :name value))
+                   ((%secrecy mirror field) :redacted)
+                   (t value))))))
+
+(defun %fields-changed-since-p (run commit)
+  "UI thread: may a field have left a form of RUN, or changed its name, after COMMIT?"
+  (loop for (n . ops) in (%run-commit-log run)
+        thereis (and (> n commit)
+                     (or (assoc n (%run-extras run))
+                         (find-if (lambda (op)
+                                    (or (member (first op) '(:remove :destroy))
+                                        (and (eq (first op) :set) (eq (third op) :name))))
+                                  ops)))))
+
+(defun %submit-fault (run mirror mnode event payload commit)
+  "UI thread: why PAYLOAD, of an EVENT made on MNODE of MIRROR at COMMIT, names no fields
+of a form -> (KIND N), or NIL when it does or EVENT is no :submit of a form with a
+payload. KIND: :SHAPE, it is no plist; :NAMES, N names are no keywords; :FIELDS, N names
+are no fields. No :FIELDS for a field that may have left the form since COMMIT, nor for a
+form with no field known here: nodes of another system may be its fields."
+  (when (and (eq event :submit) payload mnode (typep (mnode-node mnode) 'canvas:form))
+    (let ((fields (first payload)))
+      (if (or (rest payload) (not (%proper-list-p fields)) (oddp (length fields)))
+          (list :shape 0)
+          (let ((names (loop for (name) on fields by #'cddr collect name)))
+            (flet ((fault (kind test)
+                     (let ((n (count-if-not test names)))
+                       (and (plusp n) (list kind n)))))
+              (or (fault :names #'keywordp)
+                  (let ((known (mapcar #'car (%fields-below mirror mnode))))
+                    (and known
+                         (notevery (lambda (name) (member name known)) names)
+                         (not (%fields-changed-since-p run commit))
+                         (fault :fields (lambda (name) (member name known))))))))))))
+
+(defun %submit-fault-text (run handle fault)
+  "FAULT, of %SUBMIT-FAULT on the node HANDLE, for a person: nothing of the payload."
+  (destructuring-bind (kind n) fault
+    (let ((form (%node-text run handle)))
+      (if (eq kind :shape)
+          (format nil "the payload for ~A is no plist of field names and values" form)
+          (format nil "~D of the names in the payload for ~A ~:[are~;is~] ~A"
+                  n form (= n 1)
+                  (if (eq kind :names)
+                      (if (= n 1) "not a keyword" "not keywords")
+                      (if (= n 1) "no field of the form" "no fields of the form")))))))
+
+(defmethod ui-refusal-text ((reason (eql :submit)) because run)
+  (let ((event (%because because :event))
+        (fault (%because because :submit-fault)))
+    (if (and event fault)
+        (format nil "submit: ~A" (%submit-fault-text run (fourth event) (cddr fault)))
+        (call-next-method))))
+
+;;; ---- The read-only fields ----
+
 (defun %submitted-pairs (payload)
   "The field plist that is PAYLOAD's one element -> (values ((NAME . value) ...) t),
 or NIL when it is no such thing."
@@ -91,12 +203,13 @@ or NIL when it is no such thing."
   (typep (mnode-node mnode) '(or canvas:checkbox canvas:switch)))
 
 (defun %fields-below (mirror mnode)
-  "((NAME . mnode) ...) of the fields below MNODE of MIRROR, in tree order."
+  "((KEYWORD . mnode) ...) of the fields below MNODE of MIRROR, in tree order: every one a
+view may send, a combobox and an unchecked checkbox too."
   (loop for child in (mnode-children mnode)
         for name = (and (typep (mnode-node child) '(or canvas:input-component combobox))
                         (%current-prop mirror child :name))
         when name
-          collect (cons (string-upcase name) child)
+          collect (cons (%field-keyword name) child)
         append (%fields-below mirror child)))
 
 (defun %submit-edits (run view-id mirror mnode payload commit)
@@ -142,7 +255,7 @@ view VIEW-ID made on MNODE when it showed COMMIT, gives another value."
                             (or (not readable)
                                 (edited-p name field fields
                                           (loop for (key . value) in pairs
-                                                when (equal key name)
+                                                when (string= key name)
                                                   collect value))))
                     collect field)))
         (and (read-only-p mnode)
@@ -160,6 +273,5 @@ and a switch; an input's own value."
         (loop for field in fields
               for name = (%told (%secrecy mirror field) (mnode-node field) :name
                                 (%current-prop mirror field :name))
-              append (list (if (keywordp name) name (intern (string-upcase name) :keyword))
-                           (shown field)))
+              append (list (%field-keyword name) (shown field)))
         (shown mnode))))

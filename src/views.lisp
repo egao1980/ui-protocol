@@ -572,7 +572,8 @@ on a view-owned prop is applied with or without a handler."
            (mirror (and holds (%view-mirror run view)))
            (mnode (and mirror (%mirror-node mirror handle)))
            (edited (and mnode payload (eq name :submit)
-                        (%submit-edits run view-id mirror mnode payload commit))))
+                        (%submit-edits run view-id mirror mnode payload commit)))
+           (fault (%submit-fault run mirror mnode name payload commit)))
       ;; ui-protocol#110: a drop from a node the view does not have. Refused here, before
       ;; a rule or the update sees it: no rule could tell where it came from
       (when (and source (eq name :drop) (not (%view-holds-p run view source)))
@@ -597,7 +598,7 @@ on a view-owned prop is applied with or without a handler."
               (%judge run id facts
                       (lambda ()
                         (multiple-value-bind (kind message)
-                            (and (not gone) (%event-message mirror handle name told))
+                            (and (not (or gone fault)) (%event-message mirror handle name told))
                           (and (eq kind :message)
                                (%trial run message :view view-id :principal principal
                                                    :shown (%shown-message mirror handle name told))))))
@@ -623,6 +624,7 @@ on a view-owned prop is applied with or without a handler."
                      (multiple-value-bind (because proof)
                          (%explain-refusal run id reason rank facts)
                        (refused reason because proof)))
+                    (fault (refused :submit (list (first facts) (list* :submit-fault id fault)) nil))
                     ((and (eq name :drop-text) (not (%dropped-text-p payload)))
                      (refused :drop-text (list (first facts)) nil))
                     ;; a row of a keyed table whose record is gone since COMMIT

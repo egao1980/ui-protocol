@@ -211,6 +211,7 @@
    #:ui-dead-thread
    #:backend-adoptable-p
    #:+ui-dropped-text-limit+
-   #:*ui-drop-source*))
+   #:*ui-drop-source*
+   #:ui-form-fields))
 
 (in-package #:ui-protocol)
