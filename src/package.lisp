@@ -212,6 +212,7 @@
    #:backend-adoptable-p
    #:+ui-dropped-text-limit+
    #:*ui-drop-source*
-   #:ui-form-fields))
+   #:ui-form-fields
+   #:ui-error-features))
 
 (in-package #:ui-protocol)

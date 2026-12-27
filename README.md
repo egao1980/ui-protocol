@@ -445,6 +445,15 @@ A program may subclass a node class, for example so that a view can tell a tile 
 
 Since 0.26.0 ([#113](https://github.com/egao1980/ui-protocol/issues/113)) `:on-drop`, `:drag`, `:tooltip`, `:context-menu`, `:busy`, `:read-only`, `:description`, `:dismiss`, a menu item's `:kind`, a menu's `:on-open` and a table's selection arrive as they do from the constructor, and a value that does not fit is a `ui-tree-error`. Before, they were lost without a word. Canvas's `:secret t` of a text input makes the node secret. What only a constructor takes (`:initial-value` and its like, `:row-key`, `:draw-list`, a window's `:on-drop-text`) `make-instance` refuses. Call the constructor and then `(change-class node 'tile)` for those.
 
+## Charts
+
+`chart` takes every option of canvas-protocol 0.19.0's `make-chart`, and since 0.27.0 ([#117](https://github.com/egao1980/ui-protocol/issues/117)) all of them reach a backend. The new ones are in the props only when they are not at their default, so other charts keep the props they had:
+
+- `:orientation :horizontal`, `:value-labels t`, `:value-lines t`, and `:color-axis`, a plist like `:x-axis`. They are in the extension tail: an option that goes back to its default is told with the default (`:vertical`, NIL).
+- `:mark` and `:markers` in a series' plist, `:format` in an axis' plist. A format may be a function: ui-wire refuses such a tree with a `wire-encode-error`. Use a format string for a chart that is seen over the wire.
+
+A backend says which of `:horizontal-bars`, `:value-labels` and `:value-lines` it draws: `:charts (…)` in `backend-capabilities`, in the words of canvas's `chart-backend-capabilities`. A chart that needs another one is a `ui-unsupported-node` with the restarts `use-placeholder` and `skip-node`, and `ui-error-features` lists what is missing. Before, such a chart was drawn as standing bars without a word.
+
 ## Declared commands
 
 `ui-protocol/commands` (0.27.0, [#15](https://github.com/egao1980/ui-protocol/issues/15)) shows commands declared with [command-protocol](https://github.com/egao1980/command-protocol) in a program: buttons and menu items that follow a command's rule, a palette, a form for the arguments that are missing, and the same commands for agents.
@@ -495,7 +504,7 @@ An agent has two functions:
 
 ```lisp
 (stack-ui-commands:ui-commands :run run)      ; what it may run or ask for
-(stack-ui-commands:ui-run-command "add-note Milk" :run run)              ; (:status :ran)
+(stack-ui-commands:ui-run-command "add-note \"Milk\"" :run run)          ; (:status :ran)
 (stack-ui-commands:ui-run-command "purge-notes" :run run :wait 30)       ; the person is asked
 (stack-ui-commands:ui-run-command "sign-in ann hunter2" :run run)        ; ui-command-refused, :secret-argument
 ```

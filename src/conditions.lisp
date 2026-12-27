@@ -58,10 +58,12 @@
 
 (define-condition ui-unsupported-node (ui-error)
   ((backend :initarg :backend :initform nil :reader ui-error-backend)
-   (node :initarg :node :initform nil :reader ui-error-node))
+   (node :initarg :node :initform nil :reader ui-error-node)
+   ;; 0.27.0 (#117): what of a node it otherwise shows the backend does not draw, NIL: all
+   (features :initarg :features :initform nil :reader ui-error-features))
   (:report (lambda (c s)
-             (format s "ui-protocol: the backend ~S does not support ~S"
-                     (ui-error-backend c) (ui-error-node c)))))
+             (format s "ui-protocol: the backend ~S does not ~:[support ~S~;draw ~:*~{~S~^, ~} of ~S~]"
+                     (ui-error-backend c) (ui-error-features c) (ui-error-node c)))))
 
 (define-condition ui-update-error (ui-error)
   ((program :initarg :program :initform nil :reader ui-error-program)

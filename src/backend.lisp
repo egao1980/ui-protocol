@@ -58,6 +58,10 @@
 ;;;   On a person's own screen marks stand for the text; what BACKEND-CAPTURE
 ;;;   returns is read by agents, so it hides what UI-TREE hides: names,
 ;;;   options and the length too (UI-TOLD-PROP run handle prop value).
+;;; - Charts (0.27.0, #117): :CHARTS in BACKEND-CAPABILITIES lists what the backend draws
+;;;   of :HORIZONTAL-BARS, :VALUE-LABELS and :VALUE-LINES (the words of
+;;;   CANVAS:CHART-BACKEND-CAPABILITIES). A chart that needs another one is a
+;;;   UI-UNSUPPORTED-NODE; UI-ERROR-FEATURES names what is missing.
 
 (defclass ui-backend () ()
   (:documentation "Where a ui-protocol run shows its tree: a toolkit, a webview, a recorder."))
