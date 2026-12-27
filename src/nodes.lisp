@@ -106,7 +106,10 @@
 ;;;   both NIL.
 ;;; - chart :SERIES: one plist per series, (:name N :points P :color C
 ;;;   :labels L), P and L as lists; :X-AXIS / :Y-AXIS: (:label L :scale S
-;;;   :min MIN :max MAX :ticks TICKS).
+;;;   :min MIN :max MAX :ticks TICKS). Since 0.27.0 (#117), only when they are not at
+;;;   their default: :MARK and :MARKERS of a series, :FORMAT of an axis (a string or a
+;;;   function), and in the extension tail :COLOR-AXIS (an axis plist), :ORIENTATION,
+;;;   :VALUE-LABELS, :VALUE-LINES.
 ;;; A plain canvas component's props are those of the ui class of the same
 ;;; name with every handler NIL and the common tail (t t nil); its class in
 ;;; the ops is its own (e.g. CANVAS:CARD).
@@ -240,7 +243,10 @@
 (defclass checkbox (canvas:checkbox ui-node on-change-mixin) ())
 (defclass select-input (canvas:select-input ui-node on-change-mixin) ())
 (defclass submit-button (canvas:submit-button ui-node on-click-mixin) ())
-(defclass chart (canvas:chart ui-node) ())
+(defclass chart (canvas:chart ui-node) ()
+  ;; canvas's MAKE-CHART fills these; MAKE-INSTANCE alone would leave them unbound
+  (:default-initargs :x-axis (canvas:make-axis) :y-axis (canvas:make-axis)
+   :color-axis (canvas:make-axis)))
 
 ;;; ui-protocol's own nodes
 
@@ -457,16 +463,19 @@ value), REASON the UI-TREE-ERROR reason. :INITIAL stands for the :INITIAL-P
 props, in the order of +INITIAL-KEYS+.")
 
 (defparameter +tail-order+
-  (loop for (prop) in +extension-props+
-        if (eq prop :initial) append (mapcar #'cdr +initial-keys+)
-          else collect prop)
+  (append (loop for (prop) in +extension-props+
+                if (eq prop :initial) append (mapcar #'cdr +initial-keys+)
+                  else collect prop)
+          ;; a chart's own slots, not the node's: %CHART-OPTIONS (0.27.0)
+          '(:color-axis :orientation :value-labels :value-lines))
   "Every extension prop, in tail order.")
 
 (defparameter +extension-defaults+
   '((:dismiss (popover . :any) (t . :request))
     (:kind (t . :normal))
     (:selection-mode (t . :none))
-    (:pointer-rate (t . 60)))
+    (:pointer-rate (t . 60))
+    (:orientation (t . :vertical)))
   "Extension prop -> ((class . default) ...), the first class that matches
 (T: any); a prop that is not here has the default NIL.")
 
@@ -847,22 +856,49 @@ string, or its PRINC text."
 ;;; chart
 
 (defun %axis-plist (axis)
-  (list :label (canvas:axis-label axis) :scale (canvas:axis-scale axis)
-        :min (canvas:axis-min axis) :max (canvas:axis-max axis) :ticks (canvas:axis-ticks axis)))
+  (list* :label (canvas:axis-label axis) :scale (canvas:axis-scale axis)
+         :min (canvas:axis-min axis) :max (canvas:axis-max axis) :ticks (canvas:axis-ticks axis)
+         (let ((format (canvas:axis-format axis)))
+           (and format (list :format format)))))
+
+(defun %series-plist (series)
+  (append (list :name (canvas:series-name series)
+                :points (coerce (canvas:series-points series) 'list)
+                :color (canvas:series-color series)
+                :labels (and (canvas:series-labels series)
+                             (coerce (canvas:series-labels series) 'list)))
+          (let ((mark (canvas:series-mark series)))
+            (and mark (list :mark mark)))
+          (let ((markers (canvas:series-markers series)))
+            (and (not (eq :auto markers)) (list :markers markers)))))
+
+(defun %chart-options (chart)
+  "CHART's newer options that are not at their default, for the end of its extension tail
+(0.27.0, #117): a chart that uses none has the props it had before."
+  (let ((color-axis (%axis-plist (canvas:chart-color-axis chart))))
+    (nconc (and (not (equal color-axis (%axis-plist (canvas:make-axis))))
+                (list (cons :color-axis color-axis)))
+           (and (not (eq :vertical (canvas:chart-orientation chart)))
+                (list (cons :orientation (canvas:chart-orientation chart))))
+           (and (canvas:chart-value-labels chart) (list (cons :value-labels t)))
+           (and (canvas:chart-value-lines chart) (list (cons :value-lines t))))))
+
+(defun %chart-needs (chart)
+  "What of CANVAS:CHART-BACKEND-CAPABILITIES a backend must draw to show CHART."
+  (append (and (eq :horizontal (canvas:chart-orientation chart)) '(:horizontal-bars))
+          (and (canvas:chart-value-labels chart) '(:value-labels))
+          (and (canvas:chart-value-lines chart) '(:value-lines))))
 
 (defmethod node-props ((n canvas:chart))
-  (%props n :kind (canvas:chart-kind n) :title (canvas:chart-title n)
-            :description (canvas:chart-description n) :legend (canvas:chart-legend n)
-            :width (canvas:chart-width n) :height (canvas:chart-height n)
-            :bins (canvas:chart-bins n)
-            :series (loop for s in (canvas:chart-series n)
-                          collect (list :name (canvas:series-name s)
-                                        :points (coerce (canvas:series-points s) 'list)
-                                        :color (canvas:series-color s)
-                                        :labels (and (canvas:series-labels s)
-                                                     (coerce (canvas:series-labels s) 'list))))
-            :x-axis (%axis-plist (canvas:chart-x-axis n))
-            :y-axis (%axis-plist (canvas:chart-y-axis n))))
+  (nconc (%props n
+                 :kind (canvas:chart-kind n) :title (canvas:chart-title n)
+                 :description (canvas:chart-description n) :legend (canvas:chart-legend n)
+                 :width (canvas:chart-width n) :height (canvas:chart-height n)
+                 :bins (canvas:chart-bins n)
+                 :series (mapcar #'%series-plist (canvas:chart-series n))
+                 :x-axis (%axis-plist (canvas:chart-x-axis n))
+                 :y-axis (%axis-plist (canvas:chart-y-axis n)))
+         (%chart-options n)))
 
 ;;; ui-protocol's own
 
@@ -1239,20 +1275,33 @@ string, or its PRINC text."
    :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop))
 
 (defun chart (kind &key series x-axis y-axis title description (legend :auto)
-                     (width 640) (height 360) (bins 10) key (enabled t) (visible t) a11y
+                     (width 640) height (bins 10) color-axis (orientation :vertical)
+                     value-labels value-lines key (enabled t) (visible t) a11y
                      tooltip context-menu busy drag on-drop)
   (%check-label title)
   (%check-label description)
   (%check-a11y a11y)
-  (%extend
-   (canvas:validate-chart
-    (make-instance 'chart :kind kind :series series
-                          :x-axis (or x-axis (canvas:make-axis))
-                          :y-axis (or y-axis (canvas:make-axis))
-                          :title title :description description :legend legend
-                          :width width :height height :bins bins
-                          :key key :enabled enabled :visible visible :a11y a11y))
-   :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop))
+  (flet ((make (height)
+           (canvas:validate-chart
+            (make-instance 'chart :kind kind :series series
+                                  :x-axis (or x-axis (canvas:make-axis))
+                                  :y-axis (or y-axis (canvas:make-axis))
+                                  :color-axis (or color-axis (canvas:make-axis))
+                                  :title title :description description :legend legend
+                                  :width width :height height :bins bins
+                                  :orientation orientation :value-labels value-labels
+                                  :value-lines value-lines
+                                  :key key :enabled enabled :visible visible :a11y a11y))))
+    (%extend
+     (make (cond (height height)
+                 ;; as high as its rows need: canvas works that out
+                 ((eq :horizontal orientation)
+                  (canvas:chart-height
+                   (canvas:make-chart kind :series series :x-axis x-axis :y-axis y-axis
+                                           :title title :legend legend :width width :bins bins
+                                           :orientation orientation)))
+                 (t 360)))
+     :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop)))
 
 (defun %check-size (value)
   (unless (or (null value) (typep value '(integer 1)))

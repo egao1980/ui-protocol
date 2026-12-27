@@ -1,9 +1,9 @@
 (defsystem "ui-protocol"
-  :version "0.26.0"
+  :version "0.27.0"
   :description "Native cross-platform desktop UI for cl-stack: program GFs, node trees over canvas-protocol components, a linear reconciler with run keys, backends, agent access, views with links, an outbox contract and resync, a standing fact base, principals, stale rules and explained refusals, restoration records and the hand-off, windowed collections, choose with facts about views, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports, access per view; the wider vocabulary: headings, images, links, toolbars, scroll and split, sliders, switches and radio groups, popovers and context menus, listbox, tree and combobox on one selection model, view-owned node state, field states, drag and drop; a debugger and inspector of a running UI: the debugger seam, proofs of facts, event results and the act log as data, and tool windows in ui-protocol/debugger (U0, UA, UD, UR, UL, UV, UN, UT)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "canvas-protocol" "0.17.1")
+  :depends-on ((:version "canvas-protocol" "0.19.0")
                (:version "event-protocol" "0.2.2")
                (:version "policy-protocol" "0.6.1")
                (:version "log-protocol" "0.3.0")
@@ -87,10 +87,40 @@
                (:file "panels")
                (:file "tool")))
 
+;; Slice UC (brief: "UC contract, the ui half"): commands declared with
+;; command-protocol as buttons, menu items, a palette, forms and agent actions.
+;; ui-protocol itself does not load command-protocol.
+(defsystem "ui-protocol/commands"
+  :description "Declared commands (command-protocol) in a ui-protocol program: nodes that follow a command's availability, the gate every invocation goes through, the approval, the form for missing arguments, the palette, and the commands as agent actions"
+  :depends-on ("ui-protocol"
+               (:version "command-protocol" "0.1.2")
+               "schema-protocol"
+               (:version "policy-protocol" "0.6.1")
+               (:version "log-protocol" "0.3.0")
+               "bordeaux-threads")
+  :pathname "commands"
+  :serial t
+  :components ((:file "package")
+               (:file "program")
+               (:file "refusals")
+               (:file "arguments")
+               (:file "answers")
+               (:file "nodes")
+               (:file "gate")
+               (:file "approval")
+               (:file "form")
+               (:file "palette")
+               (:file "commands")
+               (:file "agents")))
+
 (defsystem "ui-protocol/tests"
   :depends-on ("ui-protocol" "ui-protocol/headless" "ui-protocol/gallery"
                ;; slice UT
                "ui-protocol/debugger"
+               ;; slice UC
+               "ui-protocol/commands"
+               (:version "command-protocol" "0.1.2")
+               "schema-protocol"
                "policy-protocol" "log-protocol"
                ;; slice UR: a proof's fact, and a backend without aggregates
                "logic-protocol"
@@ -189,7 +219,19 @@
                (:file "drop-source-test")
                (:file "submit-fields-test")
                (:file "tree-data-test")
-               (:file "node-class-test"))
+               (:file "node-class-test")
+               (:file "chart-props-test")
+               ;; slice UC, the ui half (command-support has the helpers of the seven)
+               (:file "command-support")
+               (:file "command-node-test")
+               (:file "command-gate-test")
+               (:file "command-approval-test")
+               (:file "command-form-test")
+               (:file "command-secret-test")
+               (:file "command-palette-test")
+               (:file "command-agent-test")
+               (:file "command-hazard-test")
+               (:file "command-review-test"))
   :perform (test-op (o c)
                     ;; RUN-SUITE, not RUN: ROVE:RUN calls LOAD-SYSTEM, a recursive OPERATE
                     ;; inside this perform (#5). TEST-OP already loaded the system.

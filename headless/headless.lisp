@@ -14,7 +14,8 @@
 ;;;                  whose BACKEND-* method signals a SIMPLE-ERROR (and applies
 ;;;                  and logs nothing)
 ;;;   :capabilities  the BACKEND-CAPABILITIES plist; default
-;;;                  (:tray t :multiple-windows t :native-alert t) (no :raw-html)
+;;;                  (:tray t :multiple-windows t :native-alert t :charts (all three))
+;;;                  (no :raw-html)
 ;;; Readers: HEADLESS-CLIPBOARD (setf-able; what BACKEND-CLIPBOARD-READ returns
 ;;; and BACKEND-CLIPBOARD-WRITE stores), HEADLESS-FOCUS (the handle of the last
 ;;; BACKEND-FOCUS, or NIL), HEADLESS-SUBSCRIPTIONS (the subscriptions currently
@@ -135,7 +136,8 @@
   ((refuse :initarg :refuse :initform nil)
    (fail-ops :initarg :fail-ops :initform nil)
    (capabilities :initarg :capabilities
-                 :initform (list :tray t :multiple-windows t :native-alert t))
+                 :initform (list :tray t :multiple-windows t :native-alert t
+                                 :charts (list :horizontal-bars :value-labels :value-lines)))
    (clipboard :initarg :clipboard :initform nil :accessor headless-clipboard)
    (focus :initform nil :accessor headless-focus)
    (subscriptions :initform nil :accessor headless-subscriptions)

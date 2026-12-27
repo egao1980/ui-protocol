@@ -879,21 +879,27 @@ class, or the class of another mirror) -> the tree."
 
 (defun %support-filter (run)
   (let* ((backend (ui-run-backend run))
-         (raw-html (getf (%backend-op run 'backend-capabilities) :raw-html)))
+         (capabilities (%backend-op run 'backend-capabilities))
+         (raw-html (getf capabilities :raw-html))
+         (charts (getf capabilities :charts)))
     (lambda (node)
-      (if (if (%raw-node-p node)
-              raw-html
-              (and (backend-supports-p backend (%node-class node))
-                   (let ((ui-class (%ui-class-for node)))
-                     (or (null ui-class) (backend-supports-p backend ui-class)))))
-          node
-          (restart-case (error 'ui-unsupported-node :backend backend :node node)
-            (use-placeholder ()
-              :report "Show a TEXT with the node's class name instead."
-              (%placeholder node))
-            (skip-node ()
-              :report "Leave the node and its subtree out."
-              nil))))))
+      (let ((missing (and (typep node 'canvas:chart)
+                          (set-difference (%chart-needs node) charts))))
+        (if (and (null missing)
+                 (if (%raw-node-p node)
+                     raw-html
+                     (and (backend-supports-p backend (%node-class node))
+                          (let ((ui-class (%ui-class-for node)))
+                            (or (null ui-class) (backend-supports-p backend ui-class))))))
+            node
+            (restart-case (error 'ui-unsupported-node :backend backend :node node
+                                                      :features missing)
+              (use-placeholder ()
+                :report "Show a TEXT with the node's class name instead."
+                (%placeholder node))
+              (skip-node ()
+                :report "Leave the node and its subtree out."
+                nil)))))))
 
 ;;; ---- Commands ----
 
