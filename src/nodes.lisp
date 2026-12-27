@@ -217,7 +217,11 @@
    ;; slice UN: the selection model
    (selection-mode :initarg :selection-mode :initform :none)
    (selected :initarg :selected :initform nil)
-   (on-select :initarg :on-select :initform nil)))
+   (on-select :initarg :on-select :initform nil)
+   ;; 0.21.0: the keys of ROWS, a vector in their order, and key -> index; NIL
+   ;; without :ROW-KEY
+   (keys :initform nil :accessor %table-keys)
+   (key-index :initform nil :accessor %table-key-index)))
 (defclass form (canvas:form ui-node on-submit-mixin) ())
 (defclass text-input (canvas:text-input ui-node on-change-mixin on-submit-mixin) ())
 (defclass textarea (canvas:textarea ui-node on-change-mixin on-submit-mixin) ())
@@ -403,6 +407,7 @@ that uses neither is made with the initargs of 0.7.0, at 0.7.0's cost."
     (:selection-mode selection-mode %selection-mode-p :selection-mode)
     (:selected selected %proper-list-p :selected)
     (:on-select on-select %handler-data-p :handler)
+    (:row-keys nil nil nil)
     (:on-open on-open %handler-data-p :handler)
     (:initial initial nil nil)
     (:tooltip tooltip %tooltip-p :tooltip)
@@ -933,13 +938,78 @@ string, or its PRINC text."
                         :key key :enabled enabled :visible visible :a11y a11y)
    :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop))
 
+;;; Row keys (0.21.0, ui-protocol#101). A row of a table is its index in ROWS, and after a
+;;; sort, an insert or a removal the index is another record. (table rows columns :row-key f)
+;;; gives each record a key, (funcall f row): readable data as a node's key, unique (EQUAL),
+;;; else UI-TREE-ERROR with the reason :row-key and, as its node, the indices of the rows
+;;; (never the key). Then
+;;; - for the program a row is its key: :SELECTED is a list of keys (one with no row is left
+;;;   out: its record is gone), and :ON-SELECT and :ON-ACTIVATE send keys;
+;;; - so it is for an agent (UI-TREE, UI-NODE-PROPS, UI-ACT and its :SAW), and for the event
+;;;   rules' (:selects-key ID KEY). A key with no row is UI-NOT-ACTIONABLE, :missing-row;
+;;; - for a backend and a view nothing changes: :ROWS, :SELECTED and the events have indices.
+;;;   The extension prop :ROW-KEYS, only there with :ROW-KEY, has the keys of the :ROWS
+;;;   shown, in their order, for a backend that keeps one accessible node per record. The
+;;;   run turns an index into the key it had in the commit the event was made at, so a
+;;;   click made before a sort arrived means the record that was clicked; when that is gone
+;;;   the event is refused, :stale (the display's is dropped).
+;;; :INITIAL-SELECTED with :ROW-KEY is refused (:row-key): what a view owns is an index in
+;;; the view's record, and nobody would move it with the row.
+;;; A key is not to be made from a secret, unless the table is one: then no agent or view is
+;;; told the keys, and none of them can name a row (refused alike, row or no row).
+
+(defun %row-keys (rows row-key)
+  "-> (values keys index): the keys ROW-KEY gives ROWS, checked."
+  (let ((keys (map 'vector row-key rows))
+        (index (make-hash-table :test 'equal)))
+    (loop for key across keys
+          for i from 0
+          for before = (gethash key index)
+          do (unless (%key-data-p key)
+               (%tree-error (list i) :row-key))
+             (when before
+               (%tree-error (list before i) :row-key))
+             (setf (gethash key index) i))
+    (values keys index)))
+
+(defun %keyed-table-p (node)
+  (and (typep node 'table) (%table-keys node) t))
+
+(defun %row-index (node key)
+  "The index in NODE, a keyed table, of the row with KEY, or NIL."
+  (values (gethash key (%table-key-index node))))
+
+(defun %key-at (node keys index)
+  "The one of KEYS, a vector, at INDEX when NODE, a keyed table, has a row with it; else NIL."
+  (let ((key (and (typep index '(integer 0)) (< index (length keys)) (aref keys index))))
+    (and key (%row-index node key) key)))
+
+(defun %rows-of-keys (node keys)
+  "The indices in NODE, a keyed table, of the rows whose key is among KEYS, in their order."
+  (loop for key in keys
+        for index = (%row-index node key)
+        when index collect index))
+
+(defun %keys-of-rows (node indices)
+  "The keys in NODE, a keyed table, of the rows at INDICES. Anything else is left out."
+  (loop for index in indices
+        for key = (%key-at node (%table-keys node) index)
+        when key collect key))
+
+(defun %selection-told (node prop value)
+  "VALUE of PROP of NODE as the program names it: the :SELECTED of a keyed table in keys."
+  (if (and (eq prop :selected) (%proper-list-p value) (%keyed-table-p node))
+      (%keys-of-rows node value)
+      value))
+
 (defun table (rows columns &key id sort page page-size caption (empty "No rows") attrs
-                             key on-sort on-page on-activate
+                             key row-key on-sort on-page on-activate
                              (selection-mode :none) selected (initial-selected nil initial-selected-p) on-select
                              (enabled t) (visible t) a11y
                              tooltip context-menu busy drag on-drop)
   (check-type rows sequence)
   (check-type columns list)
+  (check-type row-key (or null function symbol))
   (%check-label caption)
   (dolist (c columns)
     (when (typep c 'canvas:table-column)
@@ -949,15 +1019,25 @@ string, or its PRINC text."
     (%tree-error sort :sort))
   (%check-handlers on-sort on-page on-activate)
   (%check-a11y a11y)
-  (%extend
-   (%canvas-node 'table :rows rows :columns columns :id id :sort sort :page page
-                        :page-size page-size :caption caption :empty empty :attrs attrs
-                        :key key :on-sort on-sort :on-page on-page :on-activate on-activate
-                        :enabled enabled :visible visible :a11y a11y)
-   ;; slice UN: the selection model, as extension props
-   :selection-mode selection-mode :selected selected :on-select on-select
-   :initial (%initial :selected selected initial-selected-p initial-selected)
-   :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop))
+  (let ((node (%canvas-node 'table :rows rows :columns columns :id id :sort sort :page page
+                                   :page-size page-size :caption caption :empty empty :attrs attrs
+                                   :key key :on-sort on-sort :on-page on-page :on-activate on-activate
+                                   :enabled enabled :visible visible :a11y a11y))
+        (row-keys nil))
+    (when row-key
+      (when initial-selected-p
+        (%tree-error :initial-selected :row-key))
+      (unless (%proper-list-p selected)
+        (%tree-error selected :selected))
+      (setf (values (%table-keys node) (%table-key-index node)) (%row-keys rows row-key)
+            selected (%rows-of-keys node selected)
+            row-keys (%keys-of-rows node (mapcar #'first (%table-rows node)))))
+    (%extend
+     node
+     ;; slice UN: the selection model, as extension props
+     :selection-mode selection-mode :selected selected :on-select on-select :row-keys row-keys
+     :initial (%initial :selected selected initial-selected-p initial-selected)
+     :tooltip tooltip :context-menu context-menu :busy busy :drag drag :on-drop on-drop)))
 
 (defun form (children &key id attrs key on-submit (enabled t) (visible t) a11y
                         tooltip context-menu busy drag on-drop)

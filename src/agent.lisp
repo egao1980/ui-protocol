@@ -487,11 +487,13 @@ public name is MARK, once for all that is below it."
 
 (defmethod %node-state ((node canvas:table) get)
   (%present :columns (funcall get :columns) :rows (funcall get :rows)
+            ;; 0.21.0: the keys of the rows, by which :SELECTED and UI-ACT name them
+            :row-keys (funcall get :row-keys)
             :sort (funcall get :sort) :page (funcall get :page)
             :page-count (funcall get :page-count)
             ;; slice UN: the selection model, when the table has it
             :selection-mode (funcall get :selection-mode)
-            :selected (funcall get :selected)))
+            :selected (%selection-told node :selected (funcall get :selected))))
 
 (defmethod %node-state ((node file-chooser) get)
   (list* :mode (funcall get :mode)
@@ -1048,12 +1050,21 @@ position &optional key), names as its source, when it has a :DRAG; else NIL."
   (let ((mnode (and (consp value) (listp (first value)) (%locate mirror (first value)))))
     (and mnode (%current-prop mirror mnode :drag) mnode)))
 
-(defun %act-source-reason (mirror action value)
+(defun %act-source-reason (mirror mnode action value)
   "Slice UN: :not-draggable for a :DROP whose source is not mounted or has no
-:DRAG, else NIL. Asked after the target's own reasons."
-  (and (eq action :drop)
-       (null (%drag-source mirror value))
-       :not-draggable))
+:DRAG. 0.21.0: :missing-row for a :SELECT or :ACTIVATE of a table with row keys that
+names a key with no row; of a secret table any key at all, as its keys are not told.
+Else NIL. Asked after the target's own reasons."
+  (cond ((eq action :drop)
+         (and (null (%drag-source mirror value))
+              :not-draggable))
+        ((and (member action '(:select :activate)) (%keyed-table-p (mnode-node mnode)))
+         (let ((keys (if (eq action :select) value (list value))))
+           (and keys
+                (or (not (%proper-list-p keys))
+                    (%secrecy mirror mnode)
+                    (notevery (lambda (key) (%row-index (mnode-node mnode) key)) keys))
+                :missing-row)))))
 
 (defun %payload (mirror mnode action value &key shown)
   "The payload list BACKEND-PERFORM gets for ACTION on MNODE. SHOWN: the form of
@@ -1071,6 +1082,9 @@ the position and the key."
                                              (mnode-node source) :drag
                                              (%current-prop mirror source :drag)))
                                  (second value) (third value))))
+                        ((and (not shown) (member action '(:select :activate)) (%keyed-table-p node))
+                         ;; the backend has indices
+                         (list (if (eq action :select) (%rows-of-keys node value) (%row-index node value))))
                         ((member action +valued-actions+) (list value))
                         ((not (eq action :submit)) nil)
                         ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
@@ -1112,7 +1126,7 @@ a range of. SUBJECTS: %ACT-SUBJECTS."
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (if mnode
           (list (or (%act-reason run mirror mnode ancestors action)
-                    (%act-source-reason mirror action value))
+                    (%act-source-reason mirror mnode action value))
                 (node-role (mnode-node mnode))
                 (%payload mirror mnode action value :shown t)
                 nil
@@ -1143,6 +1157,14 @@ permitted the action: the answer tells how long the text is."
        (> (reduce #'max value) (length (%text-selection run mnode)))
        :outside-text))
 
+(defun %saw-rows (mnode action saw)
+  "SAW, what an agent read of MNODE before ACTION, as the mirror has it: the selected keys
+of a keyed table as indices. A key with no row stays, in a list, and so differs."
+  (let ((node (mnode-node mnode)))
+    (if (and (eq action :select) (%keyed-table-p node) (%proper-list-p saw))
+        (mapcar (lambda (key) (or (%row-index node key) (list key))) saw)
+        saw)))
+
 (defun %act-judge (run mnode action payload base agent &optional source)
   "UI thread: the event rules on an agent action that names what it read. BASE:
 a plist of :COMMIT (the commit the agent's read showed), :SAW (the value it
@@ -1163,25 +1185,28 @@ takes a :CHANGE; else its text is the program's and nothing is judged."
                           (text-p (list (%text-after run mnode action payload)))
                           (t payload)))
            (principal (list :agent agent))
+           ;; the payload for the program: a keyed table's rows by their keys
+           (told (values (%rows-told run (%run-mirror run) mnode name payload)))
            (id :act))
       (%note-principal run principal)
       (destructuring-bind (&key commit (saw nil saw-p) forced) base
         (multiple-value-bind (facts target)
             (apply #'%event-facts run :agent id handle name (or commit (%run-commit run))
-                   payload :author agent :forced forced :source source
-                   (and saw-p (list :saw saw)))
+                   payload :told told :author agent :forced forced :source source
+                   (and saw-p (list :saw (%saw-rows mnode action saw))))
           (multiple-value-bind (reason rank facts)
               (%judge run id facts
                       (lambda ()
                         (multiple-value-bind (kind message)
-                            (%event-message (%run-mirror run) handle name payload)
+                            (%event-message (%run-mirror run) handle name told)
                           (and (eq kind :message)
                                (%trial run message :agent agent :principal principal
-                                                   :shown (%shown-message (%run-mirror run) handle name payload))))))
+                                                   :shown (%shown-message (%run-mirror run) handle name told))))))
             (when reason
               (list reason
                     (ui-refusal-text reason (%explain-refusal run id reason rank facts) run)
-                    (and target (%shown-value run handle target))))))))))
+                    (and target
+                         (%selection-told (mnode-node mnode) target (%shown-value run handle target)))))))))))
 
 (defun %act-perform (run key-path action value ticket off-thread &optional base)
   "UI thread, steps 4 and 5 -> NIL; or the reason (a keyword) when the node
@@ -1200,7 +1225,7 @@ node's key path, when it has an :ON-OPEN."
   (let ((mirror (%run-mirror run)))
     (multiple-value-bind (mnode ancestors) (%locate mirror key-path)
       (or (if mnode (%act-reason run mirror mnode ancestors action) :missing)
-          (%act-source-reason mirror action value)
+          (%act-source-reason mirror mnode action value)
           (let ((backend (ui-run-backend run))
                 (payload (%payload mirror mnode action value))
                 (source (and (eq action :drop) (%drag-source mirror value)))
@@ -1475,7 +1500,7 @@ itself."
                (loop for (label . handler) in value
                      collect (cons (%plain-copy label) (and handler t)))))
           ((assoc prop +handler-props+) (and value t))
-          (t (%plain-copy (%told secrecy node prop value))))))
+          (t (%plain-copy (%told secrecy node prop (%selection-told node prop value)))))))
 
 (defun ui-node-props (key-path &key run)
   "Any thread, read access. The current props of the node mounted at KEY-PATH:

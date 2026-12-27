@@ -573,56 +573,62 @@ on a view-owned prop is applied with or without a handler."
            (mnode (and mirror (%mirror-node mirror handle)))
            (edited (and mnode payload (eq name :submit)
                         (%submit-edits run view-id mirror mnode payload commit))))
-      (multiple-value-bind (facts target)
-          (apply #'%event-facts run view-id id handle name commit
-                 payload :author (second principal) :queued queued :mirror mirror
-                 :source source :edited (mapcar #'mnode-handle edited)
-                 ;; no view is told a secret (0.12.0), so what it saw says
-                 ;; nothing: such an event is judged by its commit
-                 (and saw-p (not (%secret-event-p mirror handle name)) (list :saw saw)))
-        (setf facts (append facts (%sender-facts run view id handle name holds)))
-        (multiple-value-bind (reason rank facts)
-            (%judge run id facts
-                    (lambda ()
-                      (multiple-value-bind (kind message)
-                          (%event-message mirror handle name payload)
-                        (and (eq kind :message)
-                             (%trial run message :view view-id :principal principal
-                                                 :shown (%shown-message mirror handle name payload))))))
-          (flet ((refused (reason because proof)
-                   (let ((result (list :id id :status :refused :reason reason)))
-                     (values result
-                             (append result
-                                     (list :text (ui-refusal-text reason because run)
-                                           :because because)
-                                     (cond (target
-                                            (list :current (%shown-value run handle target)))
-                                           ((not (eq reason :read-only)) nil)
-                                           (edited
-                                            (list :current (%submit-current run view-id mirror
-                                                                            mnode edited)))
-                                           (t
-                                            (list :current (%shown-field-value
-                                                            run view-id mirror mnode
-                                                            (%owned-prop (mnode-node mnode)
-                                                                         name))))))
-                             proof))))
-            (cond (reason
-                   (multiple-value-bind (because proof)
-                       (%explain-refusal run id reason rank facts)
-                     (refused reason because proof)))
-                  ;; the view's event, also inside an agent's action (the
-                  ;; ticket of BACKEND-PERFORM is not the view's)
-                  ((let ((*%view* view-id)
-                         (*%ticket* nil))
-                     (multiple-value-bind (message kind)
-                         (apply #'ui-dispatch run handle name payload)
-                       ;; :state: a view-owned prop changed, message or not
-                       (or message (eq kind :state))))
-                   (let ((result (list :id id :status :applied)))
-                     (values result (append result (list :text "applied")) nil)))
-                  ;; let through by the rules, dropped by UI-DISPATCH all the same
-                  (t (refused :no-handler (list (first facts)) nil)))))))))
+      (multiple-value-bind (told gone)
+          ;; TOLD: the payload for the program, a keyed table's rows by their keys
+          (%rows-told run mirror mnode name payload :commit commit :outsider t)
+        (multiple-value-bind (facts target)
+            (apply #'%event-facts run view-id id handle name commit
+                   payload :told told :author (second principal) :queued queued :mirror mirror
+                   :source source :edited (mapcar #'mnode-handle edited)
+                   ;; no view is told a secret (0.12.0), so what it saw says
+                   ;; nothing: such an event is judged by its commit
+                   (and saw-p (not (%secret-event-p mirror handle name)) (list :saw saw)))
+          (setf facts (append facts (%sender-facts run view id handle name holds)))
+          (multiple-value-bind (reason rank facts)
+              (%judge run id facts
+                      (lambda ()
+                        (multiple-value-bind (kind message)
+                            (and (not gone) (%event-message mirror handle name told))
+                          (and (eq kind :message)
+                               (%trial run message :view view-id :principal principal
+                                                   :shown (%shown-message mirror handle name told))))))
+            (flet ((refused (reason because proof)
+                     (let ((result (list :id id :status :refused :reason reason)))
+                       (values result
+                               (append result
+                                       (list :text (ui-refusal-text reason because run)
+                                             :because because)
+                                       (cond (target
+                                              (list :current (%shown-value run handle target)))
+                                             ((not (eq reason :read-only)) nil)
+                                             (edited
+                                              (list :current (%submit-current run view-id mirror
+                                                                              mnode edited)))
+                                             (t
+                                              (list :current (%shown-field-value
+                                                              run view-id mirror mnode
+                                                              (%owned-prop (mnode-node mnode)
+                                                                           name))))))
+                               proof))))
+              (cond (reason
+                     (multiple-value-bind (because proof)
+                         (%explain-refusal run id reason rank facts)
+                       (refused reason because proof)))
+                    ;; a row of a keyed table whose record is gone since COMMIT
+                    (gone (refused :stale (list (first facts) (list :row-gone id)) nil))
+                    ;; the view's event, also inside an agent's action (the
+                    ;; ticket of BACKEND-PERFORM is not the view's)
+                    ((let ((*%view* view-id)
+                           (*%view-commit* commit)
+                           (*%ticket* nil))
+                       (multiple-value-bind (message kind)
+                           (apply #'ui-dispatch run handle name payload)
+                         ;; :state: a view-owned prop changed, message or not
+                         (or message (eq kind :state))))
+                     (let ((result (list :id id :status :applied)))
+                       (values result (append result (list :text "applied")) nil)))
+                    ;; let through by the rules, dropped by UI-DISPATCH all the same
+                    (t (refused :no-handler (list (first facts)) nil))))))))))
 
 (defun ui-deliver (run view events)
   (%check-ui-thread run 'ui-deliver)

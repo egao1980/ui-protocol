@@ -177,9 +177,10 @@ run. Restart: ADOPT-RUN, where the backend can go on with another UI thread
 ;;;
 ;;; Slice UN (0.8.0) adds no condition. UI-NOT-ACTIONABLE has two more
 ;;; reasons: :selection (the selection rules refused a :select) and
-;;; :not-draggable (the source of a :drop is not mounted or has no :DRAG).
+;;; :not-draggable (the source of a :drop is not mounted or has no :DRAG), and with
+;;; 0.21.0 :missing-row (a table with :ROW-KEY has no row with the key named).
 ;;; UI-TREE-ERROR has the reasons :tooltip :context-menu :drag :dismiss :kind
-;;; :selection-mode :selected :initial :row (src/nodes.lisp,
+;;; :selection-mode :selected :initial :row :row-key (src/nodes.lisp,
 ;;; src/vocabulary.lisp). Inside the run a refusal stays data: a view's event
 ;;; is refused with the reason :selection or :drop.
 

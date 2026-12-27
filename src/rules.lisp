@@ -703,7 +703,8 @@ MIRROR (slice UV: the sender's mirror)."
 
 (defun %event-facts (run view id handle name commit payload
                      &key author queued (saw nil saw-p) forced source edited
-                       (mirror (%run-mirror run)))
+                       (mirror (%run-mirror run))
+                       (told payload))
   "The facts of one event, assumed while it is judged (file header) -> (values
 facts target): TARGET is the prop whose value the event reports, or NIL.
 MIRROR (slice UV): the mirror HANDLE names a node of, the sender's; NIL for an
@@ -733,7 +734,7 @@ that menu); an event that reports a prop is assumed (:edits ID HANDLE), and
         (fact :handler handle :menu))
       (when (and (eq name :select) payload (%proper-list-p (first payload)))
         (fact :selects id (length (first payload)))
-        (dolist (key (first payload))
+        (dolist (key (first told))
           (when (stack-logic:logic-constant-p key)
             (fact :selects-key id key))))
       (when (and source (eq name :drop) (stack-logic:logic-constant-p (second payload)))
@@ -871,6 +872,9 @@ the update refused the message\". No text contains a value.")
           (commit (%because because :commit)))
       (cond ((or (null event) (%because because :rejected))
              (call-next-method))
+            ((%because because :row-gone)
+             (format nil "stale: a row of ~A that the event names is gone"
+                     (%node-text run (fourth event))))
             ((and target (%because because :saw-differs))
              (format nil "stale: ~(~S~) of ~A is no longer the value the sender saw"
                      (third target) (%node-text run (fourth event))))
