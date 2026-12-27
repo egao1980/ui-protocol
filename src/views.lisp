@@ -228,7 +228,9 @@ is through with what it is doing."
   (results (make-hash-table :test 'equal))
   (explanations (make-hash-table :test 'equal))
   (judged '())
-  root transport mclass since (pushed nil) (doomed nil))
+  root transport mclass since (pushed nil) (doomed nil)
+  ;; the backend's clock when the view went away, or NIL (0.28.0)
+  (away-since nil))
 
 (deftype %view-designator ()
   '(and (or integer string symbol) (not null) (satisfies stack-logic:logic-constant-p)))
@@ -349,6 +351,7 @@ goes with the last view of the class, after the cancels."
   (%disarm-away-timer run view)
   (setf (%view-link view) :detached)
   (%link-changed run view :detach :detached)
+  (%forget-view-typings run (%view-id view))
   (%cancel-requests run view)
   (%drop-unused-mirror run (%view-mclass view))
   :detached)
@@ -367,13 +370,15 @@ goes with the last view of the class, after the cancels."
     ;; the timer first: a backend that cannot schedule signals before
     ;; anything changed
     (%arm-away-timer run view)
-    (setf (%view-link view) :away)
+    (setf (%view-link view) :away
+          (%view-away-since view) (backend-clock (ui-run-backend run)))
     (%link-changed run view :away :away)))
 
 (defun %back (run view &optional commit)
   (unless (eq :connected (%view-link view))
     (%disarm-away-timer run view)
-    (setf (%view-link view) :connected)
+    (setf (%view-link view) :connected
+          (%view-away-since view) nil)
     (%link-changed run view :back :connected commit)))
 
 (defun %next-view-id (run)
@@ -593,7 +598,9 @@ on a view-owned prop is applied with or without a handler."
                    ;; no view is told a secret (0.12.0), so what it saw says
                    ;; nothing: such an event is judged by its commit
                    (and saw-p (not (%secret-event-p mirror handle name)) (list :saw saw)))
-          (setf facts (append facts (%sender-facts run view id handle name holds)))
+          (setf facts (append facts (%sender-facts run view id handle name holds)
+                              (and (eq :agent (first principal))
+                                   (%filling-facts run id mirror mnode name))))
           (multiple-value-bind (reason rank facts)
               (%judge run id facts
                       (lambda ()

@@ -673,9 +673,10 @@ src/secrets.lisp."
                                                       (and depth (1- depth))
                                                       below))))))))
 
-(defun %not-actionable (run action key-path reason &key payload decision collection)
+(defun %not-actionable (run action key-path reason &key payload decision collection text)
   (error 'ui-not-actionable :run run :action action :key-path key-path :reason reason
-                            :payload payload :decision decision :collection collection))
+                            :payload payload :decision decision :collection collection
+                            :text text))
 
 (defun %window-over (mirror key-path)
   "UI thread, slice UL, for a KEY-PATH that is not mounted: the key path of the
@@ -859,21 +860,29 @@ RESOURCE (slice UT): a resource that is no key path."
     :resources (and resource (list resource))
     :context (append context (and role (list (list 'role role)))))))
 
-(defun %granted-p (run action key-path payload decision)
-  "DECISION's effect -> go on (true) or refuse (NIL). :ASK asks the calling
-thread's handlers: UI-ACTION-NEEDS-APPROVAL with the restarts APPROVE and DENY;
-when no handler takes one, nobody was there to say yes."
+(defun %approved-p (run action key-path payload &key decision reason text)
+  "Ask the calling thread's handlers whether the action may be done:
+UI-ACTION-NEEDS-APPROVAL with the restarts APPROVE and DENY; when no handler
+takes one, nobody was there to say yes. REASON and TEXT: why it is asked, when
+that is not (only) the access policy (0.28.0). Signalled, never shown: a
+question on the screen is the program's or the agent's harness's."
+  (restart-case (signal 'ui-action-needs-approval
+                        :run run :action action :key-path key-path
+                        :payload payload :decision decision :reason reason :text text)
+    (approve ()
+      :report "Approve the action."
+      t)
+    (deny ()
+      :report "Deny the action."
+      nil)))
+
+(defun %granted-p (run action key-path payload decision &optional reason text)
+  "DECISION's effect -> go on (true) or refuse (NIL). :ASK asks (%APPROVED-P, which
+is given REASON and TEXT)."
   (case (stack-policy:decision-effect decision)
     (:permit t)
-    (:ask (restart-case (signal 'ui-action-needs-approval
-                                :run run :action action :key-path key-path
-                                :payload payload :decision decision)
-            (approve ()
-              :report "Approve the action."
-              t)
-            (deny ()
-              :report "Deny the action."
-              nil)))
+    (:ask (%approved-p run action key-path payload
+                       :decision decision :reason reason :text text))
     (t nil)))
 
 (defun ui-check-access (run action &key resource context)
@@ -1269,7 +1278,7 @@ takes a :CHANGE; else its text is the program's and nothing is judged."
                     (and target
                          (%selection-told (mnode-node mnode) target (%shown-value run handle target)))))))))))
 
-(defun %act-perform (run key-path action value ticket off-thread &optional base)
+(defun %act-perform (run key-path action value ticket off-thread &optional base approved)
   "UI thread, steps 4 and 5 -> NIL; or the reason (a keyword) when the node
 stopped being actionable since step 1; or, with BASE (UI-ACT's :commit and
 :saw), (reason text current) when the event rules refuse the action: judged
@@ -1297,6 +1306,8 @@ node's key path, when it has an :ON-OPEN."
                      (%act-judge run mnode action payload base (%ticket-agent ticket)
                                  (and source (mnode-handle source))))
                 (%outside-text run mnode action value)
+                (and (not approved)
+                     (%filling-refusal run mnode action (%ticket-agent ticket)))
                 (progn
                   (let ((*ui* run)
                         (*ui-backend* backend)
@@ -1315,7 +1326,9 @@ node's key path, when it has an :ON-OPEN."
                              (setf (%ticket-box ticket) box)
                              (bt:with-lock-held ((%run-lock run))
                                (push box (%run-waiters run)))))))
-                  nil)))))))
+                  ;; what the display knew first was refused, and the action with it
+                  (and (%ticket-refused ticket)
+                       (list (%ticket-refused ticket) nil nil)))))))))
 
 (defun %note-act (run agent action key-path shown subjects became commit)
   "Slice UT, any thread: the record of one log line of UI-ACT, for UI-ACT-LOG -> its
@@ -1367,23 +1380,34 @@ after REBASE or FORCE."
                          :caller agent (and shown (list :payload shown))))
           ;; what became of the action: :PERFORMED, a refusal's reason, or NIL
           ;; (the node stopped being actionable: one of the call's own checks)
-          (became :performed))
-      (unless (%granted-p run action key-path shown decision)
-        (%note-act run agent action key-path shown subjects :denied nil)
-        (stack-log:log-record :warn "UI-PROTOCOL" "ui-act refused"
-                              (append fields (list :reason :denied)))
-        (%not-actionable run action key-path :denied :payload shown :decision decision))
+          (became :performed)
+          ;; true when a person was told that somebody is filling in what the action closes,
+          ;; and said yes
+          (approved nil))
+      (let ((filling (and (eq :ask (stack-policy:decision-effect decision))
+                          (%on-ui-thread run
+                                         (lambda ()
+                                           (%filling-refusal run (%locate (%run-mirror run) key-path)
+                                                             action agent))))))
+        ;; the policy asks: one question, which also says that a person is filling in
+        ;; what the action closes
+        (unless (%granted-p run action key-path shown decision (first filling) (second filling))
+          (%note-act run agent action key-path shown subjects :denied nil)
+          (stack-log:log-record :warn "UI-PROTOCOL" "ui-act refused"
+                                (append fields (list :reason :denied)))
+          (%not-actionable run action key-path :denied :payload shown :decision decision))
+        (setf approved (and filling t)))
       (let ((off-thread (not (%ui-thread-p run)))
             (forced nil)
             (commit nil))
         (unwind-protect
              (loop
-               (let* ((ticket (%make-ticket agent))
+               (let* ((ticket (%make-ticket agent action))
                       (judged (and base (append base (and forced (list :forced forced)))))
                       (outcome (%on-ui-thread
                                 run (lambda ()
                                       (%act-perform run key-path action value ticket
-                                                    off-thread judged))))
+                                                    off-thread judged approved))))
                       (box (%ticket-box ticket)))
                  (cond ((null outcome)
                         (setf became :performed)
@@ -1401,6 +1425,14 @@ after REBASE or FORCE."
                        ((symbolp outcome)
                         (setf became nil)
                         (%not-actionable run action key-path outcome :payload shown))
+                       ((eq (first outcome) :filling-in)
+                        ;; refused unless a person says yes, also when nobody answers
+                        (setf became :filling-in)
+                        (let ((text (second outcome)))
+                          (unless (%approved-p run action key-path shown
+                                               :decision decision :reason :filling-in :text text)
+                            (%not-actionable run action key-path :filling-in :payload shown :text text)))
+                        (setf approved t))
                        ((not (eq (first outcome) :stale))
                         ;; the rules' own reason, or the update's (after REBASE)
                         (setf became (first outcome))
