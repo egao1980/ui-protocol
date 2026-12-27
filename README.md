@@ -11,10 +11,11 @@ Brief: cl-stack [`docs/capabilities/ui.md`](https://github.com/egao1980/cl-stack
 | `ui-protocol` | package `ui-protocol` (`stack-ui`): program GFs, commands, subscriptions, nodes, reconciler, run loop, `ui-call`, conditions, backend GFs, agent access, views with numbered commits, links, events and resync, the run's fact base, principals, stale rules and explanations, run keys, restoration records and the hand-off, windowed collections, `choose` with facts about views |
 | `ui-protocol/headless` | package `stack-ui-headless`: a backend that records ops on a Lisp mirror, with a virtual clock (Rove on Linux, macOS and Windows, no display), and scripted views (`headless-view`) with principals and restoration records |
 | `ui-protocol/debugger` | package `stack-ui-debugger`: a debugger and inspector of a running UI, written as ui-protocol programs: an inspection of a run, its snapshot, stops with the run's restarts, the tool window and its panels |
+| `ui-protocol/commands` | package `ui-protocol/commands` (`stack-ui-commands`): commands declared with command-protocol as buttons, menu items, a palette and forms, and as actions for agents. A system of its own: `ui-protocol` does not load command-protocol |
 | `ui-protocol/gallery` | package `stack-ui-gallery`: the programs every backend probe runs, with their scripts and checks, and two tool windows on live runs |
 | `ui-protocol/tests` | the sealed Rove contracts (U0, UA, UD, UR, UL, UV, UN, UT) |
 
-Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0), and **UN**, the wider vocabulary: twenty more nodes, one selection model, view-owned node state, field states, context menus, drag and drop (0.8.0), and **UT**, a debugger and inspector of a running UI and the gallery's tool windows (0.9.0). 0.10.0 adds the props of one node (`ui-node-props`) and facts about nodes (`ui-set-node-fact`, `ui-node-facts`), and says what a capture is. Since 0.20.0 `table` refuses a `:sort` that is neither a string nor NIL (`ui-tree-error`, `:sort`). 0.21.0 adds `:row-key` for a table and `ui-dead-thread` for a run whose UI thread has ended. 0.22.0 gives `drawing-view` its draw list, size and raw input. 0.23.0 judges the display's own drops by the drop rules and gives a window `:on-drop-text`. 0.24.0 refuses a form's submit that names no fields of the form and exports the field rule. 0.25.0 has `:data` on `ui-tree-text`. Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
+Status: **U0** implemented (0.1.0), **UA**, agent access (0.3.0), **UD**, views that go away and come back (0.4.0), **UR**, a standing fact base, principals, stale rules and explained refusals (0.5.0), and **UL**, nodes that move between parents, a linear reconciler, restoration records, windowed collections and `choose` (0.6.0), and **UV**, several views per run: a mirror per view class, subtree views, a frame per view and commit, audience rules, transports and access per view (0.7.0), and **UN**, the wider vocabulary: twenty more nodes, one selection model, view-owned node state, field states, context menus, drag and drop (0.8.0), and **UT**, a debugger and inspector of a running UI and the gallery's tool windows (0.9.0). 0.10.0 adds the props of one node (`ui-node-props`) and facts about nodes (`ui-set-node-fact`, `ui-node-facts`), and says what a capture is. Since 0.20.0 `table` refuses a `:sort` that is neither a string nor NIL (`ui-tree-error`, `:sort`). 0.21.0 adds `:row-key` for a table and `ui-dead-thread` for a run whose UI thread has ended. 0.22.0 gives `drawing-view` its draw list, size and raw input. 0.23.0 judges the display's own drops by the drop rules and gives a window `:on-drop-text`. 0.24.0 refuses a form's submit that names no fields of the form and exports the field rule. 0.25.0 has `:data` on `ui-tree-text`. 0.26.0 keeps the extension props of a node made with `make-instance`. 0.27.0 adds `ui-protocol/commands`. Published to `ghcr.io/egao1980/cl-systems/ui-protocol`. The rules are in the headers of `src/*.lisp` and `headless/headless.lisp`; the sealed tests are under `tests/`.
 
 ## Agent access
 
@@ -432,6 +433,74 @@ Slice UN (0.8.0) adds twenty nodes and what a desktop program needs around them.
 - **A text dropped on a window (0.23.0, [#107](https://github.com/egao1980/ui-protocol/issues/107)).** `(window … :on-drop-text :text-dropped)` sends `(:text-dropped "the text")`. Without the handler nothing happens; on an editable field the backend types the text there. It comes from another program: treat it as untrusted. It is as it was dropped, control characters included, and is in no log, condition or agent tree. A text of more than `+ui-dropped-text-limit+` (1,000,000) characters is refused whole: the program gets a `ui-backend-warning`, a view the refusal `:drop-text`.
 - **Agent access and lint.** Roles, names, state (`:mixed`, `:expanded`, `:read-only`, `:error`, `:busy`, `:description`, `:owned`) and the actions `:search`, `:drop` and `:menu`; `a11y-violations` asks a slider, a switch, a radio group and a combobox for a name, an image for an `:alt`, and a `:context-menu` for its menu.
 - **Gallery.** `(gallery-program :vocabulary)` and `(gallery-program :selection)` with their scripts and checks. They are reached by name; `(gallery-names)` and `(gallery-names :all t)` keep their lists.
+
+### Node classes of a program's own
+
+A program may subclass a node class, for example so that a view can tell a tile from any other stack. Make such a node with `make-instance`:
+
+```lisp
+(defclass tile (stack-ui:stack) ())
+(make-instance 'tile :key "t" :on-drop '(:put) :children '())
+```
+
+Since 0.26.0 ([#113](https://github.com/egao1980/ui-protocol/issues/113)) `:on-drop`, `:drag`, `:tooltip`, `:context-menu`, `:busy`, `:read-only`, `:description`, `:dismiss`, a menu item's `:kind`, a menu's `:on-open` and a table's selection arrive as they do from the constructor, and a value that does not fit is a `ui-tree-error`. Before, they were lost without a word. Canvas's `:secret t` of a text input makes the node secret. What only a constructor takes (`:initial-value` and its like, `:row-key`, `:draw-list`, a window's `:on-drop-text`) `make-instance` refuses. Call the constructor and then `(change-class node 'tile)` for those.
+
+## Declared commands
+
+`ui-protocol/commands` (0.27.0, [#15](https://github.com/egao1980/ui-protocol/issues/15)) shows commands declared with [command-protocol](https://github.com/egao1980/command-protocol) in a program: buttons and menu items that follow a command's rule, a palette, a form for the arguments that are missing, and the same commands for agents.
+
+```lisp
+(stack-policy:defpolicy can-edit () (forbid :when (mode "view") :feedback "The list is read-only")
+                                    (permit :when (mode "edit")))
+(stack-command:define-command-group notes () (:label "Notes"))
+(stack-command:define-command add-note ((title string :min-length 1))
+  (:documentation "Add a note") (:groups notes) (:shortcut "F2") (:enabled-when (policy can-edit)))
+(stack-command:define-command purge-notes ()
+  (:documentation "Delete every note") (:groups notes) (:effect :destructive))
+(stack-command:define-command sign-in
+    ((user string) (password string :annotations (:ui (:secret t))))
+  (:documentation "Sign in") (:groups notes))
+
+(defstruct (notes-model (:conc-name notes-)) (mode "edit") titles user commands)
+(defmethod stack-command:context-facts ((m notes-model)) `((mode ,(notes-mode m))))
+(defmethod stack-command:context-groups ((m notes-model)) '(notes))
+(defmethod stack-ui-commands:model-command-state ((m notes-model)) (notes-commands m))
+(defmethod stack-ui-commands:model-with-command-state ((m notes-model) state)
+  (let ((new (copy-notes-model m))) (setf (notes-commands new) state) new))
+
+(defclass notes (stack-ui-commands:command-program) ())
+(defmethod stack-ui:ui-init ((p notes)) (make-notes-model))
+(defmethod stack-ui:ui-view ((p notes) m)
+  (stack-ui:window (list* (stack-ui-commands:command-button 'add-note)
+                          (stack-ui-commands:command-button 'purge-notes)
+                          (stack-ui-commands:command-surfaces m))
+                   :key "main" :title "Notes"))
+(defmethod stack-ui:ui-update ((p notes) m message)
+  (let ((new (copy-notes-model m)))
+    (ecase (first message)
+      (add-note (push (getf (rest message) :title) (notes-titles new)))
+      (purge-notes (setf (notes-titles new) '()))
+      (sign-in (setf (notes-user new) (getf (rest message) :user))))
+    new))
+```
+
+- **A command's message is its invocation**, `(add-note :title "Milk")`. It reaches `ui-update` only through one gate: a click, a shortcut, a line of the palette, a form and an agent all go through it. The gate asks the command's rule and, for an agent, the run's `:agent-access` policy, and the strictest answer counts. What is disabled or hidden for the person, an agent cannot run.
+- **Ctrl+K opens the palette** (`:palette-chord`), or `(open-palette)` as the message of a menu item. The line is data: `parse-invocation` reads it, nothing in it is evaluated and no symbol is interned.
+- **Missing arguments are asked for in a form**, a field per type. An agent that leaves one out is refused with the names of the arguments.
+- **A destructive command, or a rule that says ask, shows an alert.** Only a person can answer it, for the very invocation it shows.
+- **A secret argument** is asked for in a secret field only. It is taken from no line and no agent, and is in no tree, log or error.
+- **A rule is asked again only when a fact it reads changes**, or when the policy or the command was replaced. `(availability-questions program)` counts.
+
+An agent has two functions:
+
+```lisp
+(stack-ui-commands:ui-commands :run run)      ; what it may run or ask for
+(stack-ui-commands:ui-run-command "add-note Milk" :run run)              ; (:status :ran)
+(stack-ui-commands:ui-run-command "purge-notes" :run run :wait 30)       ; the person is asked
+(stack-ui-commands:ui-run-command "sign-in ann hunter2" :run run)        ; ui-command-refused, :secret-argument
+```
+
+A command that is refused signals `ui-command-refused` with a reason and a text and without a value. The rules are in "UC contract, the ui half" of the [brief](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/ui.md); a demo is `harness/ui-commands` of cl-stack-demos.
 
 ## Debugging a running UI
 
