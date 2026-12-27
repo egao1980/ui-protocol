@@ -201,3 +201,64 @@
       (ok (and (eq :ok status) (null result)) "RUN-UI returns NIL after ABORT-RUN")
       (ok (= 1 (engine-quits backend)) "BACKEND-QUIT ran")
       (ok (= 1 (engine-stops backend)) "BACKEND-STOP ran"))))
+
+;;; ui-protocol#20: a run whose thread leaves the loop without an end.
+(defclass dying-backend (engine-backend)
+  ((leave :initarg :leave :reader dying-leave
+          :documentation "What the loop does after its first step: a function.")
+   (go :initform nil :accessor dying-go))
+  (:documentation "An ENGINE-BACKEND whose loop stops while the run is live."))
+
+(defmethod backend-run-loop ((b dying-backend) run)
+  (ui-run-step run 'backend-run-loop)
+  ;; until the test has its UI-CALL waiting
+  (loop until (bt:with-lock-held ((engine-lock b)) (dying-go b)) do (sleep 0.01))
+  (funcall (dying-leave b)))
+
+(deftest-parametrize a-run-that-left-its-loop-is-ended
+    ((label leave)
+     ("an error" (lambda () (error "the toolkit died")))
+     ("a throw" (lambda () (throw 'left nil)))
+     ("a loop that returns" (lambda () nil)))
+  (let* ((backend (make-instance 'dying-backend :leave leave))
+         (thread (bt:make-thread
+                  (lambda ()
+                    (catch 'left
+                      (handler-case (run-ui (counter-window-program) :backend backend)
+                        (error (c) (princ-to-string c)))))
+                  :name "ui-protocol test: dying run"))
+         (run (loop for run = (engine-run backend)
+                    until (and run (ui-run-live-p run)) do (sleep 0.01)
+                    finally (return run))))
+    (multiple-value-bind (result status)
+        (call-with-deadline
+         (lambda ()
+           ;; it waits when the loop dies: BACKEND-WAKE lets the loop go on
+           (bt:make-thread (lambda ()
+                             (sleep 0.2)
+                             (bt:with-lock-held ((engine-lock backend))
+                               (setf (dying-go backend) t)))
+                           :name "ui-protocol test: end the loop")
+           (ui-call (lambda () 1) :run run :wait t))
+         :timeout 5)
+      (ok (eq :error status) (format nil "~A: the waiting UI-CALL returns" label))
+      (ok (typep result 'ui-error)))
+    (if (equal label "an error")
+        (ok (equal "the toolkit died" (bt:join-thread thread)) "the caller of RUN-UI gets the error")
+        (bt:join-thread thread))
+    (ok (eq :aborted (ui-run-state run)))
+    (ok (not (ui-run-live-p run)))
+    (ok (not (member run (ui-runs))) "out of the registry")
+    (ok (= 1 (engine-stops backend)) "BACKEND-STOP ran once")
+    (multiple-value-bind (result status)
+        (call-with-deadline (lambda () (ui-call (lambda () 1) :run run :wait t)) :timeout 5)
+      (ok (and (eq :error status) (typep result 'ui-error)) "a later UI-CALL is refused"))))
+
+(deftest a-first-view-that-fails-ends-the-run
+  (let ((backend (make-instance 'engine-backend)))
+    (ok (signals (run-ui (make-program :model 0 :view (lambda (m) (declare (ignore m)) (error "no view")))
+                         :backend backend)
+                 'ui-error))
+    (ok (eq :aborted (ui-run-state (engine-run backend))))
+    (ok (not (member (engine-run backend) (ui-runs))))
+    (ok (= 1 (engine-stops backend)))))
