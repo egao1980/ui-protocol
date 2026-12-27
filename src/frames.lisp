@@ -112,7 +112,7 @@ the order made. The backend's filter is not theirs."
                     (list class nil old old)
                     (multiple-value-bind (resolve choices) (%choice-resolver run decided)
                       (multiple-value-bind (ops mirror)
-                          (%reconcile-next run old tree nil resolve)
+                          (%reconcile-next run old tree nil resolve (eq class-trees :kept))
                         (setf (%class-mirror-mirror entry) mirror
                               (%class-mirror-tree entry) tree
                               (%class-mirror-choices entry) (funcall choices))

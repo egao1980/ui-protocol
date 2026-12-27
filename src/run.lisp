@@ -438,11 +438,46 @@ sequence, so at most one does. The cost is a table lookup per mirror."
               when (%mirror-node other handle)
                 return other))))
 
-(defun %reconcile-next (run mirror tree filter resolve)
+(defun %keep-reported (ops old new)
+  "OPS took the mirror OLD to NEW with a tree the program made before it heard of
+the values reported since (a revalidation, src/choose.lisp) -> (values ops
+mirror): without the :SETs that take such a value back, and with the value in the
+mirror, for the program's next view to answer (ui-protocol#87). A :SET stays when
+the tree says something else of the prop than the mounted one did (the new
+alternative of a choose), and when the node was secret and is not any more: what
+was typed under the mark is not shown without it."
+  (flet ((kept (op)
+           (destructuring-bind (kind handle &optional prop value) op
+             (when (eq kind :set)
+               (let ((report (assoc (cons handle prop) (mirror-overrides old) :test #'equal))
+                     (was (%mirror-node old handle)))
+                 (when (and report was)
+                   (let ((said (assoc prop (mnode-props was))))
+                     (and (equal value (if said
+                                           (cdr said)
+                                           (%extension-default (mnode-class was) prop)))
+                          (or (null (%secrecy old was))
+                              (%secrecy new (%mirror-node new handle)))
+                          report))))))))
+    (if (null (mirror-overrides old))
+        (values ops new)
+        (loop for op in ops
+              for report = (kept op)
+              if report
+                collect report into reports
+              else
+                collect op into others
+              finally (when reports
+                        (setf new (copy-mirror new)
+                              (mirror-overrides new) reports))
+                      (return (values others new))))))
+
+(defun %reconcile-next (run mirror tree filter resolve &optional again)
   "%RECONCILE of MIRROR (NIL: nothing mounted) with TREE, taking handles from
 RUN's one sequence -> (values ops mirror). The mirror given is not modified: a
 mirror whose counter is behind (another mirror took handles since) is copied
-first, which shares its index."
+first, which shares its index. AGAIN: TREE is the tree of the last view, not a
+new one (%KEEP-REPORTED)."
   (let* ((next (%run-next-handle run))
          (old (cond ((null mirror) (%empty-mirror next))
                     ((= next (mirror-next mirror)) mirror)
@@ -451,7 +486,9 @@ first, which shares its index."
                          copy)))))
     (multiple-value-bind (ops new) (%reconcile old tree filter resolve)
       (setf (%run-next-handle run) (mirror-next new))
-      (values ops new))))
+      (if again
+          (%keep-reported ops old new)
+          (values ops new)))))
 
 (defun %ensure-list (x)
   (if (listp x) x (list x)))
@@ -1178,7 +1215,8 @@ own mirror."
     (unless (eq tree '%previous)
       (multiple-value-bind (resolve choices) (%choice-resolver run decided)
         (multiple-value-bind (ops mirror)
-            (%reconcile-next run old tree (%support-filter run) resolve)
+            (%reconcile-next run old tree (%support-filter run) resolve
+                             (eq class-trees :kept))
           (setf (%run-mirror run) mirror
                 (%run-tree run) tree
                 (%run-choices run) (funcall choices)
