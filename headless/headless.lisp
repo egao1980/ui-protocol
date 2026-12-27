@@ -424,23 +424,12 @@ removals in sibling order), any other by one walk that stops at it."
   (cdr (assoc prop (second entry))))
 
 (defun %form-fields (native handle)
-  "The field plist of the input descendants of HANDLE, in tree order."
-  (let ((fields '()))
-    (labels ((walk (h)
-               (dolist (child (third (gethash h native)))
-                 (let* ((entry (gethash child native))
-                        (class (first entry)))
-                   (when (and entry (%input-class-p class))
-                     (let ((key (intern (string-upcase (%prop entry :name)) :keyword)))
-                       (if (%checkbox-class-p class)
-                           (when (%prop entry :checked)
-                             (push key fields)
-                             (push (or (%prop entry :value) "") fields))
-                           (progn (push key fields)
-                                  (push (or (%prop entry :value) "") fields)))))
-                   (when entry (walk child))))))
-      (walk handle))
-    (nreverse fields)))
+  "What the :submit of the form HANDLE carries, from the native state."
+  (flet ((entry (handle) (gethash handle native)))
+    (stack-ui:ui-form-fields handle
+                             :class (lambda (h) (first (entry h)))
+                             :prop (lambda (h prop) (%prop (entry h) prop))
+                             :children (lambda (h) (remove-if-not #'entry (third (entry h)))))))
 
 (defun %table-take-value (table handle event payload)
   "Like a native control: HANDLE's entry in TABLE takes the value EVENT reports

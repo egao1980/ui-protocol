@@ -165,9 +165,7 @@ is a button label of NODE."
 :OPTIONS, the state, the labels and nothing else a class may say there."
   (when (and value (%tells-labels-p secrecy node))
     (case prop
-      (:buttons (and (%proper-list-p value)
-                     (cl:every (lambda (button) (and (consp button) (stringp (car button))))
-                               value)
+      (:buttons (and (%buttons-p value)
                      (loop for (label . handler) in value
                            collect (cons label (and handler t)))))
       (:options (and (equal value (mapcar #'car (alert-buttons node)))

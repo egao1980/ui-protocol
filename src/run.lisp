@@ -1892,6 +1892,17 @@ the handle of no mounted node is refused before a rule sees it (ui-protocol#110)
                                         +ui-dropped-text-limit+)))
     nil))
 
+(defun %submit-warned-p (run mirror handle event payload)
+  "UI thread: does PAYLOAD, of a :submit the display reports on the form HANDLE of MIRROR,
+name no fields of it (%SUBMIT-FAULT)? The program is told by a UI-BACKEND-WARNING. A
+view's was judged before UI-DISPATCH."
+  (let ((fault (and (null *%view*)
+                    (%submit-fault run mirror (%mirror-node mirror handle) event payload
+                                   (or *ui-display-commit* (%run-commit run))))))
+    (when fault
+      (ui-backend-warn run 'ui-dispatch :message (%submit-fault-text run handle fault))
+      t)))
+
 (defun ui-dispatch (run handle event &rest payload)
   (%check-ui-thread run 'ui-dispatch)
   (check-type *ui-drop-source* (or null integer (eql :outside)))
@@ -1914,7 +1925,7 @@ the handle of no mounted node is refused before a rule sees it (ui-protocol#110)
               (let ((shown (%shown-message mirror handle event told)))
                 (multiple-value-bind (kind message prop)
                     (%event-message mirror handle event told)
-                  (case kind
+                  (case (if (and kind (%submit-warned-p run mirror handle event payload)) :refused kind)
                     (:quit (%quit run)
                      :quit)
                     (:state

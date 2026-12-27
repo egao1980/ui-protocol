@@ -228,3 +228,41 @@
                                  :key "w"))))
     (ok (not (leak-p (agent-roads ui '("w" "n")))))
     (ok (not (leak-p (sent-to ui (make-headless-view ui)))))))
+
+;;; ---- Malformed buttons (0.24.0, ui-protocol#86) ----
+
+(deftest-parametrize malformed-buttons-of-a-secret-alert
+    ((buttons mark)
+     :ids ("a-string" "a-string-below" "dotted" "no-list")
+     ((list "hunter2") :own)
+     ((list "hunter2") :below)
+     ((list* (cons "OK" :ok) "hunter2") :own)
+     ("hunter2" :own))
+  (let* ((a11y (and (eq mark :own) '(:secret t)))
+         (condition
+           (handler-case
+               (with-agent-run (ui (fixed-view
+                                    (lambda (model)
+                                      (declare (ignore model))
+                                      (window (make-instance 'alert
+                                                             :text "m" :key "n" :buttons buttons
+                                                             :enabled t :visible t :a11y a11y)
+                                              :key "w"
+                                              :a11y (and (eq mark :below) '(:secret t))))))
+                 (ui-tree :run ui)
+                 :mounted)
+             (error (c) c))))
+    (ok (typep condition 'ui-error))
+    (let ((cause (if (typep condition 'ui-view-error) (ui-error-cause condition) condition)))
+      (ok (typep cause 'ui-tree-error))
+      (ok (eq :buttons (ui-error-reason cause)))
+      (ok (not (search "hunter" (string-downcase (format nil "~A ~A" condition cause))))))))
+
+(deftest the-constructor-does-not-say-the-buttons-of-a-secret-alert
+  (let ((condition (handler-case (alert "m" :buttons (list "hunter2") :a11y '(:secret t))
+                     (ui-tree-error (c) c))))
+    (ok (eq :buttons (ui-error-reason condition)))
+    (ok (not (search "hunter" (princ-to-string condition)))))
+  (ok (equal '("OK") (handler-case (alert "m" :buttons (list "OK"))
+                       (ui-tree-error (c) (ui-error-node c))))
+      "of any other alert it does, as before"))

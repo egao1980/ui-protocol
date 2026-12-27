@@ -1020,33 +1020,6 @@ nodes given (0: their own lines only); NIL, all."
 
 ;;; ---- Acting ----
 
-(defun %form-fields (mirror mnode redact)
-  "The field plist of the input descendants of MNODE (a form), in tree order:
-(intern (string-upcase name) :keyword) -> the current :VALUE (\"\" for NIL); a
-checkbox only when checked. REDACT: :REDACTED for the value of a secret input,
-and for its name when that is not told either."
-  (let ((fields '()))
-    (labels ((walk (parent)
-               (dolist (child (mnode-children parent))
-                 (let ((node (mnode-node child)))
-                   (when (and (typep node 'canvas:input-component)
-                              (or (not (typep node 'canvas:checkbox))
-                                  (%current-prop mirror child :checked)))
-                     (let* ((secrecy (and redact (%secrecy mirror child)))
-                            (name (%told secrecy node :name
-                                         (%current-prop mirror child :name))))
-                       (push (if (keywordp name)
-                                 name
-                                 (intern (string-upcase name) :keyword))
-                             fields)
-                       (push (if secrecy
-                                 :redacted
-                                 (or (%current-prop mirror child :value) ""))
-                             fields))))
-                 (walk child))))
-      (walk mnode))
-    (nreverse fields)))
-
 (defun %drag-source (mirror value)
   "Slice UN: the mounted node that the VALUE of a :DROP action, (source-path
 position &optional key), names as its source, when it has a :DRAG; else NIL."
@@ -1069,7 +1042,7 @@ Else NIL. Asked after the target's own reasons."
                     (notevery (lambda (key) (%row-index (mnode-node mnode) key)) keys))
                 :missing-row)))))
 
-(defun %payload (mirror mnode action value &key shown)
+(defun %payload (run mirror mnode action value &key shown)
   "The payload list BACKEND-PERFORM gets for ACTION on MNODE. SHOWN: the form of
 it for logs and conditions: (:redacted) for a secret node, :REDACTED for a
 form's secret fields and for what is dragged from a secret node. :RANGE (slice
@@ -1090,7 +1063,7 @@ the position and the key."
                          (list (if (eq action :select) (%rows-of-keys node value) (%row-index node value))))
                         ((member action +valued-actions+) (list value))
                         ((not (eq action :submit)) nil)
-                        ((typep node 'canvas:form) (list (%form-fields mirror mnode shown)))
+                        ((typep node 'canvas:form) (list (%form-fields run mirror mnode shown)))
                         ((typep node '(or canvas:text-input canvas:textarea))
                          (list (or (%current-prop mirror mnode :value) ""))))))
     (if (and shown payload
@@ -1131,7 +1104,7 @@ a range of. SUBJECTS: %ACT-SUBJECTS."
           (list (or (%act-reason run mirror mnode ancestors action)
                     (%act-source-reason mirror mnode action value))
                 (node-role (mnode-node mnode))
-                (%payload mirror mnode action value :shown t)
+                (%payload run mirror mnode action value :shown t)
                 nil
                 (%act-subjects mirror mnode action value))
           (let ((collection (%window-over mirror key-path)))
@@ -1230,7 +1203,7 @@ node's key path, when it has an :ON-OPEN."
       (or (if mnode (%act-reason run mirror mnode ancestors action) :missing)
           (%act-source-reason mirror mnode action value)
           (let ((backend (ui-run-backend run))
-                (payload (%payload mirror mnode action value))
+                (payload (%payload run mirror mnode action value))
                 (source (and (eq action :drop) (%drag-source mirror value)))
                 (base (or base
                           (and (%ruled-event-p (mnode-node mnode) action)
