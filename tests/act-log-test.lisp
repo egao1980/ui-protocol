@@ -130,6 +130,28 @@
                (reverse (name-log-names backend)))
         "not the package that is current when the action runs")))
 
+;;; ---- the log of an image whose first line fell in a stream that is gone (ui-protocol#23) ----
+
+(deftest act-log-keeps-no-closed-stream
+  (let ((stack-log:*log-backend* nil)
+        (stack-log:*log-async* nil)
+        (stack-log:*log-level* :info)
+        (stack-log:*log-filters* nil)
+        (first (make-string-output-stream))
+        (second (make-string-output-stream))
+        (out (make-string-output-stream)))
+    (with-desk (run '() :agent-access :act)
+      (flet ((act-into (stream name)
+               (let ((*standard-output* out)
+                     (*error-output* stream))
+                 (act-on-name run name)
+                 (get-output-stream-string stream))))
+        ;; the first line of the image makes the default backend, as in a Rove run
+        (ok (search "ui-act" (act-into first "Bot")))
+        (close first)
+        (ok (search "ui-act" (act-into second "Cid")) "the next line finds a stream that is open")
+        (ok (equal "" (get-output-stream-string out)) "never standard output")))))
+
 ;;; ---- the text of UI-UNKNOWN-VIEW ----
 
 (defun unknown-view-text (thunk)
