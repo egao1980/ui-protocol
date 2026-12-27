@@ -921,14 +921,93 @@ looked at: UI-NOT-ACTIONABLE with action :READ and reason :denied when refused."
     (%check-read run within)
     (values (%on-ui-thread run (lambda () (%find run role name class within))))))
 
-(defun ui-tree-text (tree &key depth)
+(defparameter +data-rows+ 20 "The rows or pairs of a node that :DATA T prints.")
+
+(defparameter +data-columns+ 16 "The columns of a table that :DATA prints.")
+
+(defparameter +data-characters+ 60 "The characters of a cell that :DATA prints.")
+
+(defun %data-cell (value)
+  "VALUE as text on one line, cut at +DATA-CHARACTERS+: a line break in a cell
+must not make a line of the outline."
+  (flet ((cut (text)
+           (if (> (length text) +data-characters+)
+               (concatenate 'string (subseq text 0 +data-characters+) "...")
+               text)))
+    (let ((text (with-standard-io-syntax
+                    (let ((*package* (find-package '#:ui-protocol))
+                          (*print-readably* nil)
+                          (*print-length* 10)
+                          (*print-level* 3))
+                      (if (stringp value)
+                          (prin1-to-string (cut value))
+                          (cut (prin1-to-string value)))))))
+      (with-output-to-string (out)
+        (loop for char across text
+              do (cond ((char= char #\Newline) (write-string "\\n" out))
+                       ((or (graphic-char-p char) (char= char #\Space))
+                        (write-char char out))
+                       (t (format out "\\u~4,'0X" (char-code char)))))))))
+
+(defun %data-flags (agent-node)
+  "The notes of a table for the flags of its line: sort, page and rows. None of
+a secret one."
+  (let ((sort (getf agent-node :sort))
+        (page (getf agent-node :page))
+        (count (getf agent-node :page-count)))
+    (when (consp (getf agent-node :columns))
+      (append (and sort (list (format nil "sort ~A" (%data-cell sort))))
+              (and page (list (format nil "page ~D~@[ of ~D~]" page count)))
+              (list (format nil "~D row~:P" (length (getf agent-node :rows))))))))
+
+(defun %data-lines (agent-node limit)
+  "The lines of a table or a kv-list below its own, for at most LIMIT rows or
+pairs. None of a secret one, whose data the agent node has as :REDACTED."
+  (let ((columns (getf agent-node :columns))
+        (pairs (getf agent-node :pairs)))
+    (labels ((left (all shown noun)
+               (and (> all shown)
+                    (list (format nil "~D ~A~P not shown" (- all shown) noun (- all shown)))))
+             (cells (values)
+               (format nil "~{~A~^ | ~}"
+                       (append (loop for value in values repeat +data-columns+
+                                     collect (%data-cell value))
+                               (left (length values) +data-columns+ "column"))))
+             (row (row key keyed selected)
+               (format nil "#~D~@[ key ~A~] ~A~:[~; (selected)~]"
+                       (first row) (and keyed (%data-cell key)) (cells (rest row)) selected)))
+      (cond ((zerop limit) '())
+            ((consp pairs)
+             (append (loop for (label . value) in pairs repeat limit
+                           collect (format nil "~A: ~A" (%data-cell label) (%data-cell value)))
+                     (left (length pairs) limit "pair")))
+            ((consp columns)
+             (let ((rows (getf agent-node :rows))
+                   (keys (getf agent-node :row-keys))
+                   (selected (getf agent-node :selected)))
+               (append (list (format nil "columns ~A"
+                                     (cells (mapcar (lambda (column) (getf column :header))
+                                                    columns))))
+                       (loop for row in rows
+                             for i below limit
+                             for key = (if keys (nth i keys) (first row))
+                             collect (row row key keys
+                                          (and (consp selected)
+                                               (member key selected :test #'equal))))
+                       (left (length rows) limit "row"))))))))
+
+(defun ui-tree-text (tree &key depth data)
   "TREE (one agent node, or a list of them) as an outline: one line per node,
 two spaces per level: role, name, [key path], the rows note of a collection,
 #index of a row, = value, (flags). The rows note (slice UL): rows A-B for a
 window by offset (the children not shown by :DEPTH count), runs separated by
 a comma for indices (rows 3, 40-41), no rows for an empty window, then
 of TOTAL when the total is known. DEPTH (slice UT): the levels printed below the
-nodes given (0: their own lines only); NIL, all."
+nodes given (0: their own lines only); NIL, all. DATA (0.25.0): the rows of a
+table and the pairs of a kv-list, as lines below the node's own, and the sort,
+the page and the number of rows as flags of a table. An integer is the most rows
+or pairs per node, T is 20, NIL (the default) prints none of it."
+  (check-type data (or boolean (integer 0)))
   (with-output-to-string (out)
     (labels ((text (object)
                (with-standard-io-syntax
@@ -994,7 +1073,8 @@ nodes given (0: their own lines only); NIL, all."
                          (and (getf agent-node :owned) (list "view-owned"))
                          (and (null (getf agent-node :enabled t)) (list "disabled"))
                          (and (null (getf agent-node :visible t)) (list "hidden"))
-                         (and cut (list (format nil "~D children not shown" cut))))))
+                         (and cut (list (format nil "~D children not shown" cut)))
+                         (and data (%data-flags agent-node)))))
              (line (agent-node level)
                (let ((name (getf agent-node :name))
                      (value (value agent-node)))
@@ -1010,6 +1090,11 @@ nodes given (0: their own lines only); NIL, all."
                                         "<redacted>"
                                         (text (first value))))
                          (flags agent-node)))
+               (when data
+                 (dolist (data-line (%data-lines agent-node (if (eq data t) +data-rows+ data)))
+                   (dotimes (i (1+ level))
+                     (write-string "  " out))
+                   (write-line data-line out)))
                (unless (eql level depth)
                  (dolist (child (getf agent-node :children))
                    (line child (1+ level))))))
