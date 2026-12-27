@@ -348,9 +348,7 @@ commit decides the chooses of the class mirrors again."
   (when value (%check-constant value))
   (let* ((known (%designated-view run view))
          (id (if known (%view-id known) view))
-         (old (find-if (lambda (fact)
-                         (and (equal id (second fact)) (equal name (third fact))))
-                       (%base-relation run :view-fact))))
+         (old (%base-fact run :view-fact id name)))
     (unless (equal value (fourth old))
       (%base-update run
                     (and value (list (list :view-fact id name value)))
@@ -571,7 +569,7 @@ fresh list."
 now; NIL retracts it. No commit of its own: the batch's decides with it."
   (%check-constant name)
   (when value (%check-constant value))
-  (let ((old (find name (%base-relation run :fact) :key #'second :test #'equal)))
+  (let ((old (%base-fact run :fact name)))
     (unless (equal value (third old))
       (%base-update run
                     (and value (list (list :fact name value)))

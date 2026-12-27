@@ -376,6 +376,18 @@ UPDATE; retractions first, so a fact in both lists stays)."
   "UI thread: the facts of RELATION the base holds (a fresh list)."
   (copy-tree (stack-logic:program-base-facts (%run-base run) :relation relation)))
 
+(defun %base-fact (run relation &rest keys)
+  "UI thread: the base fact (RELATION . KEYS VALUE), or NIL. For a relation with one VALUE
+for its KEYS. A lookup, whatever number of facts there is (0.27.1, #124): %BASE-RELATION
+reads and sorts them all, so only a fact that a rule of the program may have derived is
+looked for there."
+  (let ((answers (%answers (%run-base run) `(,relation ,@keys ?value))))
+    (cond ((null answers) nil)
+          ((member relation (%run-derived-facts run))
+           (find keys (%base-relation run relation)
+                 :key (lambda (fact) (butlast (rest fact))) :test #'equal))
+          (t `(,relation ,@keys ,(%answer '?value answers))))))
+
 (defun %changed-facts (run handle &optional prop)
   "UI thread: the (:changed HANDLE PROP N AUTHOR) facts the base holds, of
 every prop when PROP is NIL: read back, so no table stands beside the base."
@@ -1197,6 +1209,9 @@ VIEW-ACCESS: a level or a policy, as AGENT-ACCESS-POLICY takes them."
           ;; the TYPE-ERROR of a bad level is AGENT-ACCESS-POLICY's
           :view-policy (agent-access-policy view-access)
           :echo-ruled (%derives-p rules :echo-to)
+          :derived-facts
+          (remove-if-not (lambda (relation) (%derives-p rules relation))
+                         '(:view-fact :fact))
           ;; slice UT
           :debugger debugger
           :act-history act-history
