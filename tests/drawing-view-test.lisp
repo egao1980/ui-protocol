@@ -89,6 +89,30 @@ VIEW, a function, is called with."
     (dv-set ui :enabled nil)
     (ok (null (ui-fire ui '("w" "d") :pointer :down 1 1 :left nil)) "disabled")))
 
+(deftest dv-press-leave-reaches-a-disabled-or-hidden-drawing
+  (dolist (prop '(:enabled :visible))
+    (with-agent-run (ui (dv-program (lambda (&key (enabled t) (visible t))
+                                      (drawing-view :key "d" :draw-list (dv-square)
+                                                    :enabled enabled :visible visible
+                                                    :on-pointer '(:p 1)))))
+      (ok (equal '(:p 1 :down 5 11 :left (:shift))
+                 (ui-fire ui '("w" "d") :pointer :down 5 11 :left '(:shift))))
+      (dv-set ui prop nil)
+      (ok (equal '(:p 1 :leave 7 5 nil nil)
+                 (ui-fire ui '("w" "d") :pointer :leave 7 5 nil nil))
+          (string prop))
+      (ok (null (ui-fire ui '("w" "d") :pointer :move 8 5 nil nil))
+          "other events stay dropped")
+      (ok (null (ui-fire ui '("w" "d") :pointer :leave 7 5 nil nil))
+          "the press ended with the leave")))
+  (with-agent-run (ui (dv-program (lambda (&key (enabled t))
+                                    (drawing-view :key "d" :draw-list (dv-square)
+                                                  :enabled enabled
+                                                  :on-pointer '(:p 1)))))
+    (dv-set ui :enabled nil)
+    (ok (null (ui-fire ui '("w" "d") :pointer :leave 7 5 nil nil))
+        "a leave with no press stays dropped")))
+
 (deftest dv-for-an-agent
   (with-agent-run (ui (dv-program (lambda (&key keys)
                                     (drawing-view :key "d" :draw-list (dv-square) :height 30
