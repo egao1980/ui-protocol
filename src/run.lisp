@@ -339,6 +339,8 @@ of the nodes a view is not told all of. TURNS (0.14.0): (((class . root) . ops)
    ;; 0.21.0: (n handle . keys), newest first: until commit N the keyed table
    ;; HANDLE had the row keys KEYS (src/nodes.lisp, "Row keys")
    (old-row-keys :initform nil :accessor %run-old-row-keys)
+   ;; handles that heard a :pointer :down and not yet its :leave or :up
+   (pressed :initform (make-hash-table :test 'eql) :reader %run-pressed)
    (views :initform nil :accessor %run-views)
    (used-view-ids :initform (make-hash-table :test 'equal) :reader %run-used-view-ids)
    (away-timeout :initarg :away-timeout :initform nil :reader ui-run-away-timeout)
@@ -1784,20 +1786,27 @@ else is PAYLOAD itself."
                   (or (not (%proper-list-p named))
                       (and (member nil told) t)))))))
 
-(defun %event-message (mirror handle event payload)
+(defun %pointer-kind (event payload)
+  "The KIND of a :POINTER EVENT, or NIL when EVENT is something else."
+  (and (eq event :pointer) (consp payload) (first payload)))
+
+(defun %event-message (mirror handle event payload &key press-leave)
   "What UI-DISPATCH does with EVENT on the node HANDLE (not 0) of MIRROR ->
 (values kind message prop). KIND: NIL (dropped: not mounted, disabled, no
 handler), :QUIT (the :close of the only window root, which has no handler),
 :MESSAGE with the message it sends and PROP, the prop whose echo it records
 (or NIL), or (slice UN) :STATE for an event that reports a view-owned prop:
 PROP is that prop, MESSAGE the message when the node has a handler, else
-NIL."
+NIL. PRESS-LEAVE: the node heard a :pointer :down and this is its :leave, which
+is delivered even when the node is disabled or hidden by now."
   (let ((e (%mirror-node mirror handle)))
     (when e
       (let ((node (mnode-node e)))
-        (cond ((or (null (%current-prop mirror e :enabled))
-                   ;; ui-protocol#61: hidden, or inside a disabled or hidden node
-                   (%inactive mirror e)) nil)
+        (cond ((and (not press-leave)
+                    (or (null (%current-prop mirror e :enabled))
+                        ;; ui-protocol#61: hidden, or inside a disabled or hidden node
+                        (%inactive mirror e)))
+               nil)
               ((and (eq event :drop-text) (not (%dropped-text-p payload))) nil)
               ((and (eq event :button) (typep node 'alert))
                (let ((handler (cdr (assoc (first payload) (alert-buttons node) :test #'equal))))
@@ -1929,7 +1938,10 @@ view's was judged before UI-DISPATCH."
         ;; slice UV: HANDLE names a node of the sender's mirror: the mirror
         ;; of the sending view's class (UI-DELIVER), else the run's own
         (let* ((class (%sender-class run))
-               (mirror (%mirror-of run class)))
+               (mirror (%mirror-of run class))
+               (pointer-kind (%pointer-kind event payload))
+               (press-leave (and (eq pointer-kind :leave)
+                                 (gethash handle (%run-pressed run)))))
           ;; TOLD: the payload for the program, a keyed table's rows by their keys
           (multiple-value-bind (told gone)
               (%rows-told run mirror (%mirror-node mirror handle) event payload
@@ -1940,7 +1952,7 @@ view's was judged before UI-DISPATCH."
             (unless (or gone (%display-refused-p run handle event payload told))
               (let ((shown (%shown-message mirror handle event told)))
                 (multiple-value-bind (kind message prop)
-                    (%event-message mirror handle event told)
+                    (%event-message mirror handle event told :press-leave press-leave)
                   (case (if (and kind (%submit-warned-p run mirror handle event payload)) :refused kind)
                     (:quit (%quit run)
                      :quit)
@@ -1968,6 +1980,9 @@ view's was judged before UI-DISPATCH."
                      (%send run message shown)
                      (when (eq event :submit)
                        (%note-submit run handle))
+                     (case pointer-kind
+                       (:down (setf (gethash handle (%run-pressed run)) t))
+                       ((:up :leave) (remhash handle (%run-pressed run))))
                      message)
                     ((nil)
                      (when (and (eq event :drop-text) (null *%view*) (not (%dropped-text-p payload)))
